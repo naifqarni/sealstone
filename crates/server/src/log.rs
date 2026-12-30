@@ -14,9 +14,11 @@ use crate::tlog::{self, PgNodes};
 
 pub const MAX_PROOFS_PER_REQUEST: usize = 256;
 
+/// Largest tree size proofs are given for: the newest served checkpoint, so
+/// nobody gets proofs about a tree state the witnesses haven't seen.
 async fn tree_size(db: &mut sqlx::PgConnection) -> ApiResult<u64> {
-    let (size,): (i64,) = sqlx::query_as("SELECT size FROM tlog_head WHERE id = 1").fetch_one(&mut *db).await?;
-    Ok(size as u64)
+    let (size,): (Option<i64>,) = sqlx::query_as("SELECT max(size) FROM tlog_checkpoints").fetch_one(&mut *db).await?;
+    Ok(size.unwrap_or(0) as u64)
 }
 
 /// GET /log/checkpoint: the newest checkpoint with enough witness cosignatures.

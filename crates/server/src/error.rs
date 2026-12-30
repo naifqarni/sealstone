@@ -50,6 +50,15 @@ impl From<sqlx::Error> for ApiError {
     }
 }
 
+impl From<sealstone_tlog::Error> for ApiError {
+    fn from(e: sealstone_tlog::Error) -> Self {
+        match e {
+            sealstone_tlog::Error::OutOfRange(m) => ApiError::BadRequest(m),
+            other => ApiError::Internal(other.into()),
+        }
+    }
+}
+
 impl From<sealstone_core::Error> for ApiError {
     fn from(e: sealstone_core::Error) -> Self {
         use sealstone_core::Error as E;

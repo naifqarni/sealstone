@@ -1,235 +1,188 @@
 //! Signs checkpoints of the transparency log and collects witness
-//! cosignatures (C2SP tlog-checkpoint, tlog-cosignature, tlog-witness).
+//! cosignatures, using `sealstone_tlog::publish` (C2SP tlog-checkpoint,
+//! tlog-cosignature, tlog-witness).
 //!
-//! A checkpoint is only served once `witness_quorum` witnesses have cosigned
-//! it, so devices never see a tree state no witness has. If a witness says it
-//! has seen a larger tree than ours, our database was rolled back or forked:
-//! we stop publishing and raise an alarm rather than "fix" it.
+//! A checkpoint is served only once it meets the same trust policy devices
+//! use, so devices never see a tree state the witnesses haven't. If a
+//! witness proves our log went backwards or forked, publishing stops and an
+//! alarm is logged for an operator; retrying could only hide it.
 
 use std::time::{Duration, Instant};
 
 use sealstone_core::crypto::Hash;
-use sealstone_core::note::{self, AddCheckpoint, Checkpoint, NoteSig, NoteVerifier, SignedNote, VerifierKind};
+use sealstone_core::note::{self, Checkpoint, NoteVerifier, TrustPolicy, VerifierKind};
+use sealstone_tlog::publish::{self, HttpTransport, Publisher, WitnessConfig, WitnessState};
+use sqlx::PgPool;
 
 use crate::events::{self, Event};
 use crate::state::AppState;
-use crate::tlog::{self, PgNodes};
+use crate::tlog::PgNodes;
 
-/// Re-submit an unchanged tree this often so witness timestamps stay fresh
-/// (devices use them to notice a server that froze their view).
-const REFRESH: Duration = Duration::from_secs(60);
-
-pub struct Witness {
-    pub verifier: NoteVerifier,
-    pub url: String,
-}
-
-pub fn parse_witnesses(specs: &[String]) -> anyhow::Result<Vec<Witness>> {
-    let mut out: Vec<Witness> = Vec::new();
+pub fn parse_witnesses(specs: &[String]) -> anyhow::Result<Vec<WitnessConfig>> {
+    let mut out: Vec<WitnessConfig> = Vec::new();
     for spec in specs.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
         let (vkey, url) = spec.split_once('=').ok_or_else(|| anyhow::anyhow!("witness {spec:?}: expected vkey=URL"))?;
         let verifier = NoteVerifier::from_vkey(vkey).map_err(|e| anyhow::anyhow!("witness vkey {vkey:?}: {e}"))?;
         if verifier.kind != VerifierKind::Cosignature {
             anyhow::bail!("witness {:?} must have a cosignature/v1 key", verifier.name);
         }
-        if !(url.starts_with("https://") || url.starts_with("http://")) {
-            anyhow::bail!("witness {:?}: URL must be http(s)", verifier.name);
-        }
-        if out.iter().any(|w| w.verifier.name == verifier.name) {
-            anyhow::bail!("witness {:?} listed twice", verifier.name);
-        }
-        out.push(Witness { verifier, url: url.trim_end_matches('/').to_string() });
+        out.push(WitnessConfig { verifier, url: url.trim_end_matches('/').to_string() });
     }
     Ok(out)
 }
 
-#[derive(Debug)]
-enum Submit {
-    Cosigned(Vec<NoteSig>),
-    /// The witness knows a different size; retry from it.
-    Conflict(u64),
-    Failed(String),
-}
-
-async fn submit(http: &reqwest::Client, w: &Witness, req: &AddCheckpoint, text: &str) -> Submit {
-    let resp = match http.post(format!("{}/add-checkpoint", w.url)).body(req.to_body()).send().await {
-        Ok(r) => r,
-        Err(e) => return Submit::Failed(e.to_string()),
-    };
-    let status = resp.status();
-    let body = match resp.text().await {
-        Ok(b) if b.len() <= 64 * 1024 => b,
-        Ok(_) => return Submit::Failed("response too large".into()),
-        Err(e) => return Submit::Failed(e.to_string()),
-    };
-    if status == reqwest::StatusCode::CONFLICT {
-        return match body.trim().parse::<u64>() {
-            Ok(n) => Submit::Conflict(n),
-            Err(_) => Submit::Failed("409 without a size".into()),
-        };
+/// The trust policy devices must be built with for this deployment.
+pub fn trust_policy(state: &AppState, witnesses: &[WitnessConfig]) -> TrustPolicy {
+    TrustPolicy {
+        origin: state.cfg.log_origin.clone(),
+        log: state.keys.log_verifier.clone(),
+        witnesses: witnesses.iter().map(|w| w.verifier.clone()).collect(),
+        quorum: state.cfg.witness_quorum,
     }
-    if !status.is_success() {
-        return Submit::Failed(format!("HTTP {status}"));
+}
+
+struct PgWitnessState<'a>(&'a PgPool);
+
+impl WitnessState for PgWitnessState<'_> {
+    async fn witness_size(&mut self, id: &str) -> Result<Option<u64>, sealstone_tlog::Error> {
+        let r: Option<(i64,)> = sqlx::query_as("SELECT size FROM tlog_witness_state WHERE witness = $1")
+            .bind(id)
+            .fetch_optional(self.0)
+            .await
+            .map_err(|e| sealstone_tlog::Error::Storage(e.to_string()))?;
+        Ok(r.map(|(s,)| s as u64))
     }
-    // Keep only lines that verify against this witness's key.
-    let sigs: Vec<NoteSig> = body
-        .lines()
-        .filter(|l| !l.is_empty())
-        .filter_map(|l| NoteSig::parse_line(l).ok())
-        .filter(|s| note::verify_sig(text, s, &w.verifier).is_ok())
-        .collect();
-    if sigs.is_empty() { Submit::Failed("no valid cosignature in response".into()) } else { Submit::Cosigned(sigs) }
-}
 
-async fn witness_size(state: &AppState, name: &str) -> anyhow::Result<u64> {
-    let r: Option<(i64,)> = sqlx::query_as("SELECT size FROM tlog_witness_state WHERE witness = $1").bind(name).fetch_optional(&state.db).await?;
-    Ok(r.map(|(s,)| s as u64).unwrap_or(0))
-}
-
-async fn set_witness_size(state: &AppState, name: &str, size: u64) -> anyhow::Result<()> {
-    sqlx::query(
-        "INSERT INTO tlog_witness_state (witness, size) VALUES ($1,$2)
-         ON CONFLICT (witness) DO UPDATE SET size = EXCLUDED.size, updated_at = now()",
-    )
-    .bind(name)
-    .bind(size as i64)
-    .execute(&state.db)
-    .await?;
-    Ok(())
-}
-
-/// Gets one witness's cosignature on the checkpoint of `size`. Returns Err
-/// with `halt = true` if the witness proves our log went backwards.
-async fn cosign_with(state: &AppState, http: &reqwest::Client, w: &Witness, size: u64, text: &str, note_str: &str) -> Result<Vec<NoteSig>, (bool, String)> {
-    let mut old = witness_size(state, &w.verifier.name).await.map_err(|e| (false, e.to_string()))?;
-    for _ in 0..2 {
-        if old > size {
-            return Err((true, format!("witness {} has seen size {old}, our log is at {size}", w.verifier.name)));
-        }
-        let mut conn = state.db.acquire().await.map_err(|e| (false, e.to_string()))?;
-        let proof = tlog::consistency_proof(&mut PgNodes(&mut conn), old, size).await.map_err(|e| (false, e.to_string()))?;
-        drop(conn);
-        let req = AddCheckpoint { old_size: old, proof, checkpoint: note_str.to_string() };
-        match submit(http, w, &req, text).await {
-            Submit::Cosigned(sigs) => {
-                set_witness_size(state, &w.verifier.name, size).await.map_err(|e| (false, e.to_string()))?;
-                return Ok(sigs);
-            }
-            Submit::Conflict(n) => {
-                if n > size {
-                    return Err((true, format!("witness {} has seen size {n}, our log is at {size}", w.verifier.name)));
-                }
-                set_witness_size(state, &w.verifier.name, n).await.map_err(|e| (false, e.to_string()))?;
-                old = n;
-            }
-            Submit::Failed(e) => return Err((false, e)),
-        }
+    async fn set_witness_size(&mut self, id: &str, size: u64) -> Result<(), sealstone_tlog::Error> {
+        sqlx::query(
+            "INSERT INTO tlog_witness_state (witness, size) VALUES ($1,$2)
+             ON CONFLICT (witness) DO UPDATE SET size = EXCLUDED.size, updated_at = now()",
+        )
+        .bind(id)
+        .bind(size as i64)
+        .execute(self.0)
+        .await
+        .map_err(|e| sealstone_tlog::Error::Storage(e.to_string()))?;
+        Ok(())
     }
-    Err((false, "witness kept reporting a different size".into()))
 }
 
-/// One round: sign the current tree, gather cosignatures, store. Returns
-/// false if publishing must stop.
-pub async fn publish_once(state: &AppState, http: &reqwest::Client, witnesses: &[Witness], force: bool) -> anyhow::Result<bool> {
+async fn head(state: &AppState) -> anyhow::Result<(u64, Hash)> {
     let (size, root): (i64, Vec<u8>) = sqlx::query_as("SELECT size, root FROM tlog_head WHERE id = 1").fetch_one(&state.db).await?;
-    let size = size as u64;
-    let root: Hash = root.as_slice().try_into()?;
-    let latest: Option<(i64, Vec<u8>)> = sqlx::query_as("SELECT size, root FROM tlog_checkpoints ORDER BY size DESC LIMIT 1").fetch_optional(&state.db).await?;
-    if let Some((ls, lr)) = &latest {
-        let ls = *ls as u64;
-        if ls > size || (ls == size && lr.as_slice() != root) {
-            tracing::error!(signed = ls, current = size, "ALARM: the transparency log is behind or differs from a checkpoint we already signed; refusing to publish");
-            return Ok(false);
-        }
-        if ls == size && !force {
-            return Ok(true);
-        }
-    }
-    if size == 0 {
-        return Ok(true);
-    }
-    let cp = Checkpoint { origin: state.cfg.log_origin.clone(), size, root };
-    let signed = note::sign_checkpoint(&cp, &state.keys.log_verifier.name, &state.keys.log_key)?;
-    let note_str = signed.to_string();
-    let mut sigs = signed.sigs.clone();
-    let mut cosigners = 0i32;
-    for w in witnesses {
-        match cosign_with(state, http, w, size, &signed.text, &note_str).await {
-            Ok(mut s) => {
-                cosigners += 1;
-                sigs.append(&mut s);
-            }
-            Err((true, msg)) => {
-                tracing::error!(%msg, "ALARM: a witness proves this log was rolled back or forked; refusing to publish");
-                return Ok(false);
-            }
-            Err((false, msg)) => tracing::warn!(witness = %w.verifier.name, %msg, "witness did not cosign"),
-        }
-    }
-    let note = SignedNote { text: signed.text, sigs }.to_string();
-    let quorum = state.cfg.witness_quorum as i32;
+    Ok((size as u64, root.as_slice().try_into()?))
+}
+
+/// Stores a servable note and tells devices.
+async fn store(state: &AppState, size: u64, root: &Hash, note: &str) -> anyhow::Result<()> {
     let mut tx = state.db.begin().await?;
-    // Never replace a stored note with one that has fewer cosignatures.
-    let r = sqlx::query(
+    sqlx::query(
         "INSERT INTO tlog_checkpoints (size, root, note, cosigners) VALUES ($1,$2,$3,$4)
-         ON CONFLICT (size) DO UPDATE SET note = EXCLUDED.note, cosigners = EXCLUDED.cosigners, created_at = now()
-           WHERE EXCLUDED.cosigners >= tlog_checkpoints.cosigners",
+         ON CONFLICT (size) DO UPDATE SET note = EXCLUDED.note, created_at = now()",
     )
     .bind(size as i64)
     .bind(&root[..])
-    .bind(&note)
-    .bind(cosigners)
+    .bind(note)
+    .bind(state.cfg.witness_quorum as i32)
     .execute(&mut *tx)
     .await?;
-    if r.rows_affected() > 0 && cosigners >= quorum {
-        events::notify(&mut tx, &Event::Checkpoint { size }).await?;
-    }
-    // Keep the newest few hundred notes; older ones aren't served.
-    sqlx::query("DELETE FROM tlog_checkpoints WHERE size < (SELECT size FROM tlog_checkpoints WHERE cosigners >= $1 ORDER BY size DESC OFFSET 500 LIMIT 1)")
-        .bind(quorum)
+    sqlx::query("DELETE FROM tlog_checkpoints WHERE size NOT IN (SELECT size FROM tlog_checkpoints ORDER BY size DESC LIMIT 100)")
         .execute(&mut *tx)
         .await?;
+    events::notify(&mut tx, &Event::Checkpoint { size }).await?;
     tx.commit().await?;
-    if cosigners < quorum {
-        tracing::warn!(size, cosigners, quorum, "checkpoint lacks witness quorum; still serving the previous one");
-    }
-    Ok(true)
+    Ok(())
+}
+
+/// Refuses to sign a tree smaller than, or different from, one we already served.
+async fn rolled_back(state: &AppState, size: u64, root: &Hash) -> anyhow::Result<bool> {
+    let latest: Option<(i64, Vec<u8>)> = sqlx::query_as("SELECT size, root FROM tlog_checkpoints ORDER BY size DESC LIMIT 1").fetch_optional(&state.db).await?;
+    Ok(match latest {
+        Some((ls, lr)) => (ls as u64) > size || ((ls as u64) == size && lr.as_slice() != root),
+        None => false,
+    })
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 pub async fn run(state: AppState) {
-    let witnesses = match parse_witnesses(&state.cfg.witnesses) {
-        Ok(w) => w,
-        Err(e) => {
-            tracing::error!(error = %e, "bad witness configuration; checkpoints disabled");
-            return;
-        }
+    if let Err(e) = run_inner(state).await {
+        tracing::error!(error = %e, "checkpoint publishing stopped");
+    }
+}
+
+async fn run_inner(state: AppState) -> anyhow::Result<()> {
+    let witnesses = parse_witnesses(&state.cfg.witnesses)?;
+    let publisher = if state.cfg.witness_quorum == 0 {
+        tracing::warn!("SEALSTONE_WITNESS_QUORUM=0: checkpoints carry only the log's own signature; devices with a real trust policy will refuse them");
+        None
+    } else {
+        let policy = trust_policy(&state, &witnesses);
+        let transport = HttpTransport::new(Duration::from_secs(10)).map_err(|e| anyhow::anyhow!(e))?;
+        Some(
+            Publisher::new(&state.cfg.log_origin, state.keys.log_key.clone(), witnesses, policy, transport)
+                .map_err(|e| anyhow::anyhow!("witness configuration: {e}"))?,
+        )
     };
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("sealstone-server/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .expect("http client");
     let interval = Duration::from_millis(state.cfg.checkpoint_interval_ms.max(200));
-    let mut last_full = Instant::now() - REFRESH;
+    let refresh = Duration::from_secs(publish::REFRESH_SECS);
+    let mut last: Option<(u64, Instant)> = None;
     loop {
-        let force = last_full.elapsed() >= REFRESH;
-        match publish_once(&state, &http, &witnesses, force).await {
-            Ok(true) => {
-                if force {
-                    last_full = Instant::now();
+        match head(&state).await {
+            Ok((size, root)) if size > 0 => {
+                let due = match last {
+                    None => true,
+                    Some((s, at)) => s != size || at.elapsed() >= refresh,
+                };
+                if due {
+                    if rolled_back(&state, size, &root).await? {
+                        tracing::error!(size, "ALARM: the transparency log is behind, or differs from, a checkpoint already served. Publishing stopped; an operator must investigate.");
+                        return Ok(());
+                    }
+                    match &publisher {
+                        None => {
+                            let cp = Checkpoint { origin: state.cfg.log_origin.clone(), size, root };
+                            let n = note::sign_checkpoint(&cp, &state.keys.log_verifier.name, &state.keys.log_key)?;
+                            store(&state, size, &root, &n.to_string()).await?;
+                            last = Some((size, Instant::now()));
+                        }
+                        Some(p) => {
+                            let mut conn = state.db.acquire().await?;
+                            let report = p.publish(&mut PgNodes(&mut conn), &mut PgWitnessState(&state.db), size, root, now()).await;
+                            drop(conn);
+                            match report {
+                                Ok(r) => {
+                                    let alarms: Vec<_> = r.alarms().map(|(w, m)| format!("{w}: {m}")).collect();
+                                    if !alarms.is_empty() {
+                                        tracing::error!(?alarms, "ALARM: a witness has evidence this log was rolled back or forked. Publishing stopped; an operator must investigate.");
+                                        return Ok(());
+                                    }
+                                    for (w, o) in &r.outcomes {
+                                        if let publish::Outcome::Failed(m) = o {
+                                            tracing::warn!(witness = %w, error = %m, "witness did not cosign");
+                                        }
+                                    }
+                                    match r.note {
+                                        Some(n) => {
+                                            store(&state, size, &root, &n).await?;
+                                            last = Some((size, Instant::now()));
+                                        }
+                                        None => tracing::warn!(size, "checkpoint lacks witness quorum; still serving the previous one"),
+                                    }
+                                }
+                                Err(e) => tracing::warn!(error = %e, "checkpoint round failed"),
+                            }
+                        }
+                    }
                 }
             }
-            Ok(false) => {
-                // Halted: keep serving what we have, retry rarely so an operator sees repeated alarms.
-                tokio::time::sleep(Duration::from_secs(300)).await;
-                continue;
-            }
-            Err(e) => tracing::warn!(error = %e, "checkpoint round failed"),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "reading the log head failed"),
         }
         tokio::select! {
             _ = tokio::time::sleep(interval) => {}
-            _ = state.log_grew.notified() => { tokio::time::sleep(Duration::from_millis(200)).await; }
+            _ = state.log_grew.notified() => tokio::time::sleep(Duration::from_millis(100)).await,
         }
     }
 }
