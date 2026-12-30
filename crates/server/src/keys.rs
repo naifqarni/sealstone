@@ -21,11 +21,15 @@ pub struct ServerKeys {
     /// For values only this server must be able to make: known-device
     /// cookies and decoy answers for unknown usernames.
     pub secret: Zeroizing<[u8; 32]>,
+    /// When the keys were first made; anchors decoy answers so they never change.
+    pub created_at: u64,
 }
 
 const LOG_KEY_FILE: &str = "log.key";
 const OPAQUE_FILE: &str = "opaque.setup";
 const SECRET_FILE: &str = "server.secret";
+/// When this install's keys were made (8 bytes, little-endian Unix time).
+const CREATED_FILE: &str = "created.at";
 
 impl ServerKeys {
     /// Loads the keys, making any that are missing. `log_origin` names the log
@@ -43,7 +47,12 @@ impl ServerKeys {
         let log_verifier = NoteVerifier::new(log_origin, log_key.public(), VerifierKind::Ed25519).map_err(|e| anyhow::anyhow!("log verifier: {e}"))?;
         let secret = read_or_create(&dir.join(SECRET_FILE), || Zeroizing::new(crypto::random::<32>().to_vec()))?;
         let secret = Zeroizing::new(<[u8; 32]>::try_from(secret.as_slice()).context("server.secret must be 32 bytes")?);
-        Ok(ServerKeys { log_key, log_verifier, opaque, secret })
+        let created = read_or_create(&dir.join(CREATED_FILE), || {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            Zeroizing::new(now.to_le_bytes().to_vec())
+        })?;
+        let created_at = u64::from_le_bytes(created.as_slice().try_into().context("created.at must be 8 bytes")?);
+        Ok(ServerKeys { log_key, log_verifier, opaque, secret, created_at })
     }
 }
 
