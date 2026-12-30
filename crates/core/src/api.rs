@@ -256,48 +256,18 @@ pub struct RecoveryRegisterFinish {
 
 pub const ACCOUNT_PROOF_LABEL: &str = "sealstone/v1/account-proof";
 
-fn account_proof_message(
-    username: &str,
-    challenge: &[u8; 32],
-    step: &str,
-    payload: &[u8],
-) -> Vec<u8> {
-    crypto::sha256_parts(
-        ACCOUNT_PROOF_LABEL,
-        &[username.as_bytes(), challenge, step.as_bytes(), payload],
-    )
-    .to_vec()
+fn account_proof_message(username: &str, challenge: &[u8; 32], step: &str, payload: &[u8]) -> Vec<u8> {
+    crypto::sha256_parts(ACCOUNT_PROOF_LABEL, &[username.as_bytes(), challenge, step.as_bytes(), payload]).to_vec()
 }
 
 /// Client: signs a password-change or recovery step with the account key.
-pub fn account_proof(
-    key: &crypto::SigningKey,
-    username: &str,
-    challenge: &[u8; 32],
-    step: &str,
-    payload: &[u8],
-) -> [u8; 64] {
-    key.sign(
-        ACCOUNT_PROOF_LABEL,
-        &account_proof_message(username, challenge, step, payload),
-    )
+pub fn account_proof(key: &crypto::SigningKey, username: &str, challenge: &[u8; 32], step: &str, payload: &[u8]) -> [u8; 64] {
+    key.sign(ACCOUNT_PROOF_LABEL, &account_proof_message(username, challenge, step, payload))
 }
 
 /// Server: checks such a signature against the account's identity key.
-pub fn verify_account_proof(
-    sign_pk: &[u8; 32],
-    username: &str,
-    challenge: &[u8; 32],
-    step: &str,
-    payload: &[u8],
-    sig: &[u8; 64],
-) -> Result<(), crate::Error> {
-    crypto::verify(
-        sign_pk,
-        ACCOUNT_PROOF_LABEL,
-        &account_proof_message(username, challenge, step, payload),
-        sig,
-    )
+pub fn verify_account_proof(sign_pk: &[u8; 32], username: &str, challenge: &[u8; 32], step: &str, payload: &[u8], sig: &[u8; 64]) -> Result<(), crate::Error> {
+    crypto::verify(sign_pk, ACCOUNT_PROOF_LABEL, &account_proof_message(username, challenge, step, payload), sig)
 }
 
 // ---------------------------------------------------------------------------
@@ -559,12 +529,7 @@ mod tests {
 
     #[test]
     fn leaf_encoding_is_stable() {
-        let l = LogLeaf::Entry {
-            space: [1; 32],
-            seq: 2,
-            entry_hash: [3; 32],
-            epoch: 4,
-        };
+        let l = LogLeaf::Entry { space: [1; 32], seq: 2, entry_hash: [3; 32], epoch: 4 };
         let b = l.encode();
         assert_eq!(fixed::decode::<LogLeaf>(&b).unwrap(), l);
         // Variant tag, then 32 bytes with length prefix, seq, 32 bytes, epoch.

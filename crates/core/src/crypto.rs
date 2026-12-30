@@ -67,8 +67,7 @@ pub fn hkdf(ikm: &[u8], salt: &[u8], info_label: &str, info_parts: &[&[u8]]) -> 
         push_framed(&mut info, p);
     }
     let mut okm = [0u8; KEY_LEN];
-    libcrux_hkdf::hkdf(libcrux_hkdf::Algorithm::Sha256, &mut okm, salt, ikm, &info)
-        .expect("32 bytes is a valid HKDF-SHA-256 output length");
+    libcrux_hkdf::hkdf(libcrux_hkdf::Algorithm::Sha256, &mut okm, salt, ikm, &info).expect("32 bytes is a valid HKDF-SHA-256 output length");
     SecretKey(okm)
 }
 
@@ -104,14 +103,8 @@ pub fn seal(key: &SecretKey, plaintext: &[u8], aad: &[u8]) -> Vec<u8> {
     let nonce: [u8; NONCE_LEN] = random();
     let mut out = vec![0u8; NONCE_LEN + plaintext.len() + TAG_LEN];
     out[..NONCE_LEN].copy_from_slice(&nonce);
-    libcrux_chacha20poly1305::xchacha20_poly1305::encrypt(
-        &key.0,
-        plaintext,
-        &mut out[NONCE_LEN..],
-        aad,
-        &nonce,
-    )
-    .expect("output buffer has room for ciphertext and tag");
+    libcrux_chacha20poly1305::xchacha20_poly1305::encrypt(&key.0, plaintext, &mut out[NONCE_LEN..], aad, &nonce)
+        .expect("output buffer has room for ciphertext and tag");
     out
 }
 
@@ -122,8 +115,7 @@ pub fn open(key: &SecretKey, sealed: &[u8], aad: &[u8]) -> Result<Vec<u8>, Error
     let nonce: [u8; NONCE_LEN] = sealed[..NONCE_LEN].try_into().expect("length checked");
     let ct = &sealed[NONCE_LEN..];
     let mut out = vec![0u8; ct.len() - TAG_LEN];
-    libcrux_chacha20poly1305::xchacha20_poly1305::decrypt(&key.0, &mut out, ct, aad, &nonce)
-        .map_err(|_| Error::Decrypt)?;
+    libcrux_chacha20poly1305::xchacha20_poly1305::decrypt(&key.0, &mut out, ct, aad, &nonce).map_err(|_| Error::Decrypt)?;
     Ok(out)
 }
 
@@ -161,8 +153,7 @@ impl SigningKey {
     }
     /// Signs `msg` under a domain-separation `label`.
     pub fn sign(&self, label: &str, msg: &[u8]) -> [u8; SIG_LEN] {
-        libcrux_ed25519::sign(&labelled(label, msg), &self.seed)
-            .expect("Ed25519 signing cannot fail for a valid key")
+        libcrux_ed25519::sign(&labelled(label, msg), &self.seed).expect("Ed25519 signing cannot fail for a valid key")
     }
     /// Signs raw bytes with no label. Only for externally specified formats
     /// (C2SP signed notes) that do their own domain separation.
@@ -171,21 +162,12 @@ impl SigningKey {
     }
 }
 
-pub fn verify(
-    public: &[u8; SIGN_PK_LEN],
-    label: &str,
-    msg: &[u8],
-    sig: &[u8; SIG_LEN],
-) -> Result<(), Error> {
+pub fn verify(public: &[u8; SIGN_PK_LEN], label: &str, msg: &[u8], sig: &[u8; SIG_LEN]) -> Result<(), Error> {
     check_sign_pk(public)?;
     libcrux_ed25519::verify(&labelled(label, msg), public, sig).map_err(|_| Error::BadSignature)
 }
 
-pub fn verify_raw(
-    public: &[u8; SIGN_PK_LEN],
-    msg: &[u8],
-    sig: &[u8; SIG_LEN],
-) -> Result<(), Error> {
+pub fn verify_raw(public: &[u8; SIGN_PK_LEN], msg: &[u8], sig: &[u8; SIG_LEN]) -> Result<(), Error> {
     check_sign_pk(public)?;
     libcrux_ed25519::verify(msg, public, sig).map_err(|_| Error::BadSignature)
 }
@@ -265,12 +247,8 @@ impl core::fmt::Debug for KemSecret {
 
 impl KemSecret {
     pub fn from_seed(seed: [u8; 32]) -> Self {
-        let (_sk, pk) =
-            libcrux_kem::key_gen_derand(XWING, &seed).expect("X-Wing accepts any 32-byte seed");
-        KemSecret {
-            seed,
-            public: pk.encode(),
-        }
+        let (_sk, pk) = libcrux_kem::key_gen_derand(XWING, &seed).expect("X-Wing accepts any 32-byte seed");
+        KemSecret { seed, public: pk.encode() }
     }
     pub fn generate() -> Self {
         Self::from_seed(random())
@@ -297,12 +275,7 @@ pub fn kem_seal(recipient_pk: &[u8], plaintext: &[u8], context: &[u8]) -> Result
     eseed.zeroize();
     let ct = ct.encode();
     let mut ss = ss.encode();
-    let key = hkdf(
-        &ss,
-        &sha256(recipient_pk),
-        "sealstone/v1/kem-seal",
-        &[&ct, context],
-    );
+    let key = hkdf(&ss, &sha256(recipient_pk), "sealstone/v1/kem-seal", &[&ct, context]);
     ss.zeroize();
     let body = seal(&key, plaintext, context);
     let mut out = ct;
@@ -319,12 +292,7 @@ pub fn kem_open(secret: &KemSecret, sealed: &[u8], context: &[u8]) -> Result<Vec
     let (sk, _pk) = libcrux_kem::key_gen_derand(XWING, &secret.seed).map_err(|_| Error::BadKey)?;
     let ss = ct.decapsulate(&sk).map_err(|_| Error::Decrypt)?;
     let mut ss = ss.encode();
-    let key = hkdf(
-        &ss,
-        &sha256(&secret.public),
-        "sealstone/v1/kem-seal",
-        &[ct_bytes, context],
-    );
+    let key = hkdf(&ss, &sha256(&secret.public), "sealstone/v1/kem-seal", &[ct_bytes, context]);
     ss.zeroize();
     open(&key, body, context)
 }
@@ -388,10 +356,7 @@ mod tests {
         let a = KemSecret::from_seed([7; 32]);
         let b = KemSecret::from_seed([7; 32]);
         assert_eq!(a.public(), b.public());
-        assert_eq!(
-            SigningKey::from_seed([1; 32]).public(),
-            SigningKey::from_seed([1; 32]).public()
-        );
+        assert_eq!(SigningKey::from_seed([1; 32]).public(), SigningKey::from_seed([1; 32]).public());
     }
 
     #[test]
@@ -408,9 +373,6 @@ mod tests {
 
     #[test]
     fn framing_separates_parts() {
-        assert_ne!(
-            sha256_parts("l", &[b"ab", b"c"]),
-            sha256_parts("l", &[b"a", b"bc"])
-        );
+        assert_ne!(sha256_parts("l", &[b"ab", b"c"]), sha256_parts("l", &[b"a", b"bc"]));
     }
 }
