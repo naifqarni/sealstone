@@ -818,33 +818,35 @@ impl SpaceView {
                 let Some(prev) = self.identities.get(old) else {
                     return Err(bad("no such member"));
                 };
-                // Every step from the member's version to the new one must
-                // follow the identity rules (signed by the previous account
-                // key or recovery key). The device also checks the log shows
-                // the new one (client::Session::check_members).
+                // The device also checks the log shows the new version
+                // (client::Session::check_members).
                 if between.len() > MAX_CHAIN {
                     return Err(bad("too many versions in between"));
                 }
+                // Every step from the member's version to the new one must
+                // follow the identity rules (signed by the previous account
+                // key or recovery key). The policy refuses the step without
+                // this fact, and decides who may author it (SEAL-43).
                 let mut at = prev;
+                let mut successor = true;
                 for next in between.iter().chain(core::iter::once(new)) {
-                    crate::identity::check_successor(at, next).map_err(|_| bad("the new keys are not a later version of this member's account"))?;
+                    successor &= crate::identity::check_successor(at, next).is_ok();
                     at = next;
                 }
+                let recovered = between.iter().chain(core::iter::once(new)).any(|r| matches!(r.authority, crate::identity::Authority::Recovery(_)));
                 if new.identity.sign_pk == prev.identity.sign_pk {
                     return Err(bad("the member's keys did not change"));
                 }
-                // A recovery-signed change may be someone who found the
-                // member's code (SEAL-42). The member's new keys may move
-                // themselves only where the member was an owner (their own
-                // spaces: the code is the account); elsewhere an owner must
-                // let them back in after checking the new safety number.
-                let recovered = between.iter().chain(core::iter::once(new)).any(|r| matches!(r.authority, crate::identity::Authority::Recovery(_)));
-                if recovered && h.author == new.identity.sign_pk && self.role_of(old) != Some(Role::Owner) {
-                    return Err(bad("a recovered account needs an owner to let it back in"));
-                }
                 self.check_wraps(h, recipients)?;
                 let ids = recipients.iter().map(|r| self.ids.id(&r.0)).collect();
-                Ok(policy::Action::ReplaceMember { old: self.ids.id(old), new: self.ids.id(&new.identity.sign_pk), new_epoch: h.epoch, recipients: ids })
+                Ok(policy::Action::ReplaceMember {
+                    old: self.ids.id(old),
+                    new: self.ids.id(&new.identity.sign_pk),
+                    new_epoch: h.epoch,
+                    recipients: ids,
+                    successor,
+                    recovered,
+                })
             }
             Op::Rename { .. } => {
                 if !h.wraps.is_empty() {

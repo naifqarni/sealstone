@@ -28,12 +28,13 @@ current result: 42 verified, 0 errors):
 9. Replaying a whole log yields a well-formed state.
 10. **Skipping** a refused entry uses up its number and changes nothing else (`skip`, `apply_or_skip`); devices use exactly this step.
 11. **Role changes and removals touch only the named member**: everyone else keeps their place and role.
-12. **Replacing a member's keys** (ReplaceMember) is done by the new keys themselves or an owner; the old keys are gone afterwards, the new ones hold the same role in the same place, nobody else changes, the new keys were not already a member, the epoch goes up by one, and the new key goes to exactly the members after the swap.
+12. **Replacing a member's keys** (ReplaceMember) needs a valid chain of identity versions (`successor`) and is done by an owner, or by the new keys themselves, and then, if the recovery code was used (`recovered`), only where the old keys were an owner; the old keys are gone afterwards, the new ones hold the same role in the same place, nobody else changes, the new keys were not already a member, the epoch goes up by one, and the new key goes to exactly the members after the swap.
 
-The script also runs **mutation checks**: it plants six realistic bugs
+The script also runs **mutation checks**: it plants eight realistic bugs
 (allow self-removal, skip the recipient check, let viewers write, allow
 demoting the last owner, let anyone replace a member, allow replacing with
-keys that are already a member) and requires Verus to reject each one, which shows
+keys that are already a member, skip the successor fact, let a recovered
+account back in by itself) and requires Verus to reject each one, which shows
 the specification really constrains the code.
 
 Trusted for this result (build: put Verus's `target-verus/release` on PATH and set `VERUS_Z3_PATH`): Verus itself, Z3 4.16.0, and Rust compiling the
@@ -44,6 +45,9 @@ contributes no runtime code beyond the prelude.
 What the proofs do *not* cover: the glue in `crates/core/src/space.rs` that
 turns decrypted entries into policy steps and picks keys, and the identity
 version rules in `identity::check_successor` (both tested, see below).
+ReplaceMember's two facts, `successor` and `recovered`, are computed by
+that glue from the signed chain; the proof shows the policy is safe given
+them (SEAL-43).
 
 ### The witness's decision rule (`crates/witness-rules`)
 

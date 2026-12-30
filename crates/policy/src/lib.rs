@@ -52,11 +52,18 @@ pub enum Action {
     RemoveMember { member: u64, new_epoch: u64, recipients: Vec<u64> },
     /// Rotate to a new epoch key, wrapped to `recipients`.
     Rekey { new_epoch: u64, recipients: Vec<u64> },
-    /// A member's account keys were replaced (the transparency log shows
-    /// `new` as the newer keys of `old`'s account; the caller checks that).
-    /// `new` takes `old`'s place and role, and a new epoch key goes to
-    /// `recipients`. Authored by the new keys themselves, or by an owner.
-    ReplaceMember { old: u64, new: u64, new_epoch: u64, recipients: Vec<u64> },
+    /// A member's account keys were replaced: `new` takes `old`'s place and
+    /// role, and a new epoch key goes to `recipients`. Authored by the new
+    /// keys themselves, or by an owner.
+    ///
+    /// Two facts come from the caller, which checks the signed chain of
+    /// identity versions (`identity::check_successor` in sealstone-core):
+    /// `successor` (the chain from `old` to `new` is valid; without it the
+    /// step is refused) and `recovered` (some step was signed with the
+    /// recovery code; then the new keys may replace themselves only where
+    /// `old` was an owner, SEAL-42). The proof covers everything given
+    /// these facts (SEAL-43); computing them is tested, not proven.
+    ReplaceMember { old: u64, new: u64, new_epoch: u64, recipients: Vec<u64>, successor: bool, recovered: bool },
     /// Change files or folders, encrypted under `epoch`.
     Content { epoch: u64 },
     /// Change the space's own settings (its name), encrypted under `epoch`.
@@ -91,6 +98,8 @@ pub enum Reject {
     BadEpoch,
     BadRecipients,
     Overflow,
+    /// ReplaceMember without a valid chain of identity versions.
+    NotSuccessor,
 }
 
 // ---------------------------------------------------------------------------
@@ -139,10 +148,11 @@ pub open spec fn same_members(a: Seq<Member>, b: Seq<Member>) -> bool {
     a =~= b
 }
 
-/// The step replaces a member's keys and is signed by the new keys.
+/// The step replaces a member's keys with a valid successor and is signed
+/// by the new keys.
 pub open spec fn replaces_self(a: Action, author: u64) -> bool {
     match a {
-        Action::ReplaceMember { new, .. } => new == author,
+        Action::ReplaceMember { new, successor, .. } => new == author && successor,
         _ => false,
     }
 }
@@ -404,7 +414,10 @@ pub fn apply(s: &SpaceState, step: &Step) -> (r: Result<SpaceState, Reject>)
                         &&& same_members(t.members@, s.members@)
                         &&& exactly_members(recipients@, t.members@)
                     },
-                    Action::ReplaceMember { old, new, new_epoch, recipients } => {
+                    Action::ReplaceMember { old, new, new_epoch, recipients, successor, recovered } => {
+                        &&& successor
+                        &&& (role_of(s.members@, step.author, Role::Owner)
+                            || (step.author == new && (!recovered || role_of(s.members@, old, Role::Owner))))
                         &&& old != new
                         &&& !has_id(s.members@, new)
                         // Exactly that member's id changes; role and everyone else stay.
@@ -439,8 +452,8 @@ pub fn apply(s: &SpaceState, step: &Step) -> (r: Result<SpaceState, Reject>)
     if s.next_seq == u64::MAX {
         return Err(Reject::Overflow);
     }
-    if let Action::ReplaceMember { old, new, new_epoch, recipients } = &step.action {
-        return replace_member(s, step, *old, *new, *new_epoch, recipients);
+    if let Action::ReplaceMember { old, new, new_epoch, recipients, successor, recovered } = &step.action {
+        return replace_member(s, step, *old, *new, *new_epoch, recipients, *successor, *recovered);
     }
     let a = match find(&s.members, step.author) {
         Some(a) => a,
@@ -649,17 +662,29 @@ pub fn apply(s: &SpaceState, step: &Step) -> (r: Result<SpaceState, Reject>)
     }
 }
 
-fn replace_member(s: &SpaceState, step: &Step, old: u64, new: u64, new_epoch: u64, recipients: &Vec<u64>) -> (r: Result<SpaceState, Reject>)
+fn replace_member(
+    s: &SpaceState,
+    step: &Step,
+    old: u64,
+    new: u64,
+    new_epoch: u64,
+    recipients: &Vec<u64>,
+    successor: bool,
+    recovered: bool,
+) -> (r: Result<SpaceState, Reject>)
     requires
         wf(*s),
         step.seq == s.next_seq,
         s.next_seq < u64::MAX,
-        step.action == (Action::ReplaceMember { old, new, new_epoch, recipients: *recipients }),
+        step.action == (Action::ReplaceMember { old, new, new_epoch, recipients: *recipients, successor, recovered }),
     ensures
         match r {
             Ok(t) => {
                 &&& wf(t)
                 &&& t.next_seq == s.next_seq + 1
+                &&& successor
+                &&& (role_of(s.members@, step.author, Role::Owner)
+                    || (step.author == new && (!recovered || role_of(s.members@, old, Role::Owner))))
                 &&& old != new
                 &&& !has_id(s.members@, new)
                 &&& exists|i: int| 0 <= i < s.members@.len() && s.members@[i].id == old
@@ -674,6 +699,9 @@ fn replace_member(s: &SpaceState, step: &Step, old: u64, new: u64, new_epoch: u6
             Err(_) => true,
         },
 {
+    if !successor {
+        return Err(Reject::NotSuccessor);
+    }
     if old == new {
         return Err(Reject::MemberExists);
     }
@@ -695,6 +723,17 @@ fn replace_member(s: &SpaceState, step: &Step, old: u64, new: u64, new_epoch: u6
         proof {
             assert(role_of(s.members@, step.author, Role::Owner)) by {
                 assert(s.members@[a as int].id == step.author && s.members@[a as int].role == Role::Owner);
+            }
+        }
+    } else if recovered {
+        // Recovered with the code: back in by themselves only where they
+        // were an owner (SEAL-42).
+        if !is_owner_role(s.members[m].role) {
+            return Err(Reject::NotOwner);
+        }
+        proof {
+            assert(role_of(s.members@, old, Role::Owner)) by {
+                assert(s.members@[m as int].id == old && s.members@[m as int].role == Role::Owner);
             }
         }
     }
