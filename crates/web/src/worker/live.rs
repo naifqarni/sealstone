@@ -62,19 +62,42 @@ fn connect(generation: u32) {
         match ev {
             api::Event::SpaceChanged { space, next_seq } => {
                 // Skip notices for entries this device already has (often its own).
-                let known = STATE.with(|st| st.borrow().session.as_ref().and_then(|s| s.space(&space).map(|v| v.next_seq)));
-                if known.is_some_and(|n| n >= next_seq) {
-                    return;
+                let have = STATE.with(|st| {
+                    let mut st = st.borrow_mut();
+                    match st.session.as_ref() {
+                        Some(s) => Some(s.space(&space).is_some_and(|v| v.next_seq >= next_seq)),
+                        None => {
+                            // A command holds the session: the next one decides.
+                            if st.announced_spaces.len() < 256 {
+                                st.announced_spaces.push((space, next_seq));
+                            } else {
+                                st.stale_log = true;
+                            }
+                            None
+                        }
+                    }
+                });
+                match have {
+                    Some(true) => return,
+                    Some(false) => mark_stale(),
+                    None => {}
                 }
-                mark_stale();
                 post(&Event::Changed { space: Some(hex::encode(space)) }, None);
             }
             api::Event::SpacesChanged => {
                 mark_stale();
                 post(&Event::Changed { space: None }, None)
             }
-            // Costs nothing now: the next command fetches the new checkpoint.
-            api::Event::Checkpoint { .. } => mark_stale(),
+            // Costs nothing now: the next command fetches the new checkpoint
+            // if it is larger than the one the session holds by then (often
+            // the one its own write just waited for). Notices are hints
+            // only: skipping one never skips a check.
+            api::Event::Checkpoint { size } => STATE.with(|st| {
+                let mut st = st.borrow_mut();
+                if size > st.log_size {
+                    st.announced = st.announced.max(size);
+                }
+            }),
         }
     });
     let onclose = Closure::<dyn FnMut(web_sys::CloseEvent)>::new(move |_| {

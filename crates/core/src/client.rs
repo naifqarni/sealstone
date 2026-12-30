@@ -204,6 +204,12 @@ struct SpaceSync {
     stale: Vec<([u8; 32], String)>,
     /// The map root `checked_members` was last brought up to date at.
     checked_root: Option<Hash>,
+    /// Checkpoint (size, root), map root and device time of the last
+    /// complete `sync_space`. Every check it ran is a function of those and
+    /// of entries the map pinned, so within the reuse window a sync at the
+    /// same checkpoint and map root would fetch and prove exactly the same
+    /// things again (see [`Session::sync_space`]).
+    synced: Option<(u64, Hash, Hash, u64)>,
 }
 
 /// What [`Session::space_status`] reports for the screens.
@@ -734,6 +740,19 @@ impl Session {
         self.password_key = password_key;
         self.identity_log_index = log_index;
         self.own_checked_root = None;
+        self.forget_syncs();
+    }
+
+    /// Makes the next `sync_space` of every space fetch and check again.
+    pub fn forget_syncs(&mut self) {
+        for s in self.spaces.values_mut() {
+            s.synced = None;
+        }
+    }
+
+    /// Size of the witnessed checkpoint this session holds (0 if none yet).
+    pub fn log_size(&self) -> u64 {
+        self.checkpoint.as_ref().map(|c| c.checkpoint.size).unwrap_or(0)
     }
 
     /// Devices waiting for approval.
@@ -998,13 +1017,39 @@ impl Session {
         let v = self.config.trust.verify(&text, (self.config.now)())?;
         // The log must extend what this device saw last, in this sign-in or
         // an earlier one (SEAL-18).
-        if let Some((m, old_root)) = self.checkpoint.as_ref().map(|c| (c.checkpoint.size, c.checkpoint.root)).or(self.pinned_log) {
-            let n = v.checkpoint.size;
+        // The consistency proof, the last leaf and its inclusion proof each
+        // depend only on the new size, so they are fetched together (one
+        // round trip instead of three); the checks below run in the same
+        // order as before, on the same answers.
+        let size = v.checkpoint.size;
+        let prev = self.checkpoint.as_ref().map(|c| (c.checkpoint.size, c.checkpoint.root)).or(self.pinned_log);
+        let consistency = async {
+            match prev {
+                Some((m, _)) if size > m => fetch::<_, api::ConsistencyResponse>(t, &format!("/log/consistency?old={m}&new={size}")).await.map(Some),
+                _ => Ok(None),
+            }
+        };
+        let last_leaf = async {
+            if size == 0 {
+                return Ok(None);
+            }
+            let path = format!("/log/leaf?index={}", size - 1);
+            let req = api::InclusionRequest { size, indices: vec![size - 1] };
+            let leaf = fetch::<_, api::LeafBytes>(t, &path);
+            let incl = call::<_, _, api::InclusionResponse>(t, "/log/inclusion", &req);
+            let (leaf, incl) = futures_util::future::join(leaf, incl).await;
+            Ok::<_, ClientError>(Some((leaf, incl)))
+        };
+        let (consistency, last_leaf) = futures_util::future::join(consistency, last_leaf).await;
+        // The log must extend what this device saw last, in this sign-in or
+        // an earlier one (SEAL-18).
+        if let Some((m, old_root)) = prev {
+            let n = size;
             if n < m {
                 return Err(Error::Proof("the log went backwards").into());
             }
             if n > m {
-                let p: api::ConsistencyResponse = fetch(t, &format!("/log/consistency?old={m}&new={n}")).await?;
+                let p = consistency?.ok_or(Error::Proof("missing consistency proof"))?;
                 let proof: Vec<Hash> = p.proof.iter().map(|h| h.0).collect();
                 merkle::verify_consistency(m, n, &old_root, &v.checkpoint.root, &proof)?;
             } else if old_root != v.checkpoint.root {
@@ -1014,23 +1059,23 @@ impl Session {
         // The last leaf of every checkpoint commits to the map of everything
         // before it; without it, absence (hidden entries, a second identity)
         // could not be proven.
-        let size = v.checkpoint.size;
-        let map_root = if size == 0 {
-            crate::map::EMPTY
-        } else {
-            let raw: api::LeafBytes = fetch(t, &format!("/log/leaf?index={}", size - 1)).await?;
-            let leaf: LogLeaf = fixed::decode(&raw.0).map_err(|_| Error::Malformed("log leaf"))?;
-            let LogLeaf::MapRoot { root, covers } = leaf else {
-                return Err(Error::Proof("the checkpoint does not end with a map root").into());
-            };
-            if covers != size - 1 {
-                return Err(Error::Proof("the map root covers the wrong part of the log").into());
+        let map_root = match last_leaf? {
+            None => crate::map::EMPTY,
+            Some((raw, resp)) => {
+                let raw = raw?;
+                let leaf: LogLeaf = fixed::decode(&raw.0).map_err(|_| Error::Malformed("log leaf"))?;
+                let LogLeaf::MapRoot { root, covers } = leaf else {
+                    return Err(Error::Proof("the checkpoint does not end with a map root").into());
+                };
+                if covers != size - 1 {
+                    return Err(Error::Proof("the map root covers the wrong part of the log").into());
+                }
+                let resp = resp?;
+                let [p] = <[Vec<api::HashBytes>; 1]>::try_from(resp.proofs).map_err(|_| Error::Proof("wrong number of inclusion proofs"))?;
+                let p: Vec<Hash> = p.iter().map(|x| x.0).collect();
+                merkle::verify_inclusion(&merkle::leaf_hash(&raw.0), size - 1, size, &p, &v.checkpoint.root)?;
+                root
             }
-            let resp: api::InclusionResponse = call(t, "/log/inclusion", &api::InclusionRequest { size, indices: vec![size - 1] }).await?;
-            let [p] = <[Vec<api::HashBytes>; 1]>::try_from(resp.proofs).map_err(|_| Error::Proof("wrong number of inclusion proofs"))?;
-            let p: Vec<Hash> = p.iter().map(|x| x.0).collect();
-            merkle::verify_inclusion(&merkle::leaf_hash(&raw.0), size - 1, size, &p, &v.checkpoint.root)?;
-            root
         };
         self.checkpoint = Some(v);
         self.map_root = map_root;
@@ -1385,7 +1430,40 @@ impl Session {
 
     /// Fetches new entries of a space, checks them, proves them in the log,
     /// and checks the newest one against the witnessed map.
+    ///
+    /// With checkpoint reuse on ([`Session::set_checkpoint_reuse`]), a space
+    /// already synced completely at the checkpoint and map root this session
+    /// still holds, within the same reuse window, is not fetched again: the
+    /// map pinned its head at that root, and only entries under that
+    /// checkpoint are ever used, so a repeat would prove the same view. Newer
+    /// changes show up once the checkpoint is refreshed (on the server's
+    /// events, or when the window ends), exactly as with reused checkpoints.
+    /// Writes re-sync for real afterwards ([`Session::append`]).
     pub async fn sync_space<T: Transport>(&mut self, t: &T, id: &SpaceId) -> Result<&SpaceView> {
+        if self.synced_now(id) {
+            return Ok(&self.spaces[id].view);
+        }
+        self.sync_space_fresh(t, id).await
+    }
+
+    fn sync_key(&self) -> Option<(u64, Hash, Hash)> {
+        self.checkpoint.as_ref().map(|c| (c.checkpoint.size, c.checkpoint.root, self.map_root))
+    }
+
+    fn synced_now(&self, id: &SpaceId) -> bool {
+        if self.checkpoint_reuse_secs == 0 {
+            return false;
+        }
+        let (Some(key), Some(s)) = (self.sync_key(), self.spaces.get(id)) else { return false };
+        let Some((n, r, m, at)) = s.synced else { return false };
+        let now = (self.config.now)();
+        (n, r, m) == key && now >= at && now - at < self.checkpoint_reuse_secs
+    }
+
+    async fn sync_space_fresh<T: Transport>(&mut self, t: &T, id: &SpaceId) -> Result<&SpaceView> {
+        if let Some(s) = self.spaces.get_mut(id) {
+            s.synced = None;
+        }
         self.fetch_space(t, id).await?;
         if !self.check_head_in_map(t, id).await? {
             // The map knows newer entries: fetch once more, then give up.
@@ -1395,6 +1473,10 @@ impl Session {
             }
         }
         self.check_members(t, id).await?;
+        let key = self.sync_key();
+        let now = (self.config.now)();
+        let s = self.spaces.get_mut(id).expect("synced");
+        s.synced = key.map(|(n, r, m)| (n, r, m, now));
         Ok(&self.spaces[id].view)
     }
 
@@ -1442,6 +1524,7 @@ impl Session {
             checked_members: BTreeMap::new(),
             stale: Vec::new(),
             checked_root: None,
+            synced: None,
         });
         let start = sync.view.next_seq as usize;
         if !new_raw.is_empty() {
@@ -1453,8 +1536,14 @@ impl Session {
             // back (SEAL-46).
             if sync.view.maybe_rejoined {
                 sync.view.maybe_rejoined = false;
-                let fresh =
-                    SpaceSync { view: sync.view.restart(), log_indices: Vec::new(), checked_members: BTreeMap::new(), stale: Vec::new(), checked_root: None };
+                let fresh = SpaceSync {
+                    view: sync.view.restart(),
+                    log_indices: Vec::new(),
+                    checked_members: BTreeMap::new(),
+                    stale: Vec::new(),
+                    checked_root: None,
+                    synced: None,
+                };
                 let old = core::mem::replace(sync, fresh);
                 Box::pin(self.fetch_space(t, id)).await?;
                 let s = self.spaces.get_mut(id).expect("exists");
@@ -1622,8 +1711,13 @@ impl Session {
         id: &SpaceId,
         mut make: impl FnMut(&SpaceView, &Account) -> core::result::Result<(SignedEntry, Option<AclChange>), ClientError>,
     ) -> Result<u64> {
-        for _ in 0..4 {
-            self.sync_space(t, id).await?;
+        for attempt in 0..4 {
+            // Someone wrote first (409): fetch for real before trying again.
+            if attempt == 0 {
+                self.sync_space(t, id).await?;
+            } else {
+                self.sync_space_fresh(t, id).await?;
+            }
             let view = &self.spaces[id].view;
             if view.access_ended_at.is_some() {
                 return Err(ClientError::NotAllowed { code: "access_ended", message: "You no longer have access to this space." });
@@ -1636,7 +1730,7 @@ impl Session {
                     // The server answers once a witnessed checkpoint covers
                     // the entry, so it must now be confirmed, exactly as we
                     // wrote it.
-                    self.sync_space(t, id).await?;
+                    self.sync_space_fresh(t, id).await?;
                     let v = &self.spaces[id].view;
                     if v.entry_hashes.get(seq as usize) != Some(&entry.hash()) {
                         return Err(Error::Proof("the witnesses have not confirmed our change; it may not have been saved").into());

@@ -73,13 +73,20 @@ pub(crate) struct State {
     /// The server said the log grew: fetch a new checkpoint before the next
     /// command instead of reusing the cached one.
     pub(crate) stale_log: bool,
+    /// Size of the checkpoint the session held after its last command, for
+    /// telling a checkpoint notice we already have from a newer one.
+    pub(crate) log_size: u64,
+    /// Largest checkpoint size announced by the server since the last command.
+    pub(crate) announced: u64,
+    /// Space notices that came while a command held the session: (space, entries).
+    pub(crate) announced_spaces: Vec<([u8; 32], u64)>,
     /// The password key last saved for reloads.
     reload_key: Option<[u8; 32]>,
 }
 
 thread_local! {
     pub(crate) static STATE: RefCell<State> =
-        const { RefCell::new(State { session: None, pending: None, shown_code: None, broken: BTreeMap::new(), stale_log: false, reload_key: None }) };
+        const { RefCell::new(State { session: None, pending: None, shown_code: None, broken: BTreeMap::new(), stale_log: false, log_size: 0, announced: 0, announced_spaces: Vec::new(), reload_key: None }) };
 }
 
 /// One command at a time: the core's session is not shared across awaits.
@@ -254,13 +261,24 @@ fn take() -> Result<Session, p::ClientError> {
 }
 
 fn put(s: Session) {
-    STATE.with(|st| st.borrow_mut().session = Some(s));
+    STATE.with(|st| {
+        let mut st = st.borrow_mut();
+        st.log_size = s.log_size();
+        st.session = Some(s);
+    });
 }
 
 async fn with_session<R>(f: impl AsyncFnOnce(&mut Session) -> Result<R, p::ClientError>) -> Result<R, p::ClientError> {
     let mut s = take()?;
     let r = async {
-        if STATE.with(|st| std::mem::take(&mut st.borrow_mut().stale_log)) {
+        let (stale, announced, spaces) = STATE.with(|st| {
+            let mut st = st.borrow_mut();
+            (std::mem::take(&mut st.stale_log), std::mem::take(&mut st.announced), std::mem::take(&mut st.announced_spaces))
+        });
+        // A notice about entries this session already holds (usually its own
+        // write, announced while that command ran) needs no new checkpoint.
+        let newer = spaces.iter().any(|(id, n)| s.space(id).is_none_or(|v| v.next_seq < *n));
+        if stale || newer || announced > s.log_size() {
             s.refresh_log(&Fetch::new()).await.map_err(map_err)?;
         }
         f(&mut s).await
