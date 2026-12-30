@@ -16,8 +16,13 @@ use ipnet::IpNet;
 use crate::error::ApiError;
 
 pub struct Limiters {
-    /// Every request, by client address.
+    /// Requests without a valid session, by client address.
     pub per_ip: DefaultKeyedRateLimiter<IpAddr>,
+    /// Requests that carry a session cookie, by client address: a flood
+    /// ceiling. Shared by everyone signed in behind one office address.
+    pub per_ip_signed_in: DefaultKeyedRateLimiter<IpAddr>,
+    /// Requests with a valid session, by account.
+    pub per_account: DefaultKeyedRateLimiter<i64>,
     /// Sign-up, sign-in and recovery starts, by client address.
     pub auth_per_ip: DefaultKeyedRateLimiter<IpAddr>,
     /// Sign-in and recovery starts, by username (stops floods at one account).
@@ -28,6 +33,7 @@ pub struct Limiters {
     /// Writes (entries, blobs), by account.
     pub writes_per_account: DefaultKeyedRateLimiter<i64>,
     trusted_proxies: Vec<IpNet>,
+    session_cookie: &'static str,
 }
 
 fn q(per_minute: u32, burst: u32) -> Quota {
@@ -41,22 +47,44 @@ impl Limiters {
         let a = auth_per_ip_per_min.max(2);
         Limiters {
             per_ip: RateLimiter::keyed(q(1200, 300)),
+            per_ip_signed_in: RateLimiter::keyed(q(30_000, 5000)),
+            per_account: RateLimiter::keyed(q(6000, 1000)),
             auth_per_ip: RateLimiter::keyed(q(a, a / 2)),
             auth_per_user: RateLimiter::keyed(q(30, 20)),
             failures: FailureCounter::default(),
             writes_per_account: RateLimiter::keyed(q(3000, 600)),
             trusted_proxies,
+            session_cookie: "",
         }
+    }
+
+    /// The session cookie's name, so requests that carry one are counted
+    /// by account once the session is checked.
+    pub fn with_session_cookie(mut self, name: &'static str) -> Self {
+        self.session_cookie = name;
+        self
+    }
+
+    fn has_session_cookie(&self, headers: &axum::http::HeaderMap) -> bool {
+        !self.session_cookie.is_empty()
+            && headers
+                .get_all(axum::http::header::COOKIE)
+                .iter()
+                .any(|v| v.to_str().is_ok_and(|s| s.split(';').any(|p| p.trim().strip_prefix(self.session_cookie).is_some_and(|r| r.starts_with('=')))))
     }
 
     /// Drops idle buckets; call periodically so memory stays bounded.
     pub fn shrink(&self) {
         self.failures.sweep();
         self.per_ip.retain_recent();
+        self.per_ip_signed_in.retain_recent();
+        self.per_account.retain_recent();
         self.auth_per_ip.retain_recent();
         self.auth_per_user.retain_recent();
         self.writes_per_account.retain_recent();
         self.per_ip.shrink_to_fit();
+        self.per_ip_signed_in.shrink_to_fit();
+        self.per_account.shrink_to_fit();
         self.auth_per_ip.shrink_to_fit();
         self.auth_per_user.shrink_to_fit();
         self.writes_per_account.shrink_to_fit();
@@ -192,7 +220,27 @@ impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
     }
 }
 
-/// Middleware: resolve the client address, then apply the per-address limit.
+/// Set by the session extractor once a request's session checks out (and
+/// its account's limit allows it).
+#[derive(Clone, Default)]
+pub struct SignedIn(Arc<std::sync::atomic::AtomicBool>);
+
+impl SignedIn {
+    pub fn set(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn get(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Middleware: resolve the client address, then apply the limits. Requests
+/// without a session cookie use the per-address limit. Requests with one
+/// pass a much higher per-address ceiling first; the session extractor
+/// then counts them by account. If no valid session turned up (a forged or
+/// expired cookie, or a route that needs none), the request is charged to
+/// the per-address limit afterwards, so a made-up cookie buys nothing once
+/// that limit runs out.
 pub async fn per_ip_layer(
     axum::extract::State(lim): axum::extract::State<Arc<Limiters>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -202,11 +250,26 @@ pub async fn per_ip_layer(
     use axum::response::IntoResponse;
     let xff = req.headers().get("x-forwarded-for").and_then(|v| v.to_str().ok());
     let ip = lim.client_ip(peer.ip(), xff);
-    if let Err(e) = check(&lim.per_ip, &rate_key(ip)) {
+    let key = rate_key(ip);
+    req.extensions_mut().insert(ClientIp(ip));
+    if !lim.has_session_cookie(req.headers()) {
+        if let Err(e) = check(&lim.per_ip, &key) {
+            return e.into_response();
+        }
+        return next.run(req).await;
+    }
+    if let Err(e) = check(&lim.per_ip_signed_in, &key) {
         return e.into_response();
     }
-    req.extensions_mut().insert(ClientIp(ip));
-    next.run(req).await
+    let signed_in = SignedIn::default();
+    req.extensions_mut().insert(signed_in.clone());
+    let resp = next.run(req).await;
+    if !signed_in.get() {
+        if let Err(e) = check(&lim.per_ip, &key) {
+            return e.into_response();
+        }
+    }
+    resp
 }
 
 #[cfg(test)]

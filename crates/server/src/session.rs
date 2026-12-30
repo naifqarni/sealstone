@@ -148,6 +148,10 @@ impl FromRequestParts<AppState> for Session {
         }
         let device: Option<[u8; 16]> = device.map(|d: Vec<u8>| d.try_into()).transpose().map_err(|_| ApiError::Internal(anyhow::anyhow!("bad device id")))?;
         let sign_pk: [u8; 32] = sign_pk.try_into().map_err(|_| ApiError::Internal(anyhow::anyhow!("bad sign_pk")))?;
+        crate::limits::check(&state.limits.per_account, &account_id)?;
+        if let Some(f) = parts.extensions.get::<crate::limits::SignedIn>() {
+            f.set();
+        }
         let s = Session { id, account_id, username, sign_pk, device };
         parts.extensions.insert(s.clone());
         Ok(s)

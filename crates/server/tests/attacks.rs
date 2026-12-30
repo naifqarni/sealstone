@@ -591,3 +591,26 @@ async fn devices_need_approval_and_requests_are_private() {
 fn phone_state_id(s: &Session) -> api::DeviceId {
     *s.device_id()
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signed_in_traffic_is_limited_by_account_and_forged_cookies_buy_nothing() {
+    let srv = TestServer::start().await;
+    let (d, _s) = user(&srv, "sara").await;
+    // A busy signed-in browser goes well past the per-address limit (burst 300).
+    for i in 0..600 {
+        assert_eq!(status(d.get("/session").await), 200, "request {i}");
+    }
+    // A made-up session cookie is charged to the per-address limit.
+    let forged = reqwest::Client::new();
+    let cookie = format!("{}={}", sealstone_server::session::COOKIE_DEV, "00".repeat(32));
+    let mut limited = 0;
+    for _ in 0..400 {
+        let r = forged.get(d.url("/log/checkpoint")).header("cookie", &cookie).send().await.unwrap();
+        if r.status().as_u16() == 429 {
+            limited += 1;
+        }
+    }
+    assert!(limited >= 50, "forged cookies were limited only {limited} times");
+    // The account's own budget is separate from that address's.
+    assert_eq!(status(d.get("/session").await), 200);
+}
