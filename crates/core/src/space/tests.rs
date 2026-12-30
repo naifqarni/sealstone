@@ -560,6 +560,24 @@ fn junk_key_change_leaves_a_gap_not_a_lockout() {
     let dv = log.view(&dan);
     assert_eq!(dv.access_ended_at, None);
     assert!(dv.has_key(3) && dv.has_key(2) && !dv.has_key(1) && dv.has_key(0));
+    assert!(dv.problems.is_empty(), "the current key arrived");
+    // SEAL-49: an add whose wrap lacks the current key is reported.
+    let eve = acct("evelyn");
+    let ov = log.view(&owner);
+    let ring = ov.keyring_with_gaps();
+    let mut e = ov.writer(&owner, &ring).add_member(&eve.record, Role::Viewer, 0).unwrap();
+    // Every key real except the current one.
+    let mut junk = ov.keyring_with_gaps();
+    junk.0.pop();
+    junk.push(&SecretKey::generate());
+    let h = &e.header;
+    let ctx = wrap_context(&h.space, h.seq, &h.prev, &h.author, &eve.sign_pk());
+    e.header.wraps = vec![Wrap(crypto::kem_seal(&eve.identity().kem_pk, &fixed::encode(&KeyRun { first: 0, keys: junk.0.clone() }), &ctx).unwrap())];
+    e.sig = owner.signing.sign(ENTRY_SIG_LABEL, &fixed::encode(&e.header));
+    log.push(e);
+    let ev = log.view(&eve);
+    assert_eq!(ev.access_ended_at, None);
+    assert_eq!(ev.problems.len(), 1);
 }
 
 /// SEAL-48: once a space has newer entries, an older-format entry (whose

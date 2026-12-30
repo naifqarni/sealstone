@@ -1053,9 +1053,15 @@ impl SpaceView {
             }
         }
         let (seq, author) = (h.seq, h.author);
+        // An entry that adds our keys must bring the current key (SEAL-49).
+        let adds_us = match &op {
+            Op::AddMember { member, .. } => account.is_mine(&member.identity.sign_pk),
+            Op::ReplaceMember { new, .. } => account.is_mine(&new.identity.sign_pk),
+            _ => false,
+        };
         self.commit(account, h, op);
         let member = self.members.iter().any(|(p, _)| account.is_mine(&p.sign_pk));
-        if new_epoch && member && !self.has_key(self.epoch) && self.access_ended_at.is_none() {
+        if (new_epoch || adds_us) && member && !self.has_key(self.epoch) && self.access_ended_at.is_none() {
             self.problems.push(Problem {
                 seq,
                 author,
