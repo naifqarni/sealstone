@@ -176,15 +176,15 @@ strings! {
     PasswordChanged => "Password changed.", "تم تغيير كلمة المرور.";
     Recovery => "Recovery code", "رمز الاسترداد";
     RecoveryHelp => "If someone may have seen your recovery code, replace it. You need the current code and your password; the old code stops working at once. A lost code can't be replaced here, so keep the new one somewhere safe.", "إذا ربما رأى أحد رمز الاسترداد، استبدله. تحتاج إلى الرمز الحالي وكلمة المرور؛ ويتوقف الرمز القديم فورًا. لا يمكن استبدال رمز مفقود هنا، فاحفظ الرمز الجديد في مكان آمن.";
-    HeldBannerOne => "{} used their recovery code. Check before letting them back in", "استخدم {} رمز الاسترداد. تحقق قبل إعادته";
+    HeldBannerOne => "{} used their recovery code and is suspended until you check them", "استخدم {} رمز الاسترداد وهو موقوف حتى تتحقق منه";
     KeyChangesBannerOne => "{}'s security keys changed. Check them", "تغيّرت مفاتيح أمان {}. تحقق منها";
     TheirNumber => "Their safety number now", "رقم الأمان الخاص بهم الآن";
-    HeldBanner => "{} people used their recovery code. Check them before letting them back in", "استخدم {} أشخاص رمز الاسترداد. تحقق منهم قبل إعادتهم";
+    HeldBanner => "{} people used their recovery code and are suspended until you check them", "استخدم {} أشخاص رمز الاسترداد وهم موقوفون حتى تتحقق منهم";
     NewDeviceBanner => "A new device was added to your account. Check it", "أُضيف جهاز جديد إلى حسابك. تحقق منه";
     NewTag => "New", "جديد";
     NewDeviceNote => "Added from another of your devices just now. If it isn't yours, remove it.", "أُضيف للتو من جهاز آخر لك. إذا لم يكن لك، أزله.";
-    HeldTitle => "Waiting to be let back in", "بانتظار إعادتهم";
-    HeldHelp => "These people used their recovery code, so they have new keys. Until you let them back in, they can't read anything new. Compare the safety number with them in person or on a call first.", "استخدم هؤلاء رمز الاسترداد، فلديهم مفاتيح جديدة. لن يستطيعوا قراءة أي جديد حتى تعيدهم. قارن رقم الأمان معهم شخصيًا أو في مكالمة أولًا.";
+    HeldTitle => "Suspended until you check them", "موقوفون حتى تتحقق منهم";
+    HeldHelp => "These people used their recovery code, so they have new keys. They're suspended from the space and can't see new files until you compare the safety number with them, in person or on a call, and let them back in.", "استخدم هؤلاء رمز الاسترداد، فلديهم مفاتيح جديدة. أوقفوا من المساحة ولن يروا الملفات الجديدة حتى تقارن رقم الأمان معهم، شخصيًا أو في مكالمة، وتعيدهم.";
     HeldWho => "{} in {}", "{} في {}";
     LetBackIn => "The numbers match, let them back in", "الأرقام متطابقة، أعدهم";
     LetBackInDone => "{} can read {} again.", "يستطيع {} قراءة {} مجددًا.";
@@ -232,6 +232,11 @@ strings! {
     InviteCode => "Invite code", "رمز الدعوة";
     InviteHint => "This server only lets people with an invite create accounts.", "يسمح هذا الخادم بإنشاء الحسابات لمن لديهم دعوة فقط.";
     ErrInviteNeeded => "Enter a valid invite code from your administrator.", "أدخل رمز دعوة صالحًا من المسؤول.";
+    ErrSignupClosed => "This server isn't taking new accounts. Ask its administrator.", "لا يقبل هذا الخادم حسابات جديدة. تواصل مع المسؤول عنه.";
+    ErrUnavailable => "The server is waiting for its witnesses. Try again in a minute.", "الخادم بانتظار الشهود. حاول مرة أخرى بعد دقيقة.";
+    ErrTooLarge => "That's too large for this server.", "هذا أكبر مما يقبله هذا الخادم.";
+    ErrTooManyDevices => "This account has the most devices it can have. Remove one first.", "وصل هذا الحساب إلى أقصى عدد من الأجهزة. أزل جهازًا أولًا.";
+    ErrCrossSite => "This page and the server don't match. Open the site again from its own address.", "هذه الصفحة لا تطابق الخادم. افتح الموقع مرة أخرى من عنوانه.";
     ErrTrustConflict => "The server's history contradicts what this browser saw before.", "يتعارض سجل الخادم مع ما رآه هذا المتصفح سابقًا.";
     ConfirmTitle => "Check you kept it", "تأكد من أنك حفظته";
     ConfirmBody => "Type group {} of your recovery code, from where you stored it.", "اكتب المجموعة رقم {} من رمز الاسترداد، من المكان الذي حفظته فيه.";
@@ -394,6 +399,11 @@ fn code_key(code: &str) -> K {
         "username_taken" => K::ErrUsernameTaken,
         "device_code_mismatch" => K::ErrDeviceCode,
         "device_request_expired" => K::ErrDeviceExpired,
+        "signup_closed" => K::ErrSignupClosed,
+        "unavailable" => K::ErrUnavailable,
+        "too_large" => K::ErrTooLarge,
+        "too_many_devices" => K::ErrTooManyDevices,
+        "cross_site" => K::ErrCrossSite,
         _ => K::ErrMessage,
     }
 }

@@ -1,0 +1,218 @@
+# Sealstone CI. Owned by the testing thread; other threads add jobs for their
+# crates here by PR. Blocking jobs must pass before merge; the "open findings"
+# job lists security findings that are still open and is allowed to fail.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_TOOLCHAIN: "1.100"
+
+jobs:
+  test:
+    name: Build and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-retries 20
+    env:
+      SEALSTONE_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests
+        run: cargo test --workspace --locked
+      - name: Release build (what ships)
+        # The web app is built for the browser with its trust policy in web.yml;
+        # its release build refuses to run without one (SEAL-29).
+        run: cargo build --workspace --exclude sealstone-web --release --locked
+      - name: Clippy (correctness and suspicious lints are errors)
+        run: cargo clippy --workspace --all-targets --locked -- -D clippy::correctness -D clippy::suspicious
+
+  wasm:
+    name: Core builds for the browser
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p sealstone-core --target wasm32-unknown-unknown --release --locked
+
+  release-features:
+    name: No test-only code in release builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      # SEAL-11: the no-cost OPAQUE suite must never be compiled into what ships.
+      - name: test-fast-ksf is off in every non-test build
+        run: |
+          set -euo pipefail
+          out=$(cargo tree --workspace -e features --target all --edges normal,build -i sealstone-core 2>/dev/null || true)
+          if echo "$out" | grep -q 'test-fast-ksf'; then
+            echo "$out" | grep -n 'test-fast-ksf'
+            echo "::error::feature test-fast-ksf is enabled in a normal (non-dev) dependency path"
+            exit 1
+          fi
+          echo "ok: test-fast-ksf only reachable from dev-dependencies"
+
+  supply-chain:
+    name: Supply chain (cargo-deny)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories bans licenses sources
+
+  fmt:
+    name: Formatting (informational until the code base is formatted)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  proofs:
+    name: Verus proofs and mutation checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Find the Verus revision to build
+        id: rev
+        run: |
+          # Pin to the commit main points at today; bump deliberately.
+          rev=$(cat .verus-rev 2>/dev/null || echo main)
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+      - name: Cache Verus build
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: ~/verus
+          key: verus-${{ runner.os }}-${{ steps.rev.outputs.rev }}-z3-4.16.0-v1
+      - name: Build Verus from source
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p ~/verus && cd ~/verus
+          curl -sSL "https://codeload.github.com/verus-lang/verus/tar.gz/${{ steps.rev.outputs.rev }}" | tar xz --strip-components=1
+          git init -q && git add -A >/dev/null && git -c user.name=ci -c user.email=ci@localhost commit -qm snapshot
+          pip install z3-solver==4.16.0.0
+          # The wheel puts the z3 binary in the environment's scripts dir
+          # (older wheels: inside the package). Take whichever exists.
+          Z3=$(command -v z3 || python -c 'import z3,os;print(os.path.join(os.path.dirname(z3.__file__),"bin","z3"))')
+          test -x "$Z3"
+          cp "$Z3" source/z3
+          source/z3 --version
+          cd source
+          cargo install cargo-make --locked
+          cargo make build
+      - name: Install the Rust toolchain Verus is pinned to
+        # Also needed on a cache hit: the cache holds Verus, not rustup's toolchains.
+        run: |
+          set -euo pipefail
+          tc=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' ~/verus/rust-toolchain.toml)
+          test -n "$tc"
+          rustup toolchain install "$tc" --profile minimal -c rustc-dev -c llvm-tools -c rust-src
+      - name: Verify
+        run: |
+          export VERUS_Z3_PATH=~/verus/source/z3
+          export PATH=~/verus/source/target-verus/release:$PATH
+          scripts/verify-proofs.sh
+          scripts/verify-witness-proofs.sh
+      - name: Independent mutation checks (testing thread)
+        run: |
+          export VERUS_Z3_PATH=~/verus/source/z3
+          export PATH=~/verus/source/target-verus/release:$PATH
+          crates/attack/proofs/mutations.sh
+      - name: Count trusted escape hatches (assume, admit, external_body)
+        run: |
+          set -euo pipefail
+          hits=$(grep -nE '\b(assume|admit)\s*\(|external_body|external_fn_specification|assume_specification' crates/policy/src/*.rs crates/witness-rules/src/*.rs || true)
+          echo "$hits"
+          n=$(printf '%s' "$hits" | grep -c . || true)
+          echo "trusted escape hatches in the verified crates: $n"
+          if [ "$n" -ne 0 ]; then echo "::error::unproven assumptions in the verified crate"; exit 1; fi
+
+  fuzz:
+    name: Fuzz smoke (60 s per target)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - run: cargo install cargo-fuzz --locked
+      - name: Run every target
+        working-directory: fuzz
+        run: |
+          set -euo pipefail
+          for t in $(cargo fuzz list); do
+            echo "::group::$t"
+            cargo fuzz run "$t" -- -max_total_time=60 -rss_limit_mb=2048
+            echo "::endgroup::"
+          done
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-crashes
+          path: fuzz/artifacts
+
+  open-findings:
+    name: Open security findings (expected to fail until fixed)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Run the ignored attack tests
+        run: |
+          cargo test -p sealstone-attack --locked --no-fail-fast -- --ignored 2>&1 | tee findings.txt
+          echo "## Open findings" >> "$GITHUB_STEP_SUMMARY"
+          grep -E '^test .* (FAILED|ok)$' findings.txt | sed 's/^/- /' >> "$GITHUB_STEP_SUMMARY" || true
+          ! grep -q FAILED findings.txt

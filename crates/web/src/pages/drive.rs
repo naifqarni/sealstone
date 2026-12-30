@@ -74,6 +74,13 @@ pub fn Drive() -> impl IntoView {
             async move {
                 let items = app.client().list(&s, f.as_deref()).await;
                 let path = app.client().path(&s, f.as_deref()).await.unwrap_or_default();
+                // Syncing a space is what finds members' key changes and
+                // people held out after recovery: refresh the banner now.
+                if let Ok(n) = app.client().notices().await {
+                    if app.notices.try_get_untracked().as_ref() != Some(&n) {
+                        app.notices.try_set(n);
+                    }
+                }
                 (items, path)
             }
         })

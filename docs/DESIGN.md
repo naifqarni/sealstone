@@ -35,7 +35,7 @@ that means).
 Workspace: Rust 2024 edition, toolchain 1.100. Licence AGPL-3.0-only.
 Product name lives only in `sealstone_core::PRODUCT_NAME`.
 
-Commits: author and committer `naifqarni <nalqarni0@gmail.com>`; no
+Commits: author and committer `naifqarni` (the account's commit email); no
 Co-Authored-By or "generated" lines. Branch per thread, PR to `main`.
 
 ## 3. Primitives [settled]
@@ -167,7 +167,8 @@ entry_hash = sha256_parts("sealstone/v1/entry", [postcard(SignedEntry)])
 ```
 
 The server sees the header fields in clear (space id, seq, prev, author key,
-epoch, number and size of wraps, body size) and nothing else.
+epoch, number and size of wraps, body size) and, from version 2, membership
+changes (see below); not names or contents.
 
 Ops (inside `body`) **[draft]**: `Create{name, owner}`, `AddMember{member: IdentityRecord, role, log_index}`,
 `SetRole{member, role}`, `RemoveMember{member, recipients}`, `Rekey{recipients}`,
@@ -175,9 +176,31 @@ Ops (inside `body`) **[draft]**: `Create{name, owner}`, `AddMember{member: Ident
 `Rename{name}`, `Content(ContentOp)` where ContentOp is `NewFolder`, `PutFile`
 (new file or new version), `Rename`, `Move`, `Trash`, `Restore`, `Purge`.
 
-Keys: each space has epoch keys `k0, k1, ...`. A wrap carries the whole
-keyring up to the entry's epoch. Removing a member always starts a new epoch
+Keys: each space has epoch keys `k0, k1, ...`. Entry version 2: a wrap
+to someone new (Create, AddMember, the new keys in ReplaceMember) carries
+every epoch's key; a key change wraps only the new epoch's key to members
+who already hold the older ones, so an entry is about members × 1.2 KB
+however many key changes the space has had (version 1 put the whole
+keyring in every wrap, which capped a 1,000-member space at about 94 key
+changes under the 4 MiB entry limit). Version 1 entries are still read.
+Each key is accepted only if it matches the epoch's signed commitment. Removing a member always starts a new epoch
 wrapped to exactly the remaining members (proven, section 8).
+
+Open membership changes (version 2, SEAL-48): `AddMember`, `SetRole`,
+`RemoveMember`, `Rekey` and `ReplaceMember` are signed but not encrypted
+(`Body::Open`); `Create`, `Rename` and `Content` stay encrypted
+(`Body::Sealed`, with a flag telling a rename from a content change). The
+server keeps the same access list anyway, so this tells it nothing new, and
+it means every member applies the rules to the same facts whether or not a
+key reached it. A key change whose wrap gives this device no key matching the
+commitment leaves a gap at that epoch and a problem naming the author; it
+does not end access (only an accepted removal of our keys does). Entries at
+an epoch the device has no key for still count for the rules (content or
+rename), but their contents can't be read. An owner's device that is missing
+the current key moves everyone to a fresh one on its next sync, and the owner
+can remove the author. Every entry at an epoch must carry the commitment
+recorded when the epoch started. Once a space has a version 2 entry, version
+1 entries are refused.
 
 Devices replay the log through `sealstone_policy::{genesis, apply}`. An entry
 that breaks the rules, fails its signature, or fails to decrypt with a key the
