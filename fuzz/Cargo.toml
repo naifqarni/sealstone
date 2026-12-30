@@ -1,0 +1,92 @@
+[package]
+name = "sealstone-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "AGPL-3.0-only"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+sealstone-core = { path = "../crates/core" }
+sealstone-policy = { path = "../crates/policy" }
+
+# Separate workspace: fuzzing needs nightly and must not change the main lockfile.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "signed_note"
+path = "fuzz_targets/signed_note.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "add_checkpoint"
+path = "fuzz_targets/add_checkpoint.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "merkle_proofs"
+path = "fuzz_targets/merkle_proofs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_identity"
+path = "fuzz_targets/decode_identity.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kem_open"
+path = "fuzz_targets/kem_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "policy_replay"
+path = "fuzz_targets/policy_replay.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vkey"
+path = "fuzz_targets/vkey.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "map_proof"
+path = "fuzz_targets/map_proof.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "auditor"
+path = "fuzz_targets/auditor.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "local_state"
+path = "fuzz_targets/local_state.rs"
+test = false
+doc = false
+bench = false

@@ -35,7 +35,7 @@ that means).
 Workspace: Rust 2024 edition, toolchain 1.100. Licence AGPL-3.0-only.
 Product name lives only in `sealstone_core::PRODUCT_NAME`.
 
-Commits: author and committer `naifqarni <nalqarni0@gmail.com>`; no
+Commits: author and committer `naifqarni` (the account's commit email); no
 Co-Authored-By or "generated" lines. Branch per thread, PR to `main`.
 
 ## 3. Primitives [settled]
