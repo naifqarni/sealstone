@@ -40,8 +40,7 @@ impl ServerKeys {
             Zeroizing::new(setup.serialize().to_vec())
         })?;
         let opaque = ServerSetup::<Suite>::deserialize(&opaque_bytes).map_err(|e| anyhow::anyhow!("opaque.setup is corrupt: {e:?}"))?;
-        let log_verifier = NoteVerifier::new(log_origin, log_key.public(), VerifierKind::Ed25519)
-            .map_err(|e| anyhow::anyhow!("log verifier: {e}"))?;
+        let log_verifier = NoteVerifier::new(log_origin, log_key.public(), VerifierKind::Ed25519).map_err(|e| anyhow::anyhow!("log verifier: {e}"))?;
         let secret = read_or_create(&dir.join(SECRET_FILE), || Zeroizing::new(crypto::random::<32>().to_vec()))?;
         let secret = Zeroizing::new(<[u8; 32]>::try_from(secret.as_slice()).context("server.secret must be 32 bytes")?);
         Ok(ServerKeys { log_key, log_verifier, opaque, secret })
@@ -55,8 +54,7 @@ fn ensure_private_dir(dir: &Path) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("restricting {}", dir.display()))?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).with_context(|| format!("restricting {}", dir.display()))?;
     }
     Ok(())
 }

@@ -112,6 +112,9 @@ pub mod limits {
     pub const MAX_ENTRIES_PAGE: i64 = 1000;
     pub const MAX_SPACES_PER_ACCOUNT: i64 = 10_000;
     pub const MAX_MEMBERS_PER_SPACE: i64 = 5_000;
+    pub const MAX_DEVICES_PER_ACCOUNT: i64 = 50;
+    pub const MAX_DEVICE_REQUESTS_PENDING: i64 = 5;
+    pub const DEVICE_REQUEST_TTL_SECS: i64 = 600;
     pub const MAX_SESSIONS_PER_ACCOUNT: i64 = 50;
     pub const MAX_EVENT_STREAMS_PER_ACCOUNT: usize = 20;
     pub const LOGIN_ATTEMPT_TTL_SECS: i64 = 120;

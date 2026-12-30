@@ -17,7 +17,7 @@ use tower_http::trace::TraceLayer;
 
 use crate::config::limits;
 use crate::state::AppState;
-use crate::{auth, blobs, events, limits as rate, log, session, spaces};
+use crate::{auth, blobs, devices, events, limits as rate, log, session, spaces};
 
 /// Content-Security-Policy for the web app: only our own scripts, WASM
 /// allowed, nothing inline, no framing, no plugins.
@@ -51,16 +51,20 @@ pub fn router(state: AppState) -> Router {
         .route("/spaces/{space}", get(spaces::info))
         .route("/log/inclusion", post(log::inclusion))
         .route("/log/consistency", get(log::consistency))
+        .route("/log/leaf", get(log::leaf))
+        .route("/log/leaves", get(log::leaves))
+        .route("/map/proofs", post(log::map_proofs))
+        .route("/devices", get(devices::list))
+        .route("/devices/{id}", axum::routing::delete(devices::remove))
+        .route("/devices/request", post(devices::request))
+        .route("/devices/register", post(devices::register))
+        .route("/devices/requests", get(devices::pending))
+        .route("/devices/requests/{id}", get(devices::status))
+        .route("/devices/requests/{id}/approve", post(devices::approve))
         .route_layer(small)
         // Larger bodies, set per route.
-        .route(
-            "/spaces/{space}/entries",
-            get(spaces::entries).post(spaces::append).layer(DefaultBodyLimit::max(limits::MAX_ENTRY_BODY)),
-        )
-        .route(
-            "/spaces/{space}/blobs/{blob}",
-            put(blobs::put).get(blobs::get).delete(blobs::delete).layer(DefaultBodyLimit::max(limits::MAX_BLOB)),
-        )
+        .route("/spaces/{space}/entries", get(spaces::entries).post(spaces::append).layer(DefaultBodyLimit::max(limits::MAX_ENTRY_BODY)))
+        .route("/spaces/{space}/blobs/{blob}", put(blobs::put).get(blobs::get).delete(blobs::delete).layer(DefaultBodyLimit::max(limits::MAX_BLOB)))
         .route("/log/checkpoint", get(log::checkpoint))
         .layer(middleware::from_fn_with_state(state.clone(), session::csrf_layer))
         .layer(
@@ -82,10 +86,7 @@ pub fn router(state: AppState) -> Router {
 
     if let Some(dir) = &state.cfg.web_dir {
         let index = dir.join("index.html");
-        let serve = tower_http::services::ServeDir::new(dir)
-            .precompressed_br()
-            .precompressed_gzip()
-            .fallback(tower_http::services::ServeFile::new(index));
+        let serve = tower_http::services::ServeDir::new(dir).precompressed_br().precompressed_gzip().fallback(tower_http::services::ServeFile::new(index));
         app = app.fallback_service(
             ServiceBuilder::new()
                 .layer(middleware::from_fn(web_headers))
@@ -107,18 +108,9 @@ pub fn router(state: AppState) -> Router {
             .layer(SetResponseHeaderLayer::overriding(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")))
             .layer(SetResponseHeaderLayer::overriding(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer")))
             .layer(SetResponseHeaderLayer::overriding(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")))
-            .layer(SetResponseHeaderLayer::overriding(
-                HeaderName::from_static("cross-origin-opener-policy"),
-                HeaderValue::from_static("same-origin"),
-            ))
-            .layer(SetResponseHeaderLayer::overriding(
-                HeaderName::from_static("cross-origin-resource-policy"),
-                HeaderValue::from_static("same-origin"),
-            ))
-            .layer(SetResponseHeaderLayer::overriding(
-                HeaderName::from_static("cross-origin-embedder-policy"),
-                HeaderValue::from_static("require-corp"),
-            ))
+            .layer(SetResponseHeaderLayer::overriding(HeaderName::from_static("cross-origin-opener-policy"), HeaderValue::from_static("same-origin")))
+            .layer(SetResponseHeaderLayer::overriding(HeaderName::from_static("cross-origin-resource-policy"), HeaderValue::from_static("same-origin")))
+            .layer(SetResponseHeaderLayer::overriding(HeaderName::from_static("cross-origin-embedder-policy"), HeaderValue::from_static("require-corp")))
             .layer(SetResponseHeaderLayer::overriding(
                 HeaderName::from_static("permissions-policy"),
                 HeaderValue::from_static("camera=(), microphone=(), geolocation=(), payment=(), usb=()"),

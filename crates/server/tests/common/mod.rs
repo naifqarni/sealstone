@@ -128,13 +128,18 @@ impl TestServer {
             axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
         });
         let quorum = o.quorum.max(1).min(wverifiers.len().max(1));
-        let trust = TrustPolicy::new(ORIGIN_LOG, log_key, wverifiers, quorum, 3600)
-            .unwrap_or_else(|_| TrustPolicy { origin: ORIGIN_LOG.into(), log: state.keys.log_verifier.clone(), witnesses: vec![], quorum: 1, max_age_secs: 3600 });
+        let trust = TrustPolicy::new(ORIGIN_LOG, log_key, wverifiers, quorum, 3600).unwrap_or_else(|_| TrustPolicy {
+            origin: ORIGIN_LOG.into(),
+            log: state.keys.log_verifier.clone(),
+            witnesses: vec![],
+            quorum: 1,
+            max_age_secs: 3600,
+        });
         TestServer { state, base, cfg: ClientConfig { trust, now }, db_name, _dirs: vec![keys, blobs, wdir], witnesses: handles }
     }
 
-    pub fn device(&self) -> Device {
-        Device::new(&self.base)
+    pub fn device(&self) -> TestDevice {
+        TestDevice::new(&self.base)
     }
 
     /// Waits until a witnessed checkpoint covers the whole log.
@@ -152,15 +157,15 @@ impl TestServer {
 }
 
 /// One browser: its own cookie jar, sends the CSRF header and its Origin.
-pub struct Device {
+pub struct TestDevice {
     pub http: reqwest::Client,
     pub base: String,
 }
 
-impl Device {
-    pub fn new(base: &str) -> Device {
+impl TestDevice {
+    pub fn new(base: &str) -> TestDevice {
         let http = reqwest::Client::builder().cookie_store(true).build().unwrap();
-        Device { http, base: base.to_string() }
+        TestDevice { http, base: base.to_string() }
     }
 
     pub fn url(&self, path: &str) -> String {
@@ -168,23 +173,21 @@ impl Device {
     }
 
     async fn send(&self, rb: reqwest::RequestBuilder, mutating: bool) -> Result<Vec<u8>> {
-        let rb = if mutating {
-            rb.header(api::CSRF_HEADER, api::CSRF_VALUE).header("origin", &self.base).header("content-type", api::CONTENT_TYPE)
-        } else {
-            rb
-        };
+        let rb =
+            if mutating { rb.header(api::CSRF_HEADER, api::CSRF_VALUE).header("origin", &self.base).header("content-type", api::CONTENT_TYPE) } else { rb };
         let r = rb.send().await.map_err(|e| ClientError::Network(e.to_string()))?;
         let status = r.status().as_u16();
         let body = r.bytes().await.map_err(|e| ClientError::Network(e.to_string()))?.to_vec();
         if (200..300).contains(&status) {
             return Ok(body);
         }
-        let e: api::ApiError = sealstone_core::fixed::decode(&body).unwrap_or(api::ApiError { code: "unknown".into(), message: String::from_utf8_lossy(&body).into() });
+        let e: api::ApiError =
+            sealstone_core::fixed::decode(&body).unwrap_or(api::ApiError { code: "unknown".into(), message: String::from_utf8_lossy(&body).into() });
         Err(ClientError::Server { status, code: e.code, message: e.message })
     }
 }
 
-impl Transport for Device {
+impl Transport for TestDevice {
     async fn get(&self, path: &str) -> Result<Vec<u8>> {
         self.send(self.http.get(self.url(path)), false).await
     }

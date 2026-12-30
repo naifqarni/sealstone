@@ -62,9 +62,7 @@ async fn main() -> anyhow::Result<()> {
             let app = sealstone_server::app::router(state);
             let listener = tokio::net::TcpListener::bind(listen).await?;
             tracing::info!(%listen, "listening");
-            axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
-                .with_graceful_shutdown(shutdown())
-                .await?;
+            axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(shutdown()).await?;
         }
         Cmd::LogKey(k) => {
             // Makes the keys if they don't exist yet; needs no database.
@@ -73,7 +71,10 @@ async fn main() -> anyhow::Result<()> {
         }
         Cmd::TrustPolicy(k) => {
             let keys = sealstone_server::keys::ServerKeys::load_or_create(&k.key_dir, &k.log_origin)?;
-            print!("{}", sealstone_server::checkpoints::trust_policy_file(&keys.log_verifier, &k.log_origin, &k.witnesses, k.witness_quorum, k.witness_max_age_secs)?);
+            print!(
+                "{}",
+                sealstone_server::checkpoints::trust_policy_file(&keys.log_verifier, &k.log_origin, &k.witnesses, k.witness_quorum, k.witness_max_age_secs)?
+            );
         }
         Cmd::Invite { cfg, days, note } => {
             let state = sealstone_server::build_state(cfg).await?;

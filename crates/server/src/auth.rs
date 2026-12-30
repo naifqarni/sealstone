@@ -9,10 +9,7 @@
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use opaque_ke::{
-    CredentialFinalization, CredentialRequest, RegistrationRequest, RegistrationUpload, ServerLogin, ServerLoginParameters,
-    ServerRegistration,
-};
+use opaque_ke::{CredentialFinalization, CredentialRequest, RegistrationRequest, RegistrationUpload, ServerLogin, ServerLoginParameters, ServerRegistration};
 use sealstone_core::account::SealedBundle;
 use sealstone_core::api::{self, LogLeaf};
 use sealstone_core::auth::{self as cauth, ActiveSuite as Suite};
@@ -28,9 +25,8 @@ use crate::body::Pc;
 use crate::config::{SignupMode, limits};
 use crate::error::{ApiError, ApiResult};
 use crate::limits::{ClientIp, check, rate_key};
-use crate::session::{self, Session};
+use crate::session::{self, Device, Session};
 use crate::state::AppState;
-use crate::tlog;
 
 const CHALLENGE_TTL_SECS: i64 = 600;
 
@@ -46,6 +42,38 @@ fn check_bundle(b: &SealedBundle) -> ApiResult<()> {
     if b.0.is_empty() || b.0.len() > limits::MAX_BUNDLE {
         return Err(ApiError::BadRequest("sealed bundle size"));
     }
+    Ok(())
+}
+
+/// Checks a device registration the client sent (name rules as in the core).
+pub fn check_device(d: &api::DeviceRegistration) -> ApiResult<()> {
+    space::check_name(&d.name).map_err(|_| ApiError::BadRequest("device name"))?;
+    if d.name.chars().count() > 64 {
+        return Err(ApiError::BadRequest("device name"));
+    }
+    check_bundle(&d.bundle)
+}
+
+/// Stores (or, from the account key's signed recovery, replaces) a device.
+pub async fn put_device(tx: &mut sqlx::PgConnection, account_id: i64, d: &api::DeviceRegistration) -> ApiResult<()> {
+    let (n,): (i64,) = sqlx::query_as("SELECT count(*) FROM devices WHERE account_id = $1 AND device_id <> $2")
+        .bind(account_id)
+        .bind(&d.device_id[..])
+        .fetch_one(&mut *tx)
+        .await?;
+    if n >= limits::MAX_DEVICES_PER_ACCOUNT {
+        return Err(ApiError::Conflict("too_many_devices"));
+    }
+    sqlx::query(
+        "INSERT INTO devices (account_id, device_id, name, bundle_sealed) VALUES ($1,$2,$3,$4)
+         ON CONFLICT (account_id, device_id) DO UPDATE SET name = EXCLUDED.name, bundle_sealed = EXCLUDED.bundle_sealed, last_seen_at = now()",
+    )
+    .bind(account_id)
+    .bind(&d.device_id[..])
+    .bind(&d.name)
+    .bind(&d.bundle.0)
+    .execute(&mut *tx)
+    .await?;
     Ok(())
 }
 
@@ -90,11 +118,10 @@ async fn invite_ok(state: &AppState, invite: &Option<String>) -> ApiResult<()> {
             if code.len() > 64 {
                 return Err(ApiError::Forbidden);
             }
-            let ok: Option<(i32,)> =
-                sqlx::query_as("SELECT 1 FROM invites WHERE code_hash = $1 AND used_by IS NULL AND expires_at > now()")
-                    .bind(&hash_invite(code)[..])
-                    .fetch_optional(&state.db)
-                    .await?;
+            let ok: Option<(i32,)> = sqlx::query_as("SELECT 1 FROM invites WHERE code_hash = $1 AND used_by IS NULL AND expires_at > now()")
+                .bind(&hash_invite(code)[..])
+                .fetch_optional(&state.db)
+                .await?;
             ok.map(|_| ()).ok_or(ApiError::Forbidden)
         }
     }
@@ -121,12 +148,7 @@ pub async fn signup_start(State(state): State<AppState>, ip: ClientIp, Pc(req): 
     Ok(Pc(api::OpaqueResponse { message: r.message.serialize().to_vec() }))
 }
 
-pub async fn signup_finish(
-    State(state): State<AppState>,
-    ip: ClientIp,
-    headers: HeaderMap,
-    Pc(req): Pc<api::SignupFinish>,
-) -> ApiResult<Response> {
+pub async fn signup_finish(State(state): State<AppState>, ip: ClientIp, headers: HeaderMap, Pc(req): Pc<api::SignupFinish>) -> ApiResult<Response> {
     check(&state.limits.auth_per_ip, &rate_key(ip.0))?;
     identity::check_username(&req.username)?;
     invite_ok(&state, &req.invite).await?;
@@ -134,8 +156,9 @@ pub async fn signup_finish(
     if req.identity.identity.username != req.username {
         return Err(ApiError::BadRequest("identity is for another username"));
     }
-    check_bundle(&req.password_bundle)?;
+    check_bundle(&req.password_wrap)?;
     check_bundle(&req.recovery_bundle)?;
+    check_device(&req.device)?;
     let upload = RegistrationUpload::<Suite>::deserialize(&req.registration_upload).map_err(opaque_err)?;
     let file = ServerRegistration::<Suite>::finish(upload).serialize().to_vec();
     let sign_pk = req.identity.identity.sign_pk;
@@ -147,35 +170,29 @@ pub async fn signup_finish(
     if state.cfg.signup == SignupMode::Invite {
         // Consumed below once the account id exists; lock it now so two sign-ups can't share it.
         let code = req.invite.as_deref().unwrap_or_default();
-        let locked: Option<(i32,)> =
-            sqlx::query_as("SELECT 1 FROM invites WHERE code_hash = $1 AND used_by IS NULL AND expires_at > now() FOR UPDATE")
-                .bind(&hash_invite(code)[..])
-                .fetch_optional(&mut *tx)
-                .await?;
+        let locked: Option<(i32,)> = sqlx::query_as("SELECT 1 FROM invites WHERE code_hash = $1 AND used_by IS NULL AND expires_at > now() FOR UPDATE")
+            .bind(&hash_invite(code)[..])
+            .fetch_optional(&mut *tx)
+            .await?;
         if locked.is_none() {
             return Err(ApiError::Forbidden);
         }
     }
-    let taken: Option<(i64,)> = sqlx::query_as("SELECT id FROM accounts WHERE username = $1 OR sign_pk = $2")
-        .bind(&req.username)
-        .bind(&sign_pk[..])
-        .fetch_optional(&mut *tx)
-        .await?;
+    let taken: Option<(i64,)> =
+        sqlx::query_as("SELECT id FROM accounts WHERE username = $1 OR sign_pk = $2").bind(&req.username).bind(&sign_pk[..]).fetch_optional(&mut *tx).await?;
     if taken.is_some() {
         return Err(ApiError::Conflict("username_taken"));
     }
-    let space_taken: Option<(i32,)> =
-        sqlx::query_as("SELECT 1 FROM spaces WHERE id = $1").bind(&genesis.space[..]).fetch_optional(&mut *tx).await?;
+    let space_taken: Option<(i32,)> = sqlx::query_as("SELECT 1 FROM spaces WHERE id = $1").bind(&genesis.space[..]).fetch_optional(&mut *tx).await?;
     if space_taken.is_some() {
         return Err(ApiError::Conflict("space_exists"));
     }
 
-    let (log_size, _) = tlog::lock_head(&mut tx).await?;
-    let id_leaf = LogLeaf::Identity(req.identity.clone()).encode();
-    let (id_index, _) = tlog::append_leaf(&mut tx, log_size, &id_leaf).await?;
+    let mut log = state.log.lock(&mut tx).await?;
+    let id_index = log.append(&mut tx, &LogLeaf::Identity(req.identity.clone())).await?;
 
     let account_id: (i64,) = sqlx::query_as(
-        "INSERT INTO accounts (username, sign_pk, identity_record, identity_log_index, opaque_file, password_bundle_sealed, recovery_bundle_sealed, storage_quota)
+        "INSERT INTO accounts (username, sign_pk, identity_record, identity_log_index, opaque_file, password_wrap_sealed, recovery_bundle_sealed, storage_quota)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id",
     )
     .bind(&req.username)
@@ -183,7 +200,7 @@ pub async fn signup_finish(
     .bind(fixed::encode(&req.identity))
     .bind(id_index as i64)
     .bind(&file)
-    .bind(&req.password_bundle.0)
+    .bind(&req.password_wrap.0)
     .bind(&req.recovery_bundle.0)
     .bind(state.cfg.default_quota_bytes())
     .fetch_one(&mut *tx)
@@ -210,24 +227,23 @@ pub async fn signup_finish(
         .bind(account_id)
         .execute(&mut *tx)
         .await?;
-    crate::spaces::store_entry(&mut tx, &genesis.space, 0, &req.personal_space, &genesis.hash, account_id, id_index + 1).await?;
+    let entry_index = crate::spaces::store_entry(&mut tx, &mut log, &genesis.space, 0, genesis.epoch, &req.personal_space, &genesis.hash, account_id).await?;
+    put_device(&mut tx, account_id, &req.device).await?;
 
     let ua = user_agent(&headers);
-    let ns = session::create(&state, &mut tx, account_id, &ua, &ip.0.to_string()).await?;
+    let ns = session::create(&state, &mut tx, account_id, Some(req.device.device_id), &ua, &ip.0.to_string()).await?;
     audit(&mut *tx, Some(account_id), "signup", &ip, "").await;
     let known = session::known_device_cookie(&state, &req.username);
+    let info = session_info(&mut tx, account_id, ns.id).await?;
     tx.commit().await?;
-    state.log_grew.notify_one();
+    log.committed();
+    // The new identity and "My files" must be witnessed before the device
+    // can use them. If the witnesses are slow the account still exists and
+    // the device must get its cookie: it waits for confirmation itself.
+    if crate::spaces::confirmed(&state, entry_index).await.is_err() {
+        tracing::warn!("sign-up answered before the witnesses confirmed it");
+    }
 
-    let info = api::SessionInfo {
-        identity: req.identity,
-        identity_log_index: id_index,
-        password_bundle: req.password_bundle,
-        unlock_secret: ns.unlock_secret,
-        session_id: *ns.id.as_bytes(),
-        expires_at: unix(OffsetDateTime::now_utc() + state.cfg.session_max()),
-        personal_space: genesis.space,
-    };
     let mut resp = with_cookie(&state, &ns.token, info);
     resp.headers_mut().append(header::SET_COOKIE, known);
     Ok(resp)
@@ -237,6 +253,7 @@ pub async fn signup_finish(
 pub struct SignedEntry0 {
     pub space: [u8; 32],
     pub hash: [u8; 32],
+    pub epoch: u64,
 }
 
 impl SignedEntry0 {
@@ -244,7 +261,7 @@ impl SignedEntry0 {
         let e = space::SignedEntry::decode(bytes)?;
         let head = SpaceHead { space: e.header.space, next_seq: 0, head: [0; 32] };
         let (e, hash) = space::check_append(&head, bytes, author)?;
-        Ok(SignedEntry0 { space: e.header.space, hash })
+        Ok(SignedEntry0 { space: e.header.space, hash, epoch: e.header.epoch })
     }
 }
 
@@ -275,12 +292,12 @@ async fn opaque_login_start(
     // finishes; so every start counts as a failure until a finish succeeds.
     state.limits.failures.check(&req.username, ip.0, known_device)?;
     state.limits.failures.failed(&req.username, ip.0);
-    let row: Option<(i64, Vec<u8>)> = sqlx::query_as("SELECT id, opaque_file FROM accounts WHERE username = $1 AND NOT disabled")
-        .bind(&req.username)
-        .fetch_optional(&state.db)
-        .await?;
+    let row: Option<(i64, Vec<u8>)> =
+        sqlx::query_as("SELECT id, opaque_file FROM accounts WHERE username = $1 AND NOT disabled").bind(&req.username).fetch_optional(&state.db).await?;
     let (account_id, file) = match row {
-        Some((id, f)) => (Some(id), Some(ServerRegistration::<Suite>::deserialize(&f).map_err(|e| ApiError::Internal(anyhow::anyhow!("password file: {e:?}")))?)),
+        Some((id, f)) => {
+            (Some(id), Some(ServerRegistration::<Suite>::deserialize(&f).map_err(|e| ApiError::Internal(anyhow::anyhow!("password file: {e:?}")))?))
+        }
         // Unknown name: opaque-ke answers with a fake record, indistinguishable from a real one.
         None => (None, None),
     };
@@ -306,12 +323,11 @@ async fn opaque_login_start(
 /// The attempt is deleted whatever happens (single use).
 async fn opaque_login_finish(state: &AppState, ip: &ClientIp, req: &api::LoginFinish, purpose: &str, session: Option<Uuid>) -> ApiResult<i64> {
     type AttemptRow = (String, Option<i64>, Vec<u8>, String, Option<Uuid>);
-    let row: Option<AttemptRow> = sqlx::query_as(
-        "DELETE FROM login_attempts WHERE id = $1 AND expires_at > now() RETURNING username, account_id, state, purpose, session_id",
-    )
-    .bind(&req.login_id[..])
-    .fetch_optional(&state.db)
-    .await?;
+    let row: Option<AttemptRow> =
+        sqlx::query_as("DELETE FROM login_attempts WHERE id = $1 AND expires_at > now() RETURNING username, account_id, state, purpose, session_id")
+            .bind(&req.login_id[..])
+            .fetch_optional(&state.db)
+            .await?;
     let Some((username, account_id, st, p, sess)) = row else { return Err(ApiError::Unauthorized) };
     if p != purpose || sess != session {
         return Err(ApiError::Unauthorized);
@@ -345,9 +361,19 @@ pub async fn login_finish(State(state): State<AppState>, ip: ClientIp, headers: 
     check(&state.limits.auth_per_ip, &rate_key(ip.0))?;
     let account_id = opaque_login_finish(&state, &ip, &req, "login", None).await?;
     let mut tx = state.db.begin().await?;
-    let ns = session::create(&state, &mut tx, account_id, &user_agent(&headers), &ip.0.to_string()).await?;
-    audit(&mut *tx, Some(account_id), "login", &ip, "").await;
-    let info = session_info(&mut tx, &state, account_id, ns.id, ns.unlock_secret).await?;
+    // Bind the session to the device only if it is one of this account's.
+    let device = match req.device_id {
+        Some(d) => sqlx::query_as::<_, (i32,)>("SELECT 1 FROM devices WHERE account_id = $1 AND device_id = $2")
+            .bind(account_id)
+            .bind(&d[..])
+            .fetch_optional(&mut *tx)
+            .await?
+            .map(|_| d),
+        None => None,
+    };
+    let ns = session::create(&state, &mut tx, account_id, device, &user_agent(&headers), &ip.0.to_string()).await?;
+    audit(&mut *tx, Some(account_id), "login", &ip, if device.is_some() { "" } else { "new device" }).await;
+    let info = session_info(&mut tx, account_id, ns.id).await?;
     tx.commit().await?;
     let mut resp = with_cookie(&state, &ns.token, info);
     resp.headers_mut().append(header::SET_COOKIE, session::known_device_cookie(&state, &info_username(&state, account_id).await?));
@@ -381,31 +407,32 @@ pub async fn reauth_finish(State(state): State<AppState>, s: Session, ip: Client
     Ok(Pc(api::Challenge { challenge: new_challenge(&state, "password", s.account_id, Some(s.id)).await? }))
 }
 
-async fn session_info(
-    db: &mut sqlx::PgConnection,
-    state: &AppState,
-    account_id: i64,
-    session_id: Uuid,
-    unlock_secret: [u8; 32],
-) -> ApiResult<api::SessionInfo> {
-    let (rec, idx, bundle, space, expires): (Vec<u8>, i64, Vec<u8>, Vec<u8>, OffsetDateTime) = sqlx::query_as(
-        "SELECT a.identity_record, a.identity_log_index, a.password_bundle_sealed, sp.id, s.expires_at
+pub async fn session_info(db: &mut sqlx::PgConnection, account_id: i64, session_id: Uuid) -> ApiResult<api::SessionInfo> {
+    type InfoRow = (Vec<u8>, i64, Vec<u8>, Vec<u8>, OffsetDateTime, Option<Vec<u8>>, Option<Vec<u8>>);
+    let (rec, idx, wrap, space, expires, device_id, bundle): InfoRow = sqlx::query_as(
+        "SELECT a.identity_record, a.identity_log_index, a.password_wrap_sealed, sp.id, s.expires_at, d.device_id, d.bundle_sealed
            FROM accounts a
            JOIN spaces sp ON sp.billing_account = a.id AND sp.personal
            JOIN sessions s ON s.id = $2 AND s.account_id = a.id
+           LEFT JOIN devices d ON d.account_id = a.id AND d.device_id = s.device_id
           WHERE a.id = $1",
     )
     .bind(account_id)
     .bind(session_id)
     .fetch_one(&mut *db)
     .await?;
-    let _ = state;
     let identity: IdentityRecord = fixed::decode(&rec).map_err(|_| ApiError::Internal(anyhow::anyhow!("stored identity")))?;
+    let device = match (device_id, bundle) {
+        (Some(id), Some(b)) => {
+            Some(api::DeviceBundle { device_id: id.try_into().map_err(|_| ApiError::Internal(anyhow::anyhow!("device id")))?, bundle: SealedBundle(b) })
+        }
+        _ => None,
+    };
     Ok(api::SessionInfo {
         identity,
         identity_log_index: idx as u64,
-        password_bundle: SealedBundle(bundle),
-        unlock_secret,
+        password_wrap: SealedBundle(wrap),
+        device,
         session_id: *session_id.as_bytes(),
         expires_at: unix(expires),
         personal_space: space.try_into().map_err(|_| ApiError::Internal(anyhow::anyhow!("space id")))?,
@@ -415,9 +442,7 @@ async fn session_info(
 /// GET /session: the same answer as sign-in, for a page reload.
 pub async fn session_info_handler(State(state): State<AppState>, s: Session) -> ApiResult<Pc<api::SessionInfo>> {
     let mut conn = state.db.acquire().await?;
-    let (unlock,): (Vec<u8>,) = sqlx::query_as("SELECT unlock_secret FROM sessions WHERE id = $1").bind(s.id).fetch_one(&mut *conn).await?;
-    let unlock: [u8; 32] = unlock.try_into().map_err(|_| ApiError::Internal(anyhow::anyhow!("unlock secret")))?;
-    Ok(Pc(session_info(&mut conn, &state, s.account_id, s.id, unlock).await?))
+    Ok(Pc(session_info(&mut conn, s.account_id, s.id).await?))
 }
 
 pub async fn logout(State(state): State<AppState>, s: Session) -> ApiResult<Response> {
@@ -430,13 +455,12 @@ pub async fn logout(State(state): State<AppState>, s: Session) -> ApiResult<Resp
     Ok(r)
 }
 
-pub async fn list_sessions(State(state): State<AppState>, s: Session) -> ApiResult<Pc<api::SessionList>> {
-    let rows: Vec<(Uuid, OffsetDateTime, OffsetDateTime, String)> = sqlx::query_as(
-        "SELECT id, created_at, last_seen_at, user_agent FROM sessions WHERE account_id = $1 AND expires_at > now() ORDER BY last_seen_at DESC",
-    )
-    .bind(s.account_id)
-    .fetch_all(&state.db)
-    .await?;
+pub async fn list_sessions(State(state): State<AppState>, Device(s): Device) -> ApiResult<Pc<api::SessionList>> {
+    let rows: Vec<(Uuid, OffsetDateTime, OffsetDateTime, String)> =
+        sqlx::query_as("SELECT id, created_at, last_seen_at, user_agent FROM sessions WHERE account_id = $1 AND expires_at > now() ORDER BY last_seen_at DESC")
+            .bind(s.account_id)
+            .fetch_all(&state.db)
+            .await?;
     Ok(Pc(api::SessionList {
         sessions: rows
             .into_iter()
@@ -445,7 +469,7 @@ pub async fn list_sessions(State(state): State<AppState>, s: Session) -> ApiResu
     }))
 }
 
-pub async fn revoke_session(State(state): State<AppState>, s: Session, ip: ClientIp, Path(id): Path<String>) -> ApiResult<StatusCode> {
+pub async fn revoke_session(State(state): State<AppState>, Device(s): Device, ip: ClientIp, Path(id): Path<String>) -> ApiResult<StatusCode> {
     let mut b = [0u8; 16];
     if id.len() != 32 || hex::decode_to_slice(&id, &mut b).is_err() {
         return Err(ApiError::NotFound);
@@ -513,13 +537,12 @@ pub async fn password_start(State(state): State<AppState>, s: Session, Pc(req): 
 }
 
 pub async fn password_finish(State(state): State<AppState>, s: Session, ip: ClientIp, Pc(req): Pc<api::PasswordFinish>) -> ApiResult<StatusCode> {
-    check_bundle(&req.password_bundle)?;
+    check_bundle(&req.password_wrap)?;
     if let Some(r) = &req.recovery_bundle {
         check_bundle(r)?;
     }
-    let payload = fixed::encode(&(&req.registration_upload, &req.password_bundle, &req.recovery_bundle));
-    api::verify_account_proof(&s.sign_pk, &s.username, &req.challenge, "password-finish", &payload, &req.signature)
-        .map_err(|_| ApiError::Forbidden)?;
+    let payload = fixed::encode(&(&req.registration_upload, &req.password_wrap, &req.recovery_bundle));
+    api::verify_account_proof(&s.sign_pk, &s.username, &req.challenge, "password-finish", &payload, &req.signature).map_err(|_| ApiError::Forbidden)?;
     let upload = RegistrationUpload::<Suite>::deserialize(&req.registration_upload).map_err(opaque_err)?;
     let file = ServerRegistration::<Suite>::finish(upload).serialize().to_vec();
     let mut tx = state.db.begin().await?;
@@ -527,15 +550,13 @@ pub async fn password_finish(State(state): State<AppState>, s: Session, ip: Clie
     if sess != Some(s.id) {
         return Err(ApiError::Forbidden);
     }
-    sqlx::query(
-        "UPDATE accounts SET opaque_file = $2, password_bundle_sealed = $3, recovery_bundle_sealed = COALESCE($4, recovery_bundle_sealed) WHERE id = $1",
-    )
-    .bind(s.account_id)
-    .bind(&file)
-    .bind(&req.password_bundle.0)
-    .bind(req.recovery_bundle.as_ref().map(|b| b.0.clone()))
-    .execute(&mut *tx)
-    .await?;
+    sqlx::query("UPDATE accounts SET opaque_file = $2, password_wrap_sealed = $3, recovery_bundle_sealed = COALESCE($4, recovery_bundle_sealed) WHERE id = $1")
+        .bind(s.account_id)
+        .bind(&file)
+        .bind(&req.password_wrap.0)
+        .bind(req.recovery_bundle.as_ref().map(|b| b.0.clone()))
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM sessions WHERE account_id = $1 AND id <> $2").bind(s.account_id).bind(s.id).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM pending_registrations WHERE account_id = $1").bind(s.account_id).execute(&mut *tx).await?;
     audit(&mut *tx, Some(s.account_id), "password_changed", &ip, if req.recovery_bundle.is_some() { "with new recovery code" } else { "" }).await;
@@ -580,10 +601,8 @@ pub async fn recovery_start(State(state): State<AppState>, ip: ClientIp, Pc(req)
 
 fn decoy_recovery(state: &AppState, username: &str) -> ApiResult<api::RecoveryChallenge> {
     let u = username.as_bytes();
-    let secrets = sealstone_core::identity::AccountSecrets::from_seeds(
-        state.keys.prf("sealstone/v1/decoy-sign", &[u]),
-        state.keys.prf("sealstone/v1/decoy-kem", &[u]),
-    );
+    let secrets =
+        sealstone_core::identity::AccountSecrets::from_seeds(state.keys.prf("sealstone/v1/decoy-sign", &[u]), state.keys.prf("sealstone/v1/decoy-kem", &[u]));
     let created = u64::from_le_bytes(state.keys.prf("sealstone/v1/decoy-time", &[u])[..8].try_into().expect("8 bytes"));
     let now = OffsetDateTime::now_utc().unix_timestamp().max(0) as u64;
     let created_at = now.saturating_sub(created % (365 * 24 * 3600));
@@ -626,29 +645,31 @@ pub async fn recovery_register(State(state): State<AppState>, ip: ClientIp, Pc(r
 pub async fn recovery_finish(State(state): State<AppState>, ip: ClientIp, headers: HeaderMap, Pc(req): Pc<api::RecoveryRegisterFinish>) -> ApiResult<Response> {
     check(&state.limits.auth_per_ip, &rate_key(ip.0))?;
     identity::check_username(&req.username).map_err(|_| ApiError::Forbidden)?;
-    check_bundle(&req.password_bundle)?;
+    check_bundle(&req.password_wrap)?;
     check_bundle(&req.recovery_bundle)?;
+    check_device(&req.device)?;
     let (id, pk, _, _) = account_by_name(&state, &req.username).await.map_err(|_| ApiError::Forbidden)?;
-    let payload = fixed::encode(&(&req.registration_upload, &req.password_bundle, &req.recovery_bundle));
-    api::verify_account_proof(&pk, &req.username, &req.challenge, "recovery-finish", &payload, &req.signature)
-        .map_err(|_| ApiError::Forbidden)?;
+    let payload = fixed::encode(&(&req.registration_upload, &req.password_wrap, &req.recovery_bundle, &req.device));
+    api::verify_account_proof(&pk, &req.username, &req.challenge, "recovery-finish", &payload, &req.signature).map_err(|_| ApiError::Forbidden)?;
     let upload = RegistrationUpload::<Suite>::deserialize(&req.registration_upload).map_err(opaque_err)?;
     let file = ServerRegistration::<Suite>::finish(upload).serialize().to_vec();
     let mut tx = state.db.begin().await?;
     find_challenge(&mut *tx, &req.challenge, "recovery", id, true).await?;
-    sqlx::query("UPDATE accounts SET opaque_file = $2, password_bundle_sealed = $3, recovery_bundle_sealed = $4 WHERE id = $1")
+    sqlx::query("UPDATE accounts SET opaque_file = $2, password_wrap_sealed = $3, recovery_bundle_sealed = $4 WHERE id = $1")
         .bind(id)
         .bind(&file)
-        .bind(&req.password_bundle.0)
+        .bind(&req.password_wrap.0)
         .bind(&req.recovery_bundle.0)
         .execute(&mut *tx)
         .await?;
     // Everyone else is out: whoever had the old password no longer has a session.
     sqlx::query("DELETE FROM sessions WHERE account_id = $1").bind(id).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM pending_registrations WHERE account_id = $1").bind(id).execute(&mut *tx).await?;
-    let ns = session::create(&state, &mut tx, id, &user_agent(&headers), &ip.0.to_string()).await?;
+    sqlx::query("DELETE FROM device_requests WHERE account_id = $1").bind(id).execute(&mut *tx).await?;
+    put_device(&mut tx, id, &req.device).await?;
+    let ns = session::create(&state, &mut tx, id, Some(req.device.device_id), &user_agent(&headers), &ip.0.to_string()).await?;
     audit(&mut *tx, Some(id), "recovered", &ip, "").await;
-    let info = session_info(&mut tx, &state, id, ns.id, ns.unlock_secret).await?;
+    let info = session_info(&mut tx, id, ns.id).await?;
     tx.commit().await?;
     Ok(with_cookie(&state, &ns.token, info))
 }
@@ -657,15 +678,10 @@ pub async fn recovery_finish(State(state): State<AppState>, ip: ClientIp, header
 // Identities
 // ---------------------------------------------------------------------------
 
-pub async fn identity(State(state): State<AppState>, _s: Session, Path(username): Path<String>) -> ApiResult<Pc<api::IdentityLookup>> {
+pub async fn identity(State(state): State<AppState>, _s: Device, Path(username): Path<String>) -> ApiResult<Pc<api::IdentityLookup>> {
     identity::check_username(&username).map_err(|_| ApiError::NotFound)?;
-    let row: Option<(Vec<u8>, i64)> = sqlx::query_as("SELECT identity_record, identity_log_index FROM accounts WHERE username = $1")
-        .bind(&username)
-        .fetch_optional(&state.db)
-        .await?;
+    let row: Option<(Vec<u8>, i64)> =
+        sqlx::query_as("SELECT identity_record, identity_log_index FROM accounts WHERE username = $1").bind(&username).fetch_optional(&state.db).await?;
     let (rec, idx) = row.ok_or(ApiError::NotFound)?;
-    Ok(Pc(api::IdentityLookup {
-        record: fixed::decode(&rec).map_err(|_| ApiError::Internal(anyhow::anyhow!("stored identity")))?,
-        log_index: idx as u64,
-    }))
+    Ok(Pc(api::IdentityLookup { record: fixed::decode(&rec).map_err(|_| ApiError::Internal(anyhow::anyhow!("stored identity")))?, log_index: idx as u64 }))
 }

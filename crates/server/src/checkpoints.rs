@@ -88,9 +88,32 @@ impl WitnessState for PgWitnessState<'_> {
     }
 }
 
-async fn head(state: &AppState) -> anyhow::Result<(u64, Hash)> {
-    let (size, root): (i64, Vec<u8>) = sqlx::query_as("SELECT size, root FROM tlog_head WHERE id = 1").fetch_one(&state.db).await?;
+/// Closes the current batch with a MapRoot leaf (if anything was added
+/// since the last one) and returns the log head: every checkpoint ends on
+/// a MapRoot.
+async fn close_batch(state: &AppState) -> anyhow::Result<(u64, Hash)> {
+    let mut tx = state.db.begin().await?;
+    let mut log = state.log.lock(&mut tx).await.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    if !log.closed() {
+        log.close_batch(&mut tx).await.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    }
+    let (size, root): (i64, Vec<u8>) = sqlx::query_as("SELECT size, root FROM tlog_head WHERE id = 1").fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    log.committed();
     Ok((size as u64, root.as_slice().try_into()?))
+}
+
+/// Devices are now served the checkpoint of `size`: wake writers waiting
+/// for confirmation and keep the map snapshot for it.
+pub async fn mark_served(state: &AppState, size: u64) {
+    state.served.send_if_modified(|v| {
+        let grew = size > *v;
+        if grew {
+            *v = size;
+        }
+        grew
+    });
+    state.log.served(size).await;
 }
 
 /// Stores a servable note and tells devices.
@@ -106,11 +129,10 @@ async fn store(state: &AppState, size: u64, root: &Hash, note: &str) -> anyhow::
     .bind(state.cfg.witness_quorum as i32)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("DELETE FROM tlog_checkpoints WHERE size NOT IN (SELECT size FROM tlog_checkpoints ORDER BY size DESC LIMIT 100)")
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query("DELETE FROM tlog_checkpoints WHERE size NOT IN (SELECT size FROM tlog_checkpoints ORDER BY size DESC LIMIT 100)").execute(&mut *tx).await?;
     events::notify(&mut tx, &Event::Checkpoint { size }).await?;
     tx.commit().await?;
+    mark_served(state, size).await;
     Ok(())
 }
 
@@ -150,7 +172,7 @@ async fn run_inner(state: AppState) -> anyhow::Result<()> {
     let refresh = Duration::from_secs(publish::REFRESH_SECS);
     let mut last: Option<(u64, Instant)> = None;
     loop {
-        match head(&state).await {
+        match close_batch(&state).await {
             Ok((size, root)) if size > 0 => {
                 let due = match last {
                     None => true,
@@ -158,7 +180,10 @@ async fn run_inner(state: AppState) -> anyhow::Result<()> {
                 };
                 if due {
                     if rolled_back(&state, size, &root).await? {
-                        tracing::error!(size, "ALARM: the transparency log is behind, or differs from, a checkpoint already served. Publishing stopped; an operator must investigate.");
+                        tracing::error!(
+                            size,
+                            "ALARM: the transparency log is behind, or differs from, a checkpoint already served. Publishing stopped; an operator must investigate."
+                        );
                         return Ok(());
                     }
                     match &publisher {
@@ -176,7 +201,10 @@ async fn run_inner(state: AppState) -> anyhow::Result<()> {
                                 Ok(r) => {
                                     let alarms: Vec<_> = r.alarms().map(|(w, m)| format!("{w}: {m}")).collect();
                                     if !alarms.is_empty() {
-                                        tracing::error!(?alarms, "ALARM: a witness has evidence this log was rolled back or forked. Publishing stopped; an operator must investigate.");
+                                        tracing::error!(
+                                            ?alarms,
+                                            "ALARM: a witness has evidence this log was rolled back or forked. Publishing stopped; an operator must investigate."
+                                        );
                                         return Ok(());
                                     }
                                     for (w, o) in &r.outcomes {
@@ -203,7 +231,8 @@ async fn run_inner(state: AppState) -> anyhow::Result<()> {
         }
         tokio::select! {
             _ = tokio::time::sleep(interval) => {}
-            _ = state.log_grew.notified() => tokio::time::sleep(Duration::from_millis(100)).await,
+            // Batch writes that arrive together into one checkpoint.
+            _ = state.log_grew.notified() => tokio::time::sleep(Duration::from_millis(150)).await,
         }
     }
 }

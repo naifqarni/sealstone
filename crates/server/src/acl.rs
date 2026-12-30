@@ -30,18 +30,20 @@ pub fn can_write(r: Role) -> bool {
 /// The caller's role in a space, or NotFound (never Forbidden, so outsiders
 /// can't probe which space ids exist).
 pub async fn role<'e, E: sqlx::PgExecutor<'e>>(db: E, space: &[u8; 32], account: i64) -> Result<Role, ApiError> {
-    let r: Option<(String,)> = sqlx::query_as("SELECT role FROM space_members WHERE space_id = $1 AND account_id = $2")
-        .bind(&space[..])
-        .bind(account)
-        .fetch_optional(db)
-        .await?;
+    let r: Option<(String,)> =
+        sqlx::query_as("SELECT role FROM space_members WHERE space_id = $1 AND account_id = $2").bind(&space[..]).bind(account).fetch_optional(db).await?;
     r.and_then(|(s,)| parse_role(&s)).ok_or(ApiError::NotFound)
 }
 
 /// Parses a 32-byte id written as 64 lower-case hex digits (one spelling per id).
 pub fn parse_id(hex_id: &str) -> Result<[u8; 32], ApiError> {
-    let mut out = [0u8; 32];
-    if hex_id.len() != 64 || !hex_id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) || hex::decode_to_slice(hex_id, &mut out).is_err() {
+    parse_hex(hex_id)
+}
+
+/// N bytes from exactly 2N lowercase hex digits; anything else is 404.
+pub fn parse_hex<const N: usize>(hex_id: &str) -> Result<[u8; N], ApiError> {
+    let mut out = [0u8; N];
+    if hex_id.len() != 2 * N || !hex_id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) || hex::decode_to_slice(hex_id, &mut out).is_err() {
         return Err(ApiError::NotFound);
     }
     Ok(out)

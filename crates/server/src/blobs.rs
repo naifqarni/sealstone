@@ -10,19 +10,14 @@ use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 
 use crate::acl::{self, Role};
-use sealstone_core::content::MAX_BLOB_BYTES as MAX_BLOB;
 use crate::error::{ApiError, ApiResult};
 use crate::limits;
-use crate::session::Session;
+use crate::session::Device;
 use crate::state::AppState;
+use sealstone_core::content::MAX_BLOB_BYTES as MAX_BLOB;
 
 /// PUT /api/v1/spaces/{space}/blobs/{blob}
-pub async fn put(
-    State(state): State<AppState>,
-    s: Session,
-    Path((space_hex, blob_hex)): Path<(String, String)>,
-    body: Body,
-) -> ApiResult<StatusCode> {
+pub async fn put(State(state): State<AppState>, Device(s): Device, Path((space_hex, blob_hex)): Path<(String, String)>, body: Body) -> ApiResult<StatusCode> {
     let space = acl::parse_id(&space_hex)?;
     let blob = acl::parse_id(&blob_hex)?;
     limits::check(&state.limits.writes_per_account, &s.account_id)?;
@@ -32,11 +27,8 @@ pub async fn put(
     }
 
     // Already stored: idempotent success without re-reading the body.
-    let exists: Option<(i64,)> = sqlx::query_as("SELECT size FROM blobs WHERE space_id = $1 AND blob_id = $2")
-        .bind(&space[..])
-        .bind(&blob[..])
-        .fetch_optional(&state.db)
-        .await?;
+    let exists: Option<(i64,)> =
+        sqlx::query_as("SELECT size FROM blobs WHERE space_id = $1 AND blob_id = $2").bind(&space[..]).bind(&blob[..]).fetch_optional(&state.db).await?;
     if exists.is_some() {
         return Ok(StatusCode::OK);
     }
@@ -74,16 +66,14 @@ pub async fn put(
     if reserved.is_none() {
         return Err(ApiError::QuotaExceeded);
     }
-    let inserted = sqlx::query(
-        "INSERT INTO blobs (space_id, blob_id, size, uploader) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING",
-    )
-    .bind(&space[..])
-    .bind(&blob[..])
-    .bind(size)
-    .bind(s.account_id)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
+    let inserted = sqlx::query("INSERT INTO blobs (space_id, blob_id, size, uploader) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING")
+        .bind(&space[..])
+        .bind(&blob[..])
+        .bind(size)
+        .bind(s.account_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
     if inserted == 0 {
         // A concurrent upload of the same chunk won; don't charge twice.
         tx.rollback().await?;
@@ -97,15 +87,12 @@ pub async fn put(
 }
 
 /// GET /api/v1/spaces/{space}/blobs/{blob}
-pub async fn get(State(state): State<AppState>, s: Session, Path((space_hex, blob_hex)): Path<(String, String)>) -> ApiResult<Response> {
+pub async fn get(State(state): State<AppState>, Device(s): Device, Path((space_hex, blob_hex)): Path<(String, String)>) -> ApiResult<Response> {
     let space = acl::parse_id(&space_hex)?;
     let blob = acl::parse_id(&blob_hex)?;
     acl::role(&state.db, &space, s.account_id).await?;
-    let known: Option<(i64,)> = sqlx::query_as("SELECT size FROM blobs WHERE space_id = $1 AND blob_id = $2")
-        .bind(&space[..])
-        .bind(&blob[..])
-        .fetch_optional(&state.db)
-        .await?;
+    let known: Option<(i64,)> =
+        sqlx::query_as("SELECT size FROM blobs WHERE space_id = $1 AND blob_id = $2").bind(&space[..]).bind(&blob[..]).fetch_optional(&state.db).await?;
     if known.is_none() {
         return Err(ApiError::NotFound);
     }
@@ -122,7 +109,7 @@ pub async fn get(State(state): State<AppState>, s: Session, Path((space_hex, blo
 }
 
 /// DELETE /api/v1/spaces/{space}/blobs/{blob} (owners only)
-pub async fn delete(State(state): State<AppState>, s: Session, Path((space_hex, blob_hex)): Path<(String, String)>) -> ApiResult<StatusCode> {
+pub async fn delete(State(state): State<AppState>, Device(s): Device, Path((space_hex, blob_hex)): Path<(String, String)>) -> ApiResult<StatusCode> {
     let space = acl::parse_id(&space_hex)?;
     let blob = acl::parse_id(&blob_hex)?;
     limits::check(&state.limits.writes_per_account, &s.account_id)?;

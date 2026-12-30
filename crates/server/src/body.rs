@@ -16,10 +16,7 @@ impl<S: Send + Sync, T: DeserializeOwned + Serialize> FromRequest<S> for Pc<T> {
     type Rejection = ApiError;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        let ct_ok = req
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .is_some_and(|v| v.as_bytes() == b"application/octet-stream");
+        let ct_ok = req.headers().get(header::CONTENT_TYPE).is_some_and(|v| v.as_bytes() == b"application/octet-stream");
         if !ct_ok {
             return Err(ApiError::BadRequest("Content-Type must be application/octet-stream"));
         }

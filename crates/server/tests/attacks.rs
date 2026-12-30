@@ -2,9 +2,10 @@
 
 mod common;
 
-use common::{Device, Opts, TestServer, now};
+use common::{Opts, TestDevice as Device, TestServer, now};
+use sealstone_core::account::DeviceState;
 use sealstone_core::api::{self, AclChange};
-use sealstone_core::client::{ClientError, Session, Transport};
+use sealstone_core::client::{ClientError, Login, Session, Transport};
 use sealstone_core::fixed;
 use sealstone_core::space::{self, Role};
 use sealstone_server::config::SignupMode;
@@ -12,9 +13,14 @@ use sealstone_server::config::SignupMode;
 const PW: &str = "copper lantern quietly orbits 77";
 
 async fn user(srv: &TestServer, name: &str) -> (Device, Session) {
-    let d = srv.device();
-    let s = Session::signup(&d, srv.cfg.clone(), name, PW, None, now()).await.unwrap().session;
+    let (d, s, _) = user_dev(srv, name).await;
     (d, s)
+}
+
+async fn user_dev(srv: &TestServer, name: &str) -> (Device, Session, DeviceState) {
+    let d = srv.device();
+    let su = Session::signup(&d, srv.cfg.clone(), name, PW, None, "Laptop", now()).await.unwrap();
+    (d, su.session, su.device)
 }
 
 fn hex(b: &[u8]) -> String {
@@ -66,7 +72,15 @@ async fn signed_out_requests_are_refused() {
     let _ = owner_dev;
     let anon = srv.device();
     let sp = hex(&owner.personal_space);
-    for p in ["/session", "/sessions", "/spaces", &format!("/spaces/{sp}"), &format!("/spaces/{sp}/entries"), "/identities/sara", &format!("/spaces/{sp}/blobs/{}", hex(&[0; 32]))] {
+    for p in [
+        "/session",
+        "/sessions",
+        "/spaces",
+        &format!("/spaces/{sp}"),
+        &format!("/spaces/{sp}/entries"),
+        "/identities/sara",
+        &format!("/spaces/{sp}/blobs/{}", hex(&[0; 32])),
+    ] {
         assert_eq!(status(anon.get(p).await), 401, "GET {p}");
     }
     let inc = fixed::encode(&api::InclusionRequest { size: 1, indices: vec![0] });
@@ -166,7 +180,15 @@ async fn entries_must_be_signed_by_the_caller_and_follow_the_head() {
     let req = fixed::encode(&api::AppendEntry { entry: bytes, acl: None });
     assert_eq!(status(sd.post(&format!("/spaces/{}/entries", hex(&fin)), req).await), 400);
     // Wrong content type.
-    let r = sd.http.post(sd.url(&format!("/spaces/{}/entries", hex(&fin)))).header(api::CSRF_HEADER, "1").header("content-type", "application/json").body("{}").send().await.unwrap();
+    let r = sd
+        .http
+        .post(sd.url(&format!("/spaces/{}/entries", hex(&fin))))
+        .header(api::CSRF_HEADER, "1")
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), 400);
 }
 
@@ -229,20 +251,20 @@ async fn blob_checks_and_quota() {
 async fn signup_modes_and_invites() {
     let srv = TestServer::start_with(Opts { signup: SignupMode::Invite, ..Default::default() }).await;
     let d = srv.device();
-    assert!(Session::signup(&d, srv.cfg.clone(), "sara", PW, None, now()).await.is_err());
-    assert!(Session::signup(&d, srv.cfg.clone(), "sara", PW, Some("0000-bad".into()), now()).await.is_err());
+    assert!(Session::signup(&d, srv.cfg.clone(), "sara", PW, None, "Laptop", now()).await.is_err());
+    assert!(Session::signup(&d, srv.cfg.clone(), "sara", PW, Some("0000-bad".into()), "Laptop", now()).await.is_err());
     let code = sealstone_server::auth::create_invite(&srv.state, 1, "test").await.unwrap();
-    Session::signup(&d, srv.cfg.clone(), "sara", PW, Some(code.clone()), now()).await.unwrap();
+    Session::signup(&d, srv.cfg.clone(), "sara", PW, Some(code.clone()), "Laptop", now()).await.unwrap();
     // Single use.
-    assert!(Session::signup(&srv.device(), srv.cfg.clone(), "ali", PW, Some(code), now()).await.is_err());
+    assert!(Session::signup(&srv.device(), srv.cfg.clone(), "ali", PW, Some(code), "Laptop", now()).await.is_err());
 
     let closed = TestServer::start_with(Opts { signup: SignupMode::Closed, ..Default::default() }).await;
-    assert!(Session::signup(&closed.device(), closed.cfg.clone(), "sara", PW, None, now()).await.is_err());
+    assert!(Session::signup(&closed.device(), closed.cfg.clone(), "sara", PW, None, "Laptop", now()).await.is_err());
 
     // Taken usernames.
     let open = TestServer::start().await;
-    Session::signup(&open.device(), open.cfg.clone(), "sara", PW, None, now()).await.unwrap();
-    assert!(Session::signup(&open.device(), open.cfg.clone(), "sara", PW, None, now()).await.is_err());
+    Session::signup(&open.device(), open.cfg.clone(), "sara", PW, None, "Laptop", now()).await.unwrap();
+    assert!(Session::signup(&open.device(), open.cfg.clone(), "sara", PW, None, "Laptop", now()).await.is_err());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -258,17 +280,17 @@ async fn login_attempts_are_single_use_and_throttled() {
     assert_eq!(status(a), status(b));
 
     // Finishing an unknown or reused attempt fails.
-    let fin = fixed::encode(&api::LoginFinish { login_id: [0; 16], credential_finalization: vec![0; 64] });
+    let fin = fixed::encode(&api::LoginFinish { login_id: [0; 16], credential_finalization: vec![0; 64], device_id: None });
     assert_eq!(status(anon.post("/login/finish", fin).await), 401);
 
     // Unfinished or failed sign-ins count (OPAQUE detects a wrong password on
     // the device). After ten, even the right password waits; other users don't.
     for _ in 0..9 {
-        assert!(matches!(Session::login(&srv.device(), srv.cfg.clone(), "sara", "wrong password here 1").await, Err(ClientError::WrongPassword)));
+        assert!(matches!(Session::login(&srv.device(), srv.cfg.clone(), "sara", "wrong password here 1", None).await, Err(ClientError::WrongPassword)));
     }
     let (_d2, _ali) = user(&srv, "ali").await;
-    Session::login(&srv.device(), srv.cfg.clone(), "ali", PW).await.unwrap();
-    let r = Session::login(&srv.device(), srv.cfg.clone(), "sara", PW).await;
+    Session::login(&srv.device(), srv.cfg.clone(), "ali", PW, None).await.unwrap();
+    let r = Session::login(&srv.device(), srv.cfg.clone(), "sara", PW, None).await;
     assert!(matches!(r, Err(ClientError::Server { status: 429, .. })), "{:?}", r.err());
     // The throttle is per source; that's what keeps strangers from locking the owner out.
     let n: u32 = sealstone_server::limits::FailureCounter::PER_SOURCE;
@@ -297,15 +319,14 @@ async fn recovery_does_not_reveal_accounts() {
     }
     let (n,): (i64,) = sqlx::query_as("SELECT count(*) FROM pending_registrations WHERE purpose = 'recovery'").fetch_one(&srv.state.db).await.unwrap();
     assert!(n <= 4);
-
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sessions_list_and_revoke() {
     let srv = TestServer::start().await;
-    let (d1, s1) = user(&srv, "sara").await;
+    let (d1, s1, laptop) = user_dev(&srv, "sara").await;
     let d2 = srv.device();
-    let s2 = Session::login(&d2, srv.cfg.clone(), "sara", PW).await.unwrap();
+    let Login::Ready(s2) = Session::login(&d2, srv.cfg.clone(), "sara", PW, Some(&laptop)).await.unwrap() else { panic!("device") };
     let list = s1.sessions(&d1).await.unwrap();
     assert_eq!(list.sessions.len(), 2);
     assert_eq!(list.sessions.iter().filter(|s| s.current).count(), 1);
@@ -382,7 +403,7 @@ async fn live_updates_socket() {
     assert!(tokio_tungstenite::connect_async(req).await.is_err());
 
     // Signed-in socket with the right origin gets a notice when a space changes.
-    let (token, _) = mint_session(&srv, "sara").await;
+    let (token, _) = mint_session(&srv, "sara", Some(*s.device_id())).await;
     let mut req = ws_url.into_client_request().unwrap();
     req.headers_mut().insert("origin", HeaderValue::from_str(&srv.base).unwrap());
     req.headers_mut().insert("cookie", HeaderValue::from_str(&format!("sealstone_dev={token}")).unwrap());
@@ -407,7 +428,7 @@ async fn live_updates_socket() {
 }
 
 /// Signs in over raw HTTP and returns the cookie token (hex) and session info.
-async fn mint_session(srv: &TestServer, username: &str) -> (String, api::SessionInfo) {
+async fn mint_session(srv: &TestServer, username: &str, device_id: Option<api::DeviceId>) -> (String, api::SessionInfo) {
     use opaque_ke::{ClientLogin, ClientLoginFinishParameters, CredentialResponse};
     use sealstone_core::auth::{self, ActiveSuite as S};
     let http = reqwest::Client::new();
@@ -419,13 +440,144 @@ async fn mint_session(srv: &TestServer, username: &str) -> (String, api::Session
     let resp = CredentialResponse::<S>::deserialize(&st.credential_response).unwrap();
     let fin = c
         .state
-        .finish(&mut auth::rng(), PW.as_bytes(), resp, ClientLoginFinishParameters::new(Some(auth::CONTEXT), auth::identifiers(username, common::ORIGIN_LOG), None))
+        .finish(
+            &mut auth::rng(),
+            PW.as_bytes(),
+            resp,
+            ClientLoginFinishParameters::new(Some(auth::CONTEXT), auth::identifiers(username, common::ORIGIN_LOG), None),
+        )
         .unwrap();
-    let body = fixed::encode(&api::LoginFinish { login_id: st.login_id, credential_finalization: fin.message.serialize().to_vec() });
+    let body = fixed::encode(&api::LoginFinish { login_id: st.login_id, credential_finalization: fin.message.serialize().to_vec(), device_id });
     let r = http.post(url("/login/finish")).header(api::CSRF_HEADER, "1").header("content-type", api::CONTENT_TYPE).body(body).send().await.unwrap();
     assert_eq!(r.status(), 200);
     let cookie = r.headers()["set-cookie"].to_str().unwrap().to_string();
     let token = cookie.split(';').next().unwrap().split_once('=').unwrap().1.to_string();
     let info = fixed::decode(&r.bytes().await.unwrap()).unwrap();
     (token, info)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn log_ends_on_map_roots_and_proves_absence() {
+    use sealstone_core::api::LogLeaf;
+    use sealstone_core::map;
+    let srv = TestServer::start().await;
+    let (d, _s) = user(&srv, "sara").await;
+    srv.wait_witnessed().await;
+    let cp = String::from_utf8(d.get("/log/checkpoint").await.unwrap()).unwrap();
+    let size = srv.cfg.trust.verify(&cp, now()).unwrap().checkpoint.size;
+    // The served checkpoint's last leaf is a MapRoot covering everything before it.
+    let raw: api::LeafBytes = fixed::decode(&d.get(&format!("/log/leaf?index={}", size - 1)).await.unwrap()).unwrap();
+    let LogLeaf::MapRoot { root, covers } = fixed::decode(&raw.0).unwrap() else { panic!("not a map root") };
+    assert_eq!(covers, size - 1);
+    // Every leaf replays under the map rules (what an auditing witness does).
+    let batch: api::LeafBatch = fixed::decode(&d.get(&format!("/log/leaves?start=0&end={size}")).await.unwrap()).unwrap();
+    let mut a = map::Auditor::default();
+    for l in &batch.leaves {
+        a.push(&l.0).unwrap();
+    }
+    assert_eq!(a.map.root(), root);
+    // Proofs: sara present, a stranger absent.
+    let keys = vec![api::HashBytes(map::user_key("sara")), api::HashBytes(map::user_key("nobody"))];
+    let r: api::MapProofResponse =
+        fixed::decode(&d.post("/map/proofs", fixed::encode(&api::MapProofRequest { size, keys: keys.clone() })).await.unwrap()).unwrap();
+    assert!(map::verify(&root, &keys[0].0, &r.proofs[0]).unwrap().is_some());
+    assert!(map::verify(&root, &keys[1].0, &r.proofs[1]).unwrap().is_none());
+    // Sizes the server never published, and bounds.
+    assert_eq!(status(d.post("/map/proofs", fixed::encode(&api::MapProofRequest { size: size - 1, keys: keys.clone() })).await), 409);
+    assert_eq!(status(d.post("/map/proofs", fixed::encode(&api::MapProofRequest { size, keys: vec![keys[0]; 257] })).await), 400);
+    assert_eq!(status(d.get(&format!("/log/leaf?index={size}")).await), 404);
+    assert_eq!(status(d.get(&format!("/log/leaves?start=0&end={}", size + 1)).await), 400);
+    assert_eq!(status(d.get("/log/leaves?start=0&end=1001").await), 400);
+    // Leaves are public (auditors), map proofs need a device session.
+    let anon = srv.device();
+    assert_eq!(status(anon.get("/log/leaves?start=0&end=1").await), 200);
+    assert_eq!(status(anon.post("/map/proofs", fixed::encode(&api::MapProofRequest { size, keys })).await), 401);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn devices_need_approval_and_requests_are_private() {
+    let srv = TestServer::start().await;
+    let (laptop_d, laptop, laptop_state) = user_dev(&srv, "sara").await;
+    srv.wait_witnessed().await;
+
+    // The password alone: a session with no device. It can ask for the
+    // keys and nothing else.
+    let phone_d = srv.device();
+    let Login::NeedsApproval(mut pending) = Session::login(&phone_d, srv.cfg.clone(), "sara", PW, None).await.unwrap() else { panic!("needs approval") };
+    for path in ["/spaces", "/devices/requests", "/sessions", "/identities/sara"] {
+        assert_eq!(status(phone_d.get(path).await), 403, "{path}");
+    }
+    assert_eq!(status(phone_d.delete(&format!("/devices/{}", hex(&laptop_state.device_id))).await), 403);
+    let mine = laptop.personal_space;
+    assert_eq!(status(phone_d.get(&format!("/spaces/{}/entries", hex(&mine))).await), 403);
+
+    // Logging in with a device id that isn't this account's binds nothing.
+    let other = srv.device();
+    let (ali_d, _, ali_state) = user_dev(&srv, "ali").await;
+    let mut wrong = laptop_state.clone();
+    wrong.device_id = ali_state.device_id;
+    assert!(matches!(Session::login(&other, srv.cfg.clone(), "sara", PW, Some(&wrong)).await.unwrap(), Login::NeedsApproval(_)));
+
+    let code = pending.request_device(&phone_d, "Phone").await.unwrap();
+    let reqs = laptop.pending_devices(&laptop_d).await.unwrap();
+    assert_eq!(reqs.len(), 1);
+    let rid = hex(&reqs[0].request_id);
+    // Another session of the same account can't poll, or register with, it.
+    assert_eq!(status(other.get(&format!("/devices/requests/{rid}")).await), 404);
+    // Registering before approval is refused.
+    let reg = |sig: [u8; 64]| {
+        fixed::encode(&api::DeviceRegister {
+            request_id: reqs[0].request_id,
+            device: api::DeviceRegistration { device_id: reqs[0].device_id, name: "Phone".into(), bundle: sealstone_core::account::SealedBundle(vec![1; 100]) },
+            signature: sig,
+        })
+    };
+    assert_eq!(status(phone_d.post("/devices/register", reg([0; 64])).await), 403);
+    // Someone else's device can't approve it.
+    assert_eq!(status(ali_d.post(&format!("/devices/requests/{rid}/approve"), fixed::encode(&api::DeviceApproval { sealed: vec![1; 10] })).await), 404);
+    laptop.approve_device(&laptop_d, &reqs[0], &code).await.unwrap();
+    // Approval works once.
+    assert_eq!(status(laptop_d.post(&format!("/devices/requests/{rid}/approve"), fixed::encode(&api::DeviceApproval { sealed: vec![1; 10] })).await), 404);
+    let (phone, phone_state) = pending.poll(&phone_d).await.unwrap().unwrap();
+    // Collected once: a second poll finds nothing.
+    assert_eq!(status(phone_d.get(&format!("/devices/requests/{rid}")).await), 404);
+    // Now a device session: spaces work.
+    assert_eq!(status(phone_d.get("/spaces").await), 200);
+    assert_eq!(phone.devices(&phone_d).await.unwrap().devices.len(), 2);
+    let _ = phone_state;
+
+    // A forged registration (no account-key signature) is refused, even
+    // with a collected approval.
+    let d4 = srv.device();
+    let Login::NeedsApproval(mut p4) = Session::login(&d4, srv.cfg.clone(), "sara", PW, None).await.unwrap() else { panic!() };
+    let code4 = p4.request_device(&d4, "Tablet").await.unwrap();
+    let r4 = laptop.pending_devices(&laptop_d).await.unwrap().remove(0);
+    laptop.approve_device(&laptop_d, &r4, &code4).await.unwrap();
+    let _: api::DeviceRequestStatus = fixed::decode(&d4.get(&format!("/devices/requests/{}", hex(&r4.request_id))).await.unwrap()).unwrap();
+    let forged = fixed::encode(&api::DeviceRegister {
+        request_id: r4.request_id,
+        device: api::DeviceRegistration { device_id: r4.device_id, name: "Tablet".into(), bundle: sealstone_core::account::SealedBundle(vec![1; 100]) },
+        signature: [7; 64],
+    });
+    assert_eq!(status(d4.post("/devices/register", forged).await), 403);
+
+    // At most five pending requests per account (the tablet's is one).
+    for i in 0..5 {
+        let dn = srv.device();
+        let Login::NeedsApproval(mut p) = Session::login(&dn, srv.cfg.clone(), "sara", PW, None).await.unwrap() else { panic!() };
+        let r = p.request_device(&dn, &format!("Extra {i}")).await;
+        if i < 4 {
+            r.unwrap();
+        } else {
+            assert!(matches!(r, Err(ClientError::Server { status: 429, .. })), "{r:?}");
+        }
+    }
+
+    // Removing the phone signs it out.
+    laptop.remove_device(&laptop_d, &phone_state_id(&phone)).await.unwrap();
+    assert_eq!(status(phone_d.get("/session").await), 401);
+}
+
+fn phone_state_id(s: &Session) -> api::DeviceId {
+    *s.device_id()
 }

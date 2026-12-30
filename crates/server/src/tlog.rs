@@ -83,4 +83,3 @@ pub async fn append_leaf(tx: &mut PgConnection, size: u64, leaf: &[u8]) -> anyho
     sqlx::query("UPDATE tlog_head SET size = $1, root = $2 WHERE id = 1").bind(new_size as i64).bind(&root[..]).execute(&mut *tx).await?;
     Ok((index, root))
 }
-

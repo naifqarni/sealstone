@@ -15,7 +15,7 @@ use tokio::sync::broadcast;
 
 use crate::config::limits;
 use crate::error::{ApiError, ApiResult};
-use crate::session::Session;
+use crate::session::{Device, Session};
 use crate::state::AppState;
 
 pub const CHANNEL: &str = "sealstone_events";
@@ -79,6 +79,10 @@ pub async fn listen(state: AppState) {
                         match l.recv().await {
                             Ok(n) => {
                                 if let Some(ev) = Event::decode(n.payload()) {
+                                    if let Event::Checkpoint { size } = ev {
+                                        // Possibly published by another instance.
+                                        crate::checkpoints::mark_served(&state, size).await;
+                                    }
                                     let _ = state.events.send(ev);
                                 }
                             }
@@ -97,10 +101,7 @@ pub async fn listen(state: AppState) {
 }
 
 async fn member_spaces(state: &AppState, account: i64) -> Result<HashSet<[u8; 32]>, sqlx::Error> {
-    let rows: Vec<(Vec<u8>,)> = sqlx::query_as("SELECT space_id FROM space_members WHERE account_id = $1")
-        .bind(account)
-        .fetch_all(&state.db)
-        .await?;
+    let rows: Vec<(Vec<u8>,)> = sqlx::query_as("SELECT space_id FROM space_members WHERE account_id = $1").bind(account).fetch_all(&state.db).await?;
     Ok(rows.into_iter().filter_map(|(v,)| v.try_into().ok()).collect())
 }
 
@@ -129,7 +130,7 @@ impl Drop for StreamGuard {
 /// hijacking.
 pub async fn stream(
     State(state): State<AppState>,
-    s: Session,
+    Device(s): Device,
     headers: axum::http::HeaderMap,
     ws: axum::extract::ws::WebSocketUpgrade,
 ) -> ApiResult<axum::response::Response> {
@@ -152,10 +153,7 @@ pub async fn stream(
             return Err(e.into());
         }
     };
-    Ok(ws
-        .max_message_size(1024)
-        .max_frame_size(1024)
-        .on_upgrade(move |socket| run_socket(state, s, spaces, socket, guard)))
+    Ok(ws.max_message_size(1024).max_frame_size(1024).on_upgrade(move |socket| run_socket(state, s, spaces, socket, guard)))
 }
 
 fn frame(ev: &api::Event) -> axum::extract::ws::Message {
@@ -216,11 +214,7 @@ mod tests {
 
     #[test]
     fn roundtrip() {
-        for ev in [
-            Event::Entry { space: [3; 32], next_seq: 9 },
-            Event::Checkpoint { size: 12 },
-            Event::Membership { space: [1; 32], account: 77 },
-        ] {
+        for ev in [Event::Entry { space: [3; 32], next_seq: 9 }, Event::Checkpoint { size: 12 }, Event::Membership { space: [1; 32], account: 77 }] {
             assert_eq!(Event::decode(&ev.encode()), Some(ev));
         }
         assert_eq!(Event::decode("e:zz:1"), None);

@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 use crate::body::Pc;
 use crate::error::{ApiError, ApiResult};
-use crate::session::Session;
+use crate::session::Device;
 use crate::state::AppState;
 use crate::tlog::{self, PgNodes};
 
@@ -32,7 +32,7 @@ pub async fn checkpoint(State(state): State<AppState>) -> ApiResult<Response> {
 }
 
 /// POST /log/inclusion: proofs for several leaves against the tree of `size`.
-pub async fn inclusion(State(state): State<AppState>, _s: Session, Pc(req): Pc<api::InclusionRequest>) -> ApiResult<Pc<api::InclusionResponse>> {
+pub async fn inclusion(State(state): State<AppState>, _s: Device, Pc(req): Pc<api::InclusionRequest>) -> ApiResult<Pc<api::InclusionResponse>> {
     if req.indices.len() > MAX_PROOFS_PER_REQUEST {
         return Err(ApiError::BadRequest("too many indices"));
     }
@@ -64,4 +64,57 @@ pub async fn consistency(State(state): State<AppState>, Query(q): Query<Consiste
     }
     let p = tlog::consistency_proof(&mut PgNodes(&mut conn), q.old, q.new).await?;
     Ok(Pc(api::ConsistencyResponse { proof: p.into_iter().map(api::HashBytes).collect() }))
+}
+
+#[derive(Deserialize)]
+pub struct LeafQuery {
+    index: u64,
+}
+
+/// GET /log/leaf?index=: one leaf's bytes (devices fetch each checkpoint's
+/// last leaf, its MapRoot). Public, like the leaves themselves: auditors
+/// and witnesses replay them.
+pub async fn leaf(State(state): State<AppState>, Query(q): Query<LeafQuery>) -> ApiResult<Pc<api::LeafBytes>> {
+    let mut conn = state.db.acquire().await?;
+    if q.index >= tree_size(&mut conn).await? {
+        return Err(ApiError::NotFound);
+    }
+    let (b,): (Vec<u8>,) = sqlx::query_as("SELECT leaf FROM tlog_leaves WHERE idx = $1").bind(q.index as i64).fetch_one(&mut *conn).await?;
+    Ok(Pc(api::LeafBytes(b)))
+}
+
+pub const MAX_LEAVES_PER_REQUEST: u64 = 1000;
+
+#[derive(Deserialize)]
+pub struct LeavesQuery {
+    start: u64,
+    end: u64,
+}
+
+/// GET /log/leaves?start=&end= (at most 1000), within the served tree.
+pub async fn leaves(State(state): State<AppState>, Query(q): Query<LeavesQuery>) -> ApiResult<Pc<api::LeafBatch>> {
+    let mut conn = state.db.acquire().await?;
+    let size = tree_size(&mut conn).await?;
+    if q.end < q.start || q.end - q.start > MAX_LEAVES_PER_REQUEST || q.end > size {
+        return Err(ApiError::BadRequest("range out of bounds"));
+    }
+    let rows: Vec<(Vec<u8>,)> = sqlx::query_as("SELECT leaf FROM tlog_leaves WHERE idx >= $1 AND idx < $2 ORDER BY idx")
+        .bind(q.start as i64)
+        .bind(q.end as i64)
+        .fetch_all(&mut *conn)
+        .await?;
+    Ok(Pc(api::LeafBatch { leaves: rows.into_iter().map(|(b,)| api::LeafBytes(b)).collect() }))
+}
+
+pub const MAX_MAP_KEYS_PER_REQUEST: usize = 256;
+
+/// POST /map/proofs: proofs against the MapRoot that ends the checkpoint of
+/// `size`. 409 stale_map when that map is no longer kept: refresh first.
+pub async fn map_proofs(State(state): State<AppState>, _s: Device, Pc(req): Pc<api::MapProofRequest>) -> ApiResult<Pc<api::MapProofResponse>> {
+    if req.keys.len() > MAX_MAP_KEYS_PER_REQUEST {
+        return Err(ApiError::BadRequest("too many keys"));
+    }
+    let map = if req.size == 0 { Some(sealstone_core::map::Map::default()) } else { state.log.snapshot(req.size).await };
+    let map = map.ok_or(ApiError::Conflict("stale_map"))?;
+    Ok(Pc(api::MapProofResponse { proofs: req.keys.iter().map(|k| map.prove(&k.0)).collect() }))
 }

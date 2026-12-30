@@ -188,11 +188,7 @@ impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        parts
-            .extensions
-            .get::<ClientIp>()
-            .copied()
-            .ok_or(ApiError::Internal(anyhow::anyhow!("client address missing")))
+        parts.extensions.get::<ClientIp>().copied().ok_or(ApiError::Internal(anyhow::anyhow!("client address missing")))
     }
 }
 

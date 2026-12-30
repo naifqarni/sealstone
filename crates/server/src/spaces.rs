@@ -17,24 +17,25 @@ use crate::config::limits;
 use crate::error::{ApiError, ApiResult};
 use crate::events::{self, Event};
 use crate::limits::check;
-use crate::session::Session;
+use crate::logmap::LogWriter;
+use crate::session::{Device, Session};
 use crate::state::AppState;
-use crate::tlog;
 
-/// Inserts an entry the caller has checked, appends its log leaf at
-/// `log_size`, and moves the space head. Returns the leaf index.
-/// The caller holds the space row lock (or created the space) and the log head lock.
+/// Inserts an entry the caller has checked, appends its log leaf, and
+/// moves the space head. Returns the leaf index. The caller holds the
+/// space row lock (or created the space) and the log writer.
+#[allow(clippy::too_many_arguments)]
 pub async fn store_entry(
     tx: &mut sqlx::PgConnection,
+    log: &mut LogWriter<'_>,
     space: &[u8; 32],
     seq: u64,
+    epoch: u64,
     bytes: &[u8],
     hash: &[u8; 32],
     author: i64,
-    log_size: u64,
 ) -> ApiResult<u64> {
-    let leaf = LogLeaf::Entry { space: *space, seq, entry_hash: *hash }.encode();
-    let (index, _) = tlog::append_leaf(&mut *tx, log_size, &leaf).await?;
+    let index = log.append(&mut *tx, &LogLeaf::Entry { space: *space, seq, entry_hash: *hash, epoch }).await?;
     sqlx::query("INSERT INTO entries (space_id, seq, entry, entry_hash, log_index, author) VALUES ($1,$2,$3,$4,$5,$6)")
         .bind(&space[..])
         .bind(seq as i64)
@@ -55,7 +56,7 @@ pub async fn store_entry(
     Ok(index)
 }
 
-pub async fn list(State(state): State<AppState>, s: Session) -> ApiResult<Pc<api::SpaceList>> {
+pub async fn list(State(state): State<AppState>, Device(s): Device) -> ApiResult<Pc<api::SpaceList>> {
     let rows: Vec<(Vec<u8>, String, i64)> = sqlx::query_as(
         "SELECT sp.id, m.role, sp.next_seq FROM space_members m JOIN spaces sp ON sp.id = m.space_id
           WHERE m.account_id = $1 ORDER BY sp.created_at",
@@ -70,7 +71,7 @@ pub async fn list(State(state): State<AppState>, s: Session) -> ApiResult<Pc<api
     Ok(Pc(api::SpaceList { spaces }))
 }
 
-pub async fn info(State(state): State<AppState>, s: Session, Path(space_hex): Path<String>) -> ApiResult<Pc<api::SpaceSummary>> {
+pub async fn info(State(state): State<AppState>, Device(s): Device, Path(space_hex): Path<String>) -> ApiResult<Pc<api::SpaceSummary>> {
     let space = acl::parse_id(&space_hex)?;
     let role = acl::role(&state.db, &space, s.account_id).await?;
     let (next,): (i64,) = sqlx::query_as("SELECT next_seq FROM spaces WHERE id = $1").bind(&space[..]).fetch_one(&state.db).await?;
@@ -86,7 +87,7 @@ pub struct EntriesQuery {
 
 pub async fn entries(
     State(state): State<AppState>,
-    s: Session,
+    Device(s): Device,
     Path(space_hex): Path<String>,
     Query(q): Query<EntriesQuery>,
 ) -> ApiResult<Pc<api::EntryBatch>> {
@@ -94,24 +95,20 @@ pub async fn entries(
     acl::role(&state.db, &space, s.account_id).await?;
     let from = i64::try_from(q.from).map_err(|_| ApiError::BadRequest("from"))?;
     let limit = q.limit.unwrap_or(limits::MAX_ENTRIES_PAGE as u64).clamp(1, limits::MAX_ENTRIES_PAGE as u64) as i64;
-    let rows: Vec<(Vec<u8>, i64)> =
-        sqlx::query_as("SELECT entry, log_index FROM entries WHERE space_id = $1 AND seq >= $2 ORDER BY seq LIMIT $3")
-            .bind(&space[..])
-            .bind(from)
-            .bind(limit)
-            .fetch_all(&state.db)
-            .await?;
+    let rows: Vec<(Vec<u8>, i64)> = sqlx::query_as("SELECT entry, log_index FROM entries WHERE space_id = $1 AND seq >= $2 ORDER BY seq LIMIT $3")
+        .bind(&space[..])
+        .bind(from)
+        .bind(limit)
+        .fetch_all(&state.db)
+        .await?;
     let (next,): (i64,) = sqlx::query_as("SELECT next_seq FROM spaces WHERE id = $1").bind(&space[..]).fetch_one(&state.db).await?;
-    Ok(Pc(api::EntryBatch {
-        entries: rows.into_iter().map(|(bytes, idx)| api::StoredEntry { bytes, log_index: idx as u64 }).collect(),
-        next_seq: next as u64,
-    }))
+    Ok(Pc(api::EntryBatch { entries: rows.into_iter().map(|(bytes, idx)| api::StoredEntry { bytes, log_index: idx as u64 }).collect(), next_seq: next as u64 }))
 }
 
 /// POST /spaces/{id}/entries. A seq-0 entry creates the space.
 pub async fn append(
     State(state): State<AppState>,
-    s: Session,
+    Device(s): Device,
     Path(space_hex): Path<String>,
     Pc(req): Pc<api::AppendEntry>,
 ) -> ApiResult<Pc<api::AppendResult>> {
@@ -127,20 +124,14 @@ pub async fn append(
     }
 
     let mut tx = state.db.begin().await?;
-    let head: Option<(i64, Vec<u8>)> = sqlx::query_as("SELECT next_seq, head_hash FROM spaces WHERE id = $1 FOR UPDATE")
-        .bind(&space[..])
-        .fetch_optional(&mut *tx)
-        .await?;
+    let head: Option<(i64, Vec<u8>)> =
+        sqlx::query_as("SELECT next_seq, head_hash FROM spaces WHERE id = $1 FOR UPDATE").bind(&space[..]).fetch_optional(&mut *tx).await?;
     let (next_seq, head_hash) = head.ok_or(ApiError::NotFound)?;
     let role = acl::role(&mut *tx, &space, s.account_id).await?;
     if !can_write(role) {
         return Err(ApiError::Forbidden);
     }
-    let head = SpaceHead {
-        space,
-        next_seq: next_seq as u64,
-        head: head_hash.try_into().map_err(|_| ApiError::Internal(anyhow::anyhow!("head hash")))?,
-    };
+    let head = SpaceHead { space, next_seq: next_seq as u64, head: head_hash.try_into().map_err(|_| ApiError::Internal(anyhow::anyhow!("head hash")))? };
     if entry.header.seq != head.next_seq || entry.header.prev != head.head {
         return Err(ApiError::Conflict("not_head"));
     }
@@ -154,13 +145,14 @@ pub async fn append(
         membership_change = Some(apply_acl(&mut tx, &space, s.account_id, change).await?);
     }
 
-    let (log_size, _) = tlog::lock_head(&mut tx).await?;
-    let index = store_entry(&mut tx, &space, head.next_seq, &req.entry, &hash, s.account_id, log_size).await?;
+    let mut log = state.log.lock(&mut tx).await?;
+    let index = store_entry(&mut tx, &mut log, &space, head.next_seq, entry.header.epoch, &req.entry, &hash, s.account_id).await?;
     if let Some(who) = membership_change {
         events::notify(&mut tx, &Event::Membership { space, account: who }).await?;
     }
     tx.commit().await?;
-    state.log_grew.notify_one();
+    log.committed();
+    confirmed(&state, index).await?;
     Ok(Pc(api::AppendResult { seq: head.next_seq, log_index: index }))
 }
 
@@ -171,10 +163,8 @@ async fn create(state: &AppState, s: &Session, space: [u8; 32], req: &api::Appen
     let head = SpaceHead { space, next_seq: 0, head: [0; 32] };
     let (_, hash) = space::check_append(&head, &req.entry, &s.sign_pk)?;
     let mut tx = state.db.begin().await?;
-    let (count,): (i64,) = sqlx::query_as("SELECT count(*) FROM space_members WHERE account_id = $1 AND role = 'owner'")
-        .bind(s.account_id)
-        .fetch_one(&mut *tx)
-        .await?;
+    let (count,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM space_members WHERE account_id = $1 AND role = 'owner'").bind(s.account_id).fetch_one(&mut *tx).await?;
     if count >= limits::MAX_SPACES_PER_ACCOUNT {
         return Err(ApiError::Forbidden);
     }
@@ -188,17 +178,31 @@ async fn create(state: &AppState, s: &Session, space: [u8; 32], req: &api::Appen
     if inserted == 0 {
         return Err(ApiError::Conflict("not_head"));
     }
-    sqlx::query("INSERT INTO space_members (space_id, account_id, role) VALUES ($1,$2,'owner')")
-        .bind(&space[..])
-        .bind(s.account_id)
-        .execute(&mut *tx)
-        .await?;
-    let (log_size, _) = tlog::lock_head(&mut tx).await?;
-    let index = store_entry(&mut tx, &space, 0, &req.entry, &hash, s.account_id, log_size).await?;
+    sqlx::query("INSERT INTO space_members (space_id, account_id, role) VALUES ($1,$2,'owner')").bind(&space[..]).bind(s.account_id).execute(&mut *tx).await?;
+    let epoch = SignedEntry::decode(&req.entry)?.header.epoch;
+    let mut log = state.log.lock(&mut tx).await?;
+    let index = store_entry(&mut tx, &mut log, &space, 0, epoch, &req.entry, &hash, s.account_id).await?;
     events::notify(&mut tx, &Event::Membership { space, account: s.account_id }).await?;
     tx.commit().await?;
-    state.log_grew.notify_one();
+    log.committed();
+    confirmed(state, index).await?;
     Ok(Pc(api::AppendResult { seq: 0, log_index: index }))
+}
+
+/// How long a write waits for witnesses before answering 503. The entry
+/// stays stored either way; devices use it once a checkpoint covers it.
+const CONFIRM_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Waits until a served (witnessed) checkpoint covers leaf `index`: devices
+/// use only confirmed entries, so answering earlier would make the
+/// writer's next sync miss its own change.
+pub async fn confirmed(state: &AppState, index: u64) -> ApiResult<()> {
+    state.log_grew.notify_one();
+    let mut rx = state.served.subscribe();
+    match tokio::time::timeout(CONFIRM_WAIT, rx.wait_for(|size| *size > index)).await {
+        Ok(Ok(_)) => Ok(()),
+        _ => Err(ApiError::Unavailable("the witnesses have not confirmed this change yet; sync again shortly")),
+    }
 }
 
 /// Applies a membership change to the server's ACL. Returns the account affected.
@@ -254,10 +258,8 @@ async fn apply_acl(tx: &mut sqlx::PgConnection, space: &[u8; 32], actor: i64, ch
         }
     }
     // The policy's own invariant, mirrored: a space always keeps an owner.
-    let (owners,): (i64,) = sqlx::query_as("SELECT count(*) FROM space_members WHERE space_id = $1 AND role = 'owner'")
-        .bind(&space[..])
-        .fetch_one(&mut *tx)
-        .await?;
+    let (owners,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM space_members WHERE space_id = $1 AND role = 'owner'").bind(&space[..]).fetch_one(&mut *tx).await?;
     if owners == 0 {
         return Err(ApiError::BadRequest("a space must keep at least one owner"));
     }

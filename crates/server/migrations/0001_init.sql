@@ -14,8 +14,10 @@ CREATE TABLE accounts (
     identity_log_index BIGINT NOT NULL,
     -- OPAQUE password file (ServerRegistration). Cannot be used offline to test guesses.
     opaque_file      BYTEA NOT NULL,
-    -- AccountSecrets sealed on the device: under the OPAQUE export key, and under the recovery code.
-    password_bundle_sealed BYTEA NOT NULL,
+    -- The password key wrapped under the OPAQUE export key (opens nothing alone:
+    -- each device bundle needs it and that device's own secret).
+    password_wrap_sealed   BYTEA NOT NULL,
+    -- AccountSecrets sealed under the recovery code.
     recovery_bundle_sealed BYTEA NOT NULL,
     storage_used     BIGINT NOT NULL DEFAULT 0 CHECK (storage_used >= 0),
     storage_quota    BIGINT NOT NULL CHECK (storage_quota >= 0),
@@ -58,13 +60,27 @@ CREATE TABLE pending_registrations (
 );
 CREATE INDEX pending_registrations_account ON pending_registrations (account_id);
 
+-- Approved devices: each holds AccountSecrets sealed under its own device
+-- secret and the password key (DESIGN, SEAL-05).
+CREATE TABLE devices (
+    account_id  BIGINT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    device_id   BYTEA NOT NULL CHECK (length(device_id) = 16),
+    name        TEXT NOT NULL,
+    bundle_sealed BYTEA NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (account_id, device_id)
+);
+
 CREATE TABLE sessions (
     id            UUID PRIMARY KEY,
     -- SHA-256 of the cookie token; the token itself is never stored.
     token_hash    BYTEA NOT NULL UNIQUE CHECK (length(token_hash) = 32),
     account_id    BIGINT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-    -- Half of what re-opens the account bundle after a page reload (DESIGN 5).
-    unlock_secret BYTEA NOT NULL CHECK (length(unlock_secret) = 32),
+    -- The approved device this session runs on; NULL until approved.
+    -- Removing the device signs its sessions out.
+    device_id     BYTEA CHECK (length(device_id) = 16),
+    FOREIGN KEY (account_id, device_id) REFERENCES devices(account_id, device_id) ON DELETE CASCADE,
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     last_seen_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     expires_at    TIMESTAMPTZ NOT NULL,
@@ -73,6 +89,23 @@ CREATE TABLE sessions (
 );
 CREATE INDEX sessions_account ON sessions (account_id);
 CREATE INDEX sessions_expires ON sessions (expires_at);
+
+-- A signed-in browser asking the account's devices for the keys.
+CREATE TABLE device_requests (
+    id          BYTEA PRIMARY KEY CHECK (length(id) = 16),
+    account_id  BIGINT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    -- Only this session may poll and register; it ending ends the request.
+    session_id  UUID NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    device_id   BYTEA NOT NULL CHECK (length(device_id) = 16),
+    name        TEXT NOT NULL,
+    kem_pk      BYTEA NOT NULL,
+    -- kem_seal(kem_pk, AccountSecrets) from an approving device.
+    approval_sealed BYTEA,
+    collected   BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at  TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX device_requests_account ON device_requests (account_id);
 
 CREATE TABLE spaces (
     id            BYTEA PRIMARY KEY CHECK (length(id) = 32),

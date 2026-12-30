@@ -8,11 +8,13 @@ pub mod blobs;
 pub mod body;
 pub mod checkpoints;
 pub mod config;
+pub mod devices;
 pub mod error;
 pub mod events;
 pub mod keys;
 pub mod limits;
 pub mod log;
+pub mod logmap;
 pub mod session;
 pub mod spaces;
 pub mod state;
@@ -29,17 +31,13 @@ pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 /// Builds the shared state: connects to Postgres, runs migrations, loads keys.
 pub async fn build_state(cfg: config::Config) -> anyhow::Result<state::AppState> {
     cfg.validate()?;
-    let db = PgPoolOptions::new()
-        .max_connections(32)
-        .acquire_timeout(Duration::from_secs(10))
-        .connect(&cfg.database_url)
-        .await?;
+    let db = PgPoolOptions::new().max_connections(32).acquire_timeout(Duration::from_secs(10)).connect(&cfg.database_url).await?;
     MIGRATOR.run(&db).await?;
     let keys = keys::ServerKeys::load_or_create(&cfg.key_dir, &cfg.log_origin)?;
     let blobs = storage::BlobStore::from_config(&cfg.storage)?;
     let limits = Arc::new(limits::Limiters::new(cfg.trusted_proxy_nets()?, cfg.auth_rate_per_min));
     let (events, _) = tokio::sync::broadcast::channel(4096);
-    Ok(state::AppState(Arc::new(state::Inner {
+    let state = state::AppState(Arc::new(state::Inner {
         cfg,
         db,
         keys,
@@ -47,8 +45,19 @@ pub async fn build_state(cfg: config::Config) -> anyhow::Result<state::AppState>
         limits,
         events,
         log_grew: tokio::sync::Notify::new(),
+        log: crate::logmap::LogMap::default(),
+        served: tokio::sync::watch::Sender::new(0),
         streams: dashmap::DashMap::new(),
-    })))
+    }));
+    // The newest checkpoint devices are served, before any request arrives.
+    let newest: Option<(i64,)> = sqlx::query_as("SELECT size FROM tlog_checkpoints WHERE cosigners >= $1 ORDER BY size DESC LIMIT 1")
+        .bind(state.cfg.witness_quorum as i32)
+        .fetch_optional(&state.db)
+        .await?;
+    if let Some((n,)) = newest {
+        checkpoints::mark_served(&state, n as u64).await;
+    }
+    Ok(state)
 }
 
 /// Starts the background tasks: event fan-out, checkpoint signing and witnessing, sweeping.

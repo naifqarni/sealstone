@@ -22,6 +22,10 @@ pub struct Inner {
     pub events: broadcast::Sender<Event>,
     /// Wakes the checkpoint task early after an append.
     pub log_grew: Notify,
+    /// Log writes and the verifiable map.
+    pub log: crate::logmap::LogMap,
+    /// Size of the newest checkpoint served to devices (witnessed).
+    pub served: tokio::sync::watch::Sender<u64>,
     /// Open event streams per account.
     pub streams: dashmap::DashMap<i64, usize>,
 }
