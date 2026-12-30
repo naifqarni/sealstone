@@ -151,6 +151,20 @@ pub enum Op {
     Rekey {
         recipients: Vec<Recipient>,
     },
+    /// A member's account keys were replaced: `new` (a later version of the
+    /// same account, at `log_index` in the transparency log) takes the place
+    /// of the member signing with `old`, and everyone gets a new epoch key.
+    /// `between` holds the versions in between, so every device checks the
+    /// whole chain of signed changes itself (no server or member can
+    /// invent one).
+    ReplaceMember {
+        #[serde(with = "fixed")]
+        old: [u8; 32],
+        between: Vec<IdentityRecord>,
+        new: IdentityRecord,
+        log_index: u64,
+        recipients: Vec<Recipient>,
+    },
     Rename {
         name: String,
     },
@@ -355,6 +369,32 @@ impl Writer<'_> {
         self.rotate(None, members)
     }
 
+    /// Puts `new` in the place of the member signing with `old`, and moves
+    /// everyone to a fresh key. `members` is the member list after the swap.
+    /// Signed by this writer's account: the new keys themselves, or an owner.
+    pub fn replace_member(
+        &self,
+        old: &[u8; 32],
+        between: &[IdentityRecord],
+        new: &IdentityRecord,
+        log_index: u64,
+        members: &[&PublicIdentity],
+    ) -> Result<(SignedEntry, Keyring), Error> {
+        new.verify()?;
+        if between.len() > MAX_CHAIN {
+            return Err(Error::Invalid("too many versions in between"));
+        }
+        let mut ring = self.keyring.clone();
+        if ring.epochs() != self.epoch + 1 {
+            return Err(Error::Invalid("keyring does not match the current epoch"));
+        }
+        ring.push(&SecretKey::generate());
+        let recipients: Vec<Recipient> = members.iter().map(|p| Recipient(p.sign_pk)).collect();
+        let op = Op::ReplaceMember { old: *old, between: between.to_vec(), new: new.clone(), log_index, recipients };
+        let e = build(self.account, self.space, self.next_seq, self.head, self.epoch + 1, &ring, members, &op)?;
+        Ok((e, ring))
+    }
+
     fn rotate(&self, removed: Option<[u8; 32]>, to: &[&PublicIdentity]) -> Result<(SignedEntry, Keyring), Error> {
         let mut ring = self.keyring.clone();
         if ring.epochs() != self.epoch + 1 {
@@ -438,6 +478,30 @@ pub struct Problem {
     pub reason: String,
 }
 
+/// Most identity versions a ReplaceMember may skip over.
+pub const MAX_CHAIN: usize = 64;
+
+/// The keys a device reads spaces with: its account's current keys first,
+/// then older ones (for spaces not yet moved to the new keys).
+pub struct ReaderKeys {
+    pub keys: Vec<(crate::identity::AccountSecrets, [u8; 32])>,
+}
+
+impl ReaderKeys {
+    pub fn from_account(account: &Account) -> Self {
+        let s = crate::identity::AccountSecrets::from_seeds(*account.signing.seed(), *account.kem.seed());
+        ReaderKeys { keys: vec![(s, account.sign_pk())] }
+    }
+
+    pub fn from_history(h: &crate::account::KeyHistory) -> Self {
+        ReaderKeys { keys: h.all().map(|s| (s.clone(), s.sign_pk())).collect() }
+    }
+
+    fn is_mine(&self, pk: &[u8; 32]) -> bool {
+        self.keys.iter().any(|(_, k)| k == pk)
+    }
+}
+
 /// A space as one device sees it after checking every entry.
 #[derive(Clone, Debug)]
 pub struct SpaceView {
@@ -465,6 +529,9 @@ pub struct SpaceView {
     ids: Interner,
     /// Identity records of current and past members, by signing key.
     identities: BTreeMap<[u8; 32], IdentityRecord>,
+    /// Where each member's record is in the transparency log, as the entry
+    /// that added it claims (the device proves it).
+    pub log_indices: BTreeMap<[u8; 32], u64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -499,6 +566,7 @@ impl SpaceView {
             policy: None,
             ids: Interner::default(),
             identities: BTreeMap::new(),
+            log_indices: BTreeMap::new(),
         }
     }
 
@@ -509,6 +577,11 @@ impl SpaceView {
             r.0.push(self.verified.get(&e)?.clone());
         }
         Some(r)
+    }
+
+    /// The identity record a member was added (or last replaced) with.
+    pub fn member_record(&self, sign_pk: &[u8; 32]) -> Option<&IdentityRecord> {
+        self.identities.get(sign_pk)
     }
 
     pub fn role_of(&self, key: &[u8; 32]) -> Option<Role> {
@@ -552,7 +625,7 @@ impl SpaceView {
     /// Checks and applies new entries, in order. `account` is the reader.
     /// Stops at the first entry that breaks the chain (the server is lying);
     /// skips entries that break the rules (a member misbehaved).
-    pub fn apply_entries(&mut self, account: &Account, entries: &[Vec<u8>]) -> Result<(), Error> {
+    pub fn apply_entries(&mut self, account: &ReaderKeys, entries: &[Vec<u8>]) -> Result<(), Error> {
         // First pick up any keyring wrapped to us in this batch, so entries
         // from before we joined can be read.
         for raw in entries {
@@ -566,26 +639,28 @@ impl SpaceView {
         Ok(())
     }
 
-    fn try_take_keyring(&mut self, account: &Account, e: &SignedEntry) {
+    fn try_take_keyring(&mut self, account: &ReaderKeys, e: &SignedEntry) {
         let h = &e.header;
         if h.space != self.id {
             return;
         }
-        let me = account.sign_pk();
-        let ctx = wrap_context(&h.space, h.seq, &h.prev, &h.author, &me);
-        for w in &h.wraps {
-            let Ok(bytes) = crypto::kem_open(&account.kem, &w.0, &ctx) else {
-                continue;
-            };
-            let Ok(ring) = fixed::decode::<Keyring>(&bytes) else {
-                continue;
-            };
-            for (epoch, k) in ring.0.iter().enumerate() {
-                let list = self.candidates.entry(epoch as u64).or_default();
-                // No cap: junk keys can't match a commitment, and a cap would
-                // let a member crowd out the real key.
-                if !list.iter().any(|c| crypto::ct_eq(&c.0, &k.0)) {
-                    list.push(k.clone());
+        for (secrets, me) in &account.keys {
+            let kem = secrets.kem();
+            let ctx = wrap_context(&h.space, h.seq, &h.prev, &h.author, me);
+            for w in &h.wraps {
+                let Ok(bytes) = crypto::kem_open(&kem, &w.0, &ctx) else {
+                    continue;
+                };
+                let Ok(ring) = fixed::decode::<Keyring>(&bytes) else {
+                    continue;
+                };
+                for (epoch, k) in ring.0.iter().enumerate() {
+                    let list = self.candidates.entry(epoch as u64).or_default();
+                    // No cap: junk keys can't match a commitment, and a cap would
+                    // let a member crowd out the real key.
+                    if !list.iter().any(|c| crypto::ct_eq(&c.0, &k.0)) {
+                        list.push(k.clone());
+                    }
                 }
             }
         }
@@ -596,7 +671,7 @@ impl SpaceView {
         self.candidates.get(&epoch)?.iter().find(|c| key_commit(space, epoch, &SecretKey::from_bytes(c.0)) == *commit).cloned()
     }
 
-    fn apply_one(&mut self, account: &Account, raw: &[u8]) -> Result<(), Error> {
+    fn apply_one(&mut self, account: &ReaderKeys, raw: &[u8]) -> Result<(), Error> {
         let e = SignedEntry::decode(raw).map_err(|_| Error::Proof("the server sent a malformed entry"))?;
         let h = &e.header;
         if h.space != self.id || h.seq != self.next_seq || h.prev != self.head || h.version != ENTRY_VERSION {
@@ -635,7 +710,7 @@ impl SpaceView {
         Ok(())
     }
 
-    fn check_and_apply(&mut self, account: &Account, e: &SignedEntry) -> Result<(), Skip> {
+    fn check_and_apply(&mut self, account: &ReaderKeys, e: &SignedEntry) -> Result<(), Skip> {
         let h = &e.header;
         // 1. Who wrote it.
         e.verify_signature().map_err(|_| Skip::Bad("signature does not verify".into()))?;
@@ -652,7 +727,15 @@ impl SpaceView {
                 }
                 self.candidate(&h.space, 0, &h.key_commit).ok_or(Skip::NoKey)?
             }
-            (Some(_), Some(None)) => return Err(Skip::Bad("the author is not a member".into())),
+            // Not a member: only a member's replaced keys may write (a key
+            // replacement signed by the new keys), and it starts a new epoch.
+            (Some(p), Some(None)) => {
+                if p.epoch.checked_add(1) != Some(h.epoch) {
+                    return Err(Skip::Bad("the author is not a member".into()));
+                }
+                self.try_take_keyring(account, e);
+                self.candidate(&h.space, h.epoch, &h.key_commit).ok_or(Skip::Bad("the author is not a member".into()))?
+            }
             (Some(p), Some(Some(role))) => {
                 if h.epoch == p.epoch {
                     let k = self.verified.get(&h.epoch).ok_or(Skip::NoKey)?.clone();
@@ -730,6 +813,29 @@ impl SpaceView {
                 self.check_wraps(h, recipients)?;
                 let ids = recipients.iter().map(|r| self.ids.id(&r.0)).collect();
                 Ok(policy::Action::Rekey { new_epoch: h.epoch, recipients: ids })
+            }
+            Op::ReplaceMember { old, between, new, recipients, .. } => {
+                let Some(prev) = self.identities.get(old) else {
+                    return Err(bad("no such member"));
+                };
+                // Every step from the member's version to the new one must
+                // follow the identity rules (signed by the previous account
+                // key or recovery key). The device also checks the log shows
+                // the new one (client::Session::check_members).
+                if between.len() > MAX_CHAIN {
+                    return Err(bad("too many versions in between"));
+                }
+                let mut at = prev;
+                for next in between.iter().chain(core::iter::once(new)) {
+                    crate::identity::check_successor(at, next).map_err(|_| bad("the new keys are not a later version of this member's account"))?;
+                    at = next;
+                }
+                if new.identity.sign_pk == prev.identity.sign_pk {
+                    return Err(bad("the member's keys did not change"));
+                }
+                self.check_wraps(h, recipients)?;
+                let ids = recipients.iter().map(|r| self.ids.id(&r.0)).collect();
+                Ok(policy::Action::ReplaceMember { old: self.ids.id(old), new: self.ids.id(&new.identity.sign_pk), new_epoch: h.epoch, recipients: ids })
             }
             Op::Rename { .. } => {
                 if !h.wraps.is_empty() {
@@ -837,7 +943,7 @@ impl SpaceView {
         Ok(())
     }
 
-    fn commit(&mut self, account: &Account, h: &EntryHeader, op: Op) {
+    fn commit(&mut self, account: &ReaderKeys, h: &EntryHeader, op: Op) {
         let (seq, author) = (h.seq, h.author);
         match op {
             Op::Create { name, owner, personal } => {
@@ -846,7 +952,8 @@ impl SpaceView {
                 self.identities.insert(owner.identity.sign_pk, owner.clone());
                 self.members = vec![(owner.identity, Role::Owner)];
             }
-            Op::AddMember { member, role, .. } => {
+            Op::AddMember { member, role, log_index } => {
+                self.log_indices.insert(member.identity.sign_pk, log_index);
                 self.identities.insert(member.identity.sign_pk, member.clone());
                 self.members.push((member.identity, role));
             }
@@ -859,9 +966,18 @@ impl SpaceView {
             }
             Op::RemoveMember { member, .. } => {
                 self.members.retain(|(p, _)| p.sign_pk != member);
-                if member == account.sign_pk() {
+                if account.is_mine(&member) {
                     self.access_ended_at = Some(seq);
                 }
+            }
+            Op::ReplaceMember { old, new, log_index, between: _, .. } => {
+                for (p, _) in &mut self.members {
+                    if p.sign_pk == old {
+                        *p = new.identity.clone();
+                    }
+                }
+                self.log_indices.insert(new.identity.sign_pk, log_index);
+                self.identities.insert(new.identity.sign_pk, new);
             }
             Op::Rekey { .. } => {}
             Op::Rename { name } => self.name = name,

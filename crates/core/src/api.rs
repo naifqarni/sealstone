@@ -245,13 +245,45 @@ pub struct RecoveryRegisterFinish {
     pub challenge: [u8; 32],
     #[serde(with = "fixed::vec")]
     pub registration_upload: Vec<u8>,
+    /// The next identity version, signed with the recovery key
+    /// (`Authority::Recovery`): new account keys, new recovery keys, and
+    /// the device list (this browser, plus any kept devices).
+    pub record: IdentityRecord,
     pub password_wrap: SealedBundle,
     pub recovery_bundle: SealedBundle,
-    /// The recovering browser becomes a device. Other devices keep working.
+    /// This browser, a new device.
     pub device: DeviceRegistration,
-    /// `account_proof(username, challenge, "recovery-finish", encode(&(registration_upload, password_wrap, recovery_bundle, device)))`.
+    /// Bundles for the kept devices (every other device in `record`).
+    pub bundles: Vec<DeviceBundle>,
+    /// `account_proof(username, challenge, "recovery-finish", encode(&(registration_upload, record, password_wrap, recovery_bundle, device, bundles)))`,
+    /// by the new account key.
     #[serde(with = "fixed")]
     pub signature: [u8; 64],
+}
+
+/// `POST /identity/rotate`, after `/reauth`: new account keys (for example
+/// to remove a device). The server checks `record` follows the current
+/// version (`identity::check_successor`, via `map::Map`), logs it, replaces
+/// every device's bundle, deletes devices no longer listed and signs out
+/// their sessions. Answered once a witnessed checkpoint covers the record.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct IdentityRotate {
+    #[serde(with = "fixed")]
+    pub challenge: [u8; 32],
+    pub record: IdentityRecord,
+    pub password_wrap: SealedBundle,
+    pub recovery_bundle: SealedBundle,
+    /// One per device in `record`.
+    pub bundles: Vec<DeviceBundle>,
+    /// `account_proof(username, challenge, "identity-rotate", encode(&(record, password_wrap, recovery_bundle, bundles)))`, by the new account key.
+    #[serde(with = "fixed")]
+    pub signature: [u8; 64],
+}
+
+/// Answer to an identity change: where the new version is in the log.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct IdentityUpdated {
+    pub log_index: u64,
 }
 
 pub const ACCOUNT_PROOF_LABEL: &str = "sealstone/v1/account-proof";
@@ -282,8 +314,8 @@ pub struct DeviceBundle {
     pub bundle: SealedBundle,
 }
 
-/// Registers a device. In sign-up and recovery it rides along; otherwise
-/// `POST /devices/register` with a [`DeviceRegister`], after approval.
+/// A new device's name and bundle (sign-up and recovery). Its public key is
+/// in the identity record.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub struct DeviceRegistration {
     #[serde(with = "fixed")]
@@ -301,7 +333,7 @@ pub struct DeviceRequest {
     #[serde(with = "fixed")]
     pub device_id: DeviceId,
     pub name: String,
-    /// One-time X-Wing public key of the new device.
+    /// The new device's own X-Wing public key.
     #[serde(with = "fixed::vec")]
     pub kem_pk: Vec<u8>,
 }
@@ -333,39 +365,27 @@ pub struct PendingDeviceList {
 }
 
 /// `POST /devices/requests/{request_id}/approve`, from an approved device.
-/// Works once.
+/// Works once. The server checks `record` is the next identity version and
+/// adds exactly this request's device (id and key), logs it, stores
+/// `bundle` for the device, and binds the requesting session to it.
+/// Answered with [`IdentityUpdated`] once a witnessed checkpoint covers it.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct DeviceApproval {
-    /// `kem_seal(kem_pk, encode(AccountSecrets), approval_context(..))`.
-    #[serde(with = "fixed::vec")]
-    pub sealed: Vec<u8>,
+    pub record: IdentityRecord,
+    pub bundle: SealedBundle,
 }
 
 /// `GET /devices/requests/{request_id}`, polled by the session that made
-/// the request (and only it). Once `sealed` has been returned the request
-/// is gone.
+/// the request (and only it). Once approved, `GET /session` returns the
+/// device's bundle; the request is then gone.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct DeviceRequestStatus {
-    /// None until approved.
-    pub sealed: Option<Bytes>,
+    pub approved: bool,
 }
 
 /// A byte string (postcard bytes).
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub struct Bytes(#[serde(with = "fixed::vec")] pub Vec<u8>);
-
-/// `POST /devices/register`, by the session whose request was approved and
-/// collected. The server checks `signature` against the account's identity
-/// key, binds the session to the device, and answers with `SessionInfo`.
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct DeviceRegister {
-    #[serde(with = "fixed")]
-    pub request_id: [u8; 16],
-    pub device: DeviceRegistration,
-    /// `account_proof(username, sha256(request_id), "device-register", encode(&device))`.
-    #[serde(with = "fixed")]
-    pub signature: [u8; 64],
-}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct DeviceSummary {
@@ -377,8 +397,8 @@ pub struct DeviceSummary {
     pub current: bool,
 }
 
-/// `GET /devices`. `DELETE /devices/{device_id}` deletes the bundle and
-/// signs out that device's sessions.
+/// `GET /devices`. Devices are removed only by `POST /identity/rotate`
+/// (new account keys, logged).
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct DeviceList {
     pub devices: Vec<DeviceSummary>,
@@ -393,6 +413,15 @@ pub struct DeviceList {
 pub struct IdentityLookup {
     pub record: IdentityRecord,
     pub log_index: u64,
+}
+
+/// `GET /identities/{username}/history?from={v}`: every logged version
+/// after `v`, oldest first, up to the current one (at most
+/// [`crate::space::MAX_CHAIN`] + 1). `GET /identities/{username}?version={v}`
+/// answers one version as an [`IdentityLookup`].
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct IdentityHistory {
+    pub records: Vec<IdentityLookup>,
 }
 
 // ---------------------------------------------------------------------------

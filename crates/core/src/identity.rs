@@ -33,35 +33,107 @@ pub fn check_username(u: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// Most devices one account may have at once.
+pub const MAX_DEVICES: usize = 32;
+
+/// A device of the account, as published: its id and its own encryption key
+/// (new account keys are sealed to it when they are replaced).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct DeviceKey {
+    #[serde(with = "fixed")]
+    pub device_id: [u8; 16],
+    #[serde(with = "fixed::vec")]
+    pub kem_pk: Vec<u8>,
+}
+
+/// One version of an account's public identity. Version 0 is made at
+/// sign-up; each later version is signed by the one before it (see
+/// [`check_successor`]) and goes into the transparency log, so every change
+/// of keys or devices is public and in order.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub struct PublicIdentity {
     pub username: String,
+    pub version: u64,
+    /// Hash of the previous version's record (zeros for version 0).
+    #[serde(with = "fixed")]
+    pub prev: Hash,
     #[serde(with = "fixed")]
     pub sign_pk: [u8; SIGN_PK_LEN],
     #[serde(with = "fixed::vec")]
     pub kem_pk: Vec<u8>,
+    /// Keys derived from the recovery code. Only the recovery code can
+    /// change them, and a version signed with them always wins.
+    #[serde(with = "fixed")]
+    pub recovery_sign_pk: [u8; SIGN_PK_LEN],
+    #[serde(with = "fixed::vec")]
+    pub recovery_kem_pk: Vec<u8>,
+    /// Every device that holds this version's keys.
+    pub devices: Vec<DeviceKey>,
     /// Seconds since the Unix epoch, as claimed by the account's own device.
     pub created_at: u64,
 }
 
-/// A self-signed identity, as stored in the transparency log.
+/// Who signed a new version.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub enum Authority {
+    /// Version 0: nobody before it.
+    Genesis,
+    /// The previous version's account key. May not change the recovery keys.
+    Account(#[serde(with = "fixed")] [u8; SIG_LEN]),
+    /// The previous version's recovery key (someone holding the recovery code).
+    Recovery(#[serde(with = "fixed")] [u8; SIG_LEN]),
+}
+
+/// A self-signed identity version, as stored in the transparency log.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub struct IdentityRecord {
     pub identity: PublicIdentity,
+    /// By this version's own account key.
     #[serde(with = "fixed")]
     pub sig: [u8; SIG_LEN],
+    pub authority: Authority,
 }
 
 const ID_SIG_LABEL: &str = "sealstone/v1/identity";
+const ID_CHANGE_LABEL: &str = "sealstone/v1/identity-change";
+
+pub fn change_message(identity: &PublicIdentity) -> Vec<u8> {
+    fixed::encode(identity)
+}
 
 impl IdentityRecord {
+    /// Checks the record on its own: format and self-signature. Whether it
+    /// may follow the previous version is [`check_successor`].
     pub fn verify(&self) -> Result<(), Error> {
-        check_username(&self.identity.username)?;
-        if self.identity.kem_pk.len() != KEM_PK_LEN {
+        let id = &self.identity;
+        check_username(&id.username)?;
+        if id.kem_pk.len() != KEM_PK_LEN || id.recovery_kem_pk.len() != KEM_PK_LEN {
             return Err(Error::BadKey);
         }
-        crypto::check_sign_pk(&self.identity.sign_pk)?;
-        crypto::verify(&self.identity.sign_pk, ID_SIG_LABEL, &fixed::encode(&self.identity), &self.sig)
+        crypto::check_sign_pk(&id.sign_pk)?;
+        crypto::check_sign_pk(&id.recovery_sign_pk)?;
+        if id.sign_pk == id.recovery_sign_pk {
+            return Err(Error::BadKey);
+        }
+        if id.devices.is_empty() || id.devices.len() > MAX_DEVICES {
+            return Err(Error::Invalid("an account has 1 to 32 devices"));
+        }
+        for (i, d) in id.devices.iter().enumerate() {
+            if d.kem_pk.len() != KEM_PK_LEN || id.devices[..i].iter().any(|o| o.device_id == d.device_id || o.kem_pk == d.kem_pk) {
+                return Err(Error::Invalid("bad device list"));
+            }
+        }
+        match (&self.authority, id.version) {
+            (Authority::Genesis, 0) if id.prev == [0; 32] => {}
+            (Authority::Genesis, _) => return Err(Error::Invalid("only version 0 has no authority")),
+            (_, 0) => return Err(Error::Invalid("version 0 has no authority")),
+            _ => {}
+        }
+        crypto::verify(&id.sign_pk, ID_SIG_LABEL, &fixed::encode(id), &self.sig)
+    }
+
+    pub fn device(&self, id: &[u8; 16]) -> Option<&DeviceKey> {
+        self.identity.devices.iter().find(|d| &d.device_id == id)
     }
 
     pub fn hash(&self) -> Hash {
@@ -73,6 +145,43 @@ impl IdentityRecord {
     pub fn safety_number(&self) -> String {
         safety_number(&self.identity)
     }
+}
+
+/// May `next` follow `prev` in an account's history? This is the rule the
+/// verifiable map applies to every identity leaf (and auditors check):
+///
+/// * same username, version + 1, `prev` = hash of the previous record;
+/// * signed by the previous account key, which may not change the recovery
+///   keys, or by the previous recovery key, which may change anything but
+///   must also replace the recovery keys (the code has been typed in);
+/// * a device leaving means new account keys (it held the old ones).
+pub fn check_successor(prev: &IdentityRecord, next: &IdentityRecord) -> Result<(), Error> {
+    next.verify()?;
+    let (p, n) = (&prev.identity, &next.identity);
+    if n.username != p.username || Some(n.version) != p.version.checked_add(1) || n.prev != prev.hash() {
+        return Err(Error::Invalid("this identity version does not follow the previous one"));
+    }
+    let msg = change_message(n);
+    match &next.authority {
+        Authority::Genesis => return Err(Error::Invalid("only version 0 has no authority")),
+        Authority::Account(sig) => {
+            crypto::verify(&p.sign_pk, ID_CHANGE_LABEL, &msg, sig)?;
+            if n.recovery_sign_pk != p.recovery_sign_pk || n.recovery_kem_pk != p.recovery_kem_pk {
+                return Err(Error::Invalid("only the recovery code can change the recovery keys"));
+            }
+        }
+        Authority::Recovery(sig) => {
+            crypto::verify(&p.recovery_sign_pk, ID_CHANGE_LABEL, &msg, sig)?;
+            if n.recovery_sign_pk == p.recovery_sign_pk || n.recovery_kem_pk == p.recovery_kem_pk {
+                return Err(Error::Invalid("recovery must set a new recovery code"));
+            }
+        }
+    }
+    let removed = p.devices.iter().any(|d| !n.devices.iter().any(|x| x.device_id == d.device_id && x.kem_pk == d.kem_pk));
+    if removed && (n.sign_pk == p.sign_pk || n.kem_pk == p.kem_pk) {
+        return Err(Error::Invalid("removing a device must replace the account keys"));
+    }
+    Ok(())
 }
 
 pub fn safety_number(id: &PublicIdentity) -> String {
@@ -129,31 +238,76 @@ pub struct Account {
     pub record: IdentityRecord,
 }
 
+impl AccountSecrets {
+    pub fn sign_pk(&self) -> [u8; SIGN_PK_LEN] {
+        SigningKey::from_seed(self.sign_seed).public()
+    }
+    pub fn kem_pk(&self) -> Vec<u8> {
+        KemSecret::from_seed(self.kem_seed).public().to_vec()
+    }
+    pub fn signing(&self) -> SigningKey {
+        SigningKey::from_seed(self.sign_seed)
+    }
+    pub fn kem(&self) -> KemSecret {
+        KemSecret::from_seed(self.kem_seed)
+    }
+}
+
+/// The public keys that go with a recovery code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryPublic {
+    pub sign_pk: [u8; SIGN_PK_LEN],
+    pub kem_pk: Vec<u8>,
+}
+
+/// Signs `identity` as a new version. `authority` is who approves it.
+pub fn sign_version(identity: PublicIdentity, secrets: &AccountSecrets, authority: impl FnOnce(&[u8]) -> Authority) -> Result<IdentityRecord, Error> {
+    let signing = secrets.signing();
+    if signing.public() != identity.sign_pk || secrets.kem_pk() != identity.kem_pk {
+        return Err(Error::Invalid("these keys do not belong to this account"));
+    }
+    let msg = change_message(&identity);
+    let authority = authority(&msg);
+    let sig = signing.sign(ID_SIG_LABEL, &fixed::encode(&identity));
+    let record = IdentityRecord { identity, sig, authority };
+    record.verify()?;
+    Ok(record)
+}
+
+/// Signs a change message with an account or recovery signing key.
+pub fn sign_change(key: &SigningKey, msg: &[u8]) -> [u8; SIG_LEN] {
+    key.sign(ID_CHANGE_LABEL, msg)
+}
+
 impl Account {
-    /// Creates a brand-new account (new keys).
-    pub fn create(username: &str, now: u64) -> Result<(Self, AccountSecrets), Error> {
+    /// Creates a brand-new account (new keys) with its first device.
+    pub fn create(username: &str, now: u64, recovery: &RecoveryPublic, device: DeviceKey) -> Result<(Self, AccountSecrets), Error> {
         check_username(username)?;
         let secrets = AccountSecrets::generate();
         let identity = PublicIdentity {
             username: username.to_string(),
-            sign_pk: SigningKey::from_seed(secrets.sign_seed).public(),
-            kem_pk: KemSecret::from_seed(secrets.kem_seed).public().to_vec(),
+            version: 0,
+            prev: [0; 32],
+            sign_pk: secrets.sign_pk(),
+            kem_pk: secrets.kem_pk(),
+            recovery_sign_pk: recovery.sign_pk,
+            recovery_kem_pk: recovery.kem_pk.clone(),
+            devices: vec![device],
             created_at: now,
         };
-        let acct = Self::from_secrets(identity, &secrets)?;
+        let record = sign_version(identity, &secrets, |_| Authority::Genesis)?;
+        let acct = Self::from_secrets(record, &secrets)?;
         Ok((acct, secrets))
     }
 
-    /// Rebuilds the account from its secrets and its published identity,
+    /// Rebuilds the account from its secrets and its published record,
     /// checking that they belong together.
-    pub fn from_secrets(identity: PublicIdentity, secrets: &AccountSecrets) -> Result<Self, Error> {
-        let signing = SigningKey::from_seed(secrets.sign_seed);
-        let kem = KemSecret::from_seed(secrets.kem_seed);
-        if signing.public() != identity.sign_pk || kem.public() != identity.kem_pk.as_slice() {
+    pub fn from_secrets(record: IdentityRecord, secrets: &AccountSecrets) -> Result<Self, Error> {
+        let signing = secrets.signing();
+        let kem = secrets.kem();
+        if signing.public() != record.identity.sign_pk || kem.public() != record.identity.kem_pk.as_slice() {
             return Err(Error::Invalid("these keys do not belong to this account"));
         }
-        let sig = signing.sign(ID_SIG_LABEL, &fixed::encode(&identity));
-        let record = IdentityRecord { identity, sig };
         record.verify()?;
         Ok(Account { username: record.identity.username.clone(), signing, kem, record })
     }
@@ -168,7 +322,7 @@ impl Account {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -181,18 +335,77 @@ mod tests {
         }
     }
 
+    pub(crate) fn test_recovery() -> (SigningKey, KemSecret, RecoveryPublic) {
+        let (s, k) = (SigningKey::generate(), KemSecret::generate());
+        let p = RecoveryPublic { sign_pk: s.public(), kem_pk: k.public().to_vec() };
+        (s, k, p)
+    }
+
+    pub(crate) fn test_device(i: u8) -> DeviceKey {
+        DeviceKey { device_id: [i; 16], kem_pk: KemSecret::from_seed([i; 32]).public().to_vec() }
+    }
+
     #[test]
     fn record_signs_itself_and_detects_swaps() {
-        let (a, secrets) = Account::create("sara", 1).unwrap();
+        let (_, _, rp) = test_recovery();
+        let (a, secrets) = Account::create("sara", 1, &rp, test_device(1)).unwrap();
         a.record.verify().unwrap();
         let mut swapped = a.record.clone();
         swapped.identity.kem_pk = KemSecret::generate().public().to_vec();
         assert!(swapped.verify().is_err());
-        let again = Account::from_secrets(a.identity().clone(), &secrets).unwrap();
+        let again = Account::from_secrets(a.record.clone(), &secrets).unwrap();
         assert_eq!(again.record, a.record);
-        let (b, _) = Account::create("ali", 1).unwrap();
-        assert!(Account::from_secrets(b.identity().clone(), &secrets).is_err());
+        let (b, _) = Account::create("ali", 1, &rp, test_device(2)).unwrap();
+        assert!(Account::from_secrets(b.record.clone(), &secrets).is_err());
         assert_ne!(a.record.safety_number(), b.record.safety_number());
         assert_eq!(a.record.safety_number().len(), 12 * 5 + 11);
+    }
+
+    #[test]
+    fn versions_follow_the_rules() {
+        let (rs, _, rp) = test_recovery();
+        let (a, s0) = Account::create("sara", 1, &rp, test_device(1)).unwrap();
+        let v0 = a.record.clone();
+        let next = |prev: &IdentityRecord, f: &dyn Fn(&mut PublicIdentity)| {
+            let mut id = prev.identity.clone();
+            id.version += 1;
+            id.prev = prev.hash();
+            f(&mut id);
+            id
+        };
+        // Adding a device with the account key: fine.
+        let id1 = next(&v0, &|id| id.devices.push(test_device(2)));
+        let v1 = sign_version(id1, &s0, |m| Authority::Account(sign_change(&s0.signing(), m))).unwrap();
+        check_successor(&v0, &v1).unwrap();
+        // Removing a device without new keys: refused.
+        let id2 = next(&v1, &|id| {
+            id.devices.pop();
+        });
+        let bad = sign_version(id2, &s0, |m| Authority::Account(sign_change(&s0.signing(), m))).unwrap();
+        assert!(check_successor(&v1, &bad).is_err());
+        // Removing it with new keys: fine.
+        let s2 = AccountSecrets::generate();
+        let id2 = next(&v1, &|id| {
+            id.devices.pop();
+            id.sign_pk = s2.sign_pk();
+            id.kem_pk = s2.kem_pk();
+        });
+        let v2 = sign_version(id2.clone(), &s2, |m| Authority::Account(sign_change(&s0.signing(), m))).unwrap();
+        check_successor(&v1, &v2).unwrap();
+        // Signed by someone else, skipping a version, or a wrong prev: refused.
+        let x = SigningKey::generate();
+        assert!(check_successor(&v1, &sign_version(id2.clone(), &s2, |m| Authority::Account(sign_change(&x, m))).unwrap()).is_err());
+        assert!(check_successor(&v0, &v2).is_err());
+        // The account key can't change the recovery keys.
+        let (_, _, rp2) = test_recovery();
+        let id3 = next(&v2, &|id| {
+            id.recovery_sign_pk = rp2.sign_pk;
+            id.recovery_kem_pk = rp2.kem_pk.clone();
+        });
+        assert!(check_successor(&v2, &sign_version(id3.clone(), &s2, |m| Authority::Account(sign_change(&s2.signing(), m))).unwrap()).is_err());
+        // The recovery key can, and must.
+        check_successor(&v2, &sign_version(id3, &s2, |m| Authority::Recovery(sign_change(&rs, m))).unwrap()).unwrap();
+        let id3b = next(&v2, &|_| {});
+        assert!(check_successor(&v2, &sign_version(id3b, &s2, |m| Authority::Recovery(sign_change(&rs, m))).unwrap()).is_err());
     }
 }

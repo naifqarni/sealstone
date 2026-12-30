@@ -2,7 +2,8 @@ use super::*;
 use crate::identity::Account;
 
 fn acct(name: &str) -> Account {
-    Account::create(name, 1).unwrap().0
+    let (_, _, rp) = crate::identity::tests::test_recovery();
+    Account::create(name, 1, &rp, crate::identity::tests::test_device(1)).unwrap().0
 }
 
 struct Log {
@@ -13,7 +14,7 @@ struct Log {
 impl Log {
     fn view(&self, who: &Account) -> SpaceView {
         let mut v = SpaceView::new(self.id);
-        v.apply_entries(who, &self.raw).unwrap();
+        v.apply_entries(&ReaderKeys::from_account(who), &self.raw).unwrap();
         v
     }
     fn push(&mut self, e: SignedEntry) {
@@ -141,21 +142,21 @@ fn tampering_breaks_the_chain() {
     }
     // Dropping a middle entry.
     let mut v = SpaceView::new(log.id);
-    assert!(v.apply_entries(&owner, &[log.raw[0].clone(), log.raw[2].clone()]).is_err());
+    assert!(v.apply_entries(&ReaderKeys::from_account(&owner), &[log.raw[0].clone(), log.raw[2].clone()]).is_err());
     // Changing a byte of an entry: the next entry no longer chains (or the
     // changed entry fails to decode).
     let mut raw = log.raw.clone();
     let n = raw[1].len();
     raw[1][n - 70] ^= 1;
     let mut v = SpaceView::new(log.id);
-    assert!(v.apply_entries(&owner, &raw).is_err() || !v.problems.is_empty());
+    assert!(v.apply_entries(&ReaderKeys::from_account(&owner), &raw).is_err() || !v.problems.is_empty());
     // Replaying an entry twice.
     let mut v = SpaceView::new(log.id);
-    assert!(v.apply_entries(&owner, &[log.raw[0].clone(), log.raw[1].clone(), log.raw[1].clone()]).is_err());
+    assert!(v.apply_entries(&ReaderKeys::from_account(&owner), &[log.raw[0].clone(), log.raw[1].clone(), log.raw[1].clone()]).is_err());
     // An entry from another space.
     let other = new_space(&owner);
     let mut v = SpaceView::new(log.id);
-    assert!(v.apply_entries(&owner, &other.raw).is_err());
+    assert!(v.apply_entries(&ReaderKeys::from_account(&owner), &other.raw).is_err());
 }
 
 #[test]
@@ -229,4 +230,86 @@ fn names_refuse_disguises() {
     for good in ["تقرير ٢٠٢٦.pdf", "Q4 report.xlsx", "naïve résumé.docx"] {
         check_name(good).unwrap();
     }
+}
+
+/// `who`'s next version with new keys, signed by `signer` (their old key
+/// for a real rotation, someone else's for a forgery).
+fn rotated(who: &Account, signer: &crate::crypto::SigningKey) -> (Account, crate::identity::AccountSecrets) {
+    use crate::identity::{AccountSecrets, Authority, sign_change, sign_version};
+    let s = AccountSecrets::generate();
+    let mut id = who.record.identity.clone();
+    id.version += 1;
+    id.prev = who.record.hash();
+    id.sign_pk = s.sign_pk();
+    id.kem_pk = s.kem_pk();
+    let rec = sign_version(id, &s, |m| Authority::Account(sign_change(signer, m))).unwrap();
+    (Account::from_secrets(rec, &s).unwrap(), s)
+}
+
+#[test]
+fn member_moves_to_new_keys_and_old_keys_stop_reading() {
+    let (owner, bob, carol) = (acct("owner"), acct("bob"), acct("carol"));
+    let mut log = new_space(&owner);
+    for m in [&bob, &carol] {
+        let v = log.view(&owner);
+        let ring = v.keyring().unwrap();
+        log.push(v.writer(&owner, &ring).add_member(&m.record, Role::Editor, 3).unwrap());
+    }
+    let (bob2, _) = rotated(&bob, &bob.signing);
+    // Bob's new keys replace his old ones (he signs with the new key).
+    let v = log.view(&bob);
+    let ring = v.keyring().unwrap();
+    let after = [owner.identity(), bob2.identity(), carol.identity()];
+    let (e, _) = v.writer(&bob2, &ring).replace_member(&bob.sign_pk(), &[], &bob2.record, 9, &after).unwrap();
+    log.push(e);
+    let v = log.view(&owner);
+    assert!(v.problems.is_empty(), "{:?}", v.problems);
+    assert_eq!(v.epoch, 1);
+    assert_eq!(v.role_of(&bob2.sign_pk()), Some(Role::Editor));
+    assert_eq!(v.role_of(&bob.sign_pk()), None);
+    assert_eq!(v.log_indices.get(&bob2.sign_pk()), Some(&9));
+    let ring = v.keyring().unwrap();
+    let (_, put) = file("after.txt");
+    log.push(v.writer(&owner, &ring).op(&Op::Content(put)).unwrap());
+    // The new keys read everything; the old keys alone get nothing new.
+    let mut nv = SpaceView::new(log.id);
+    nv.apply_entries(&ReaderKeys::from_account(&bob2), &log.raw).unwrap();
+    assert_eq!(nv.nodes.len(), 1);
+    let ov = log.view(&bob);
+    assert!(ov.nodes.is_empty());
+}
+
+#[test]
+fn forged_or_unauthorised_replacements_are_skipped() {
+    let (owner, bob, carol, eve) = (acct("owner"), acct("bob"), acct("carol"), acct("eve"));
+    let mut log = new_space(&owner);
+    for m in [&bob, &carol] {
+        let v = log.view(&owner);
+        let ring = v.keyring().unwrap();
+        log.push(v.writer(&owner, &ring).add_member(&m.record, Role::Editor, 0).unwrap());
+    }
+    let v = log.view(&owner);
+    let ring = v.keyring().unwrap();
+    // Eve makes "bob v1" signed with her own key, and writes it herself.
+    let (fake, _) = rotated(&bob, &eve.signing);
+    let after = [owner.identity(), fake.identity(), carol.identity()];
+    let (e1, _) = v.writer(&fake, &ring).replace_member(&bob.sign_pk(), &[], &fake.record, 0, &after).unwrap();
+    // Carol (not an owner) swaps in Bob's real new keys for him.
+    let (bob2, _) = rotated(&bob, &bob.signing);
+    let after = [owner.identity(), bob2.identity(), carol.identity()];
+    let (e2, _) = v.writer(&carol, &ring).replace_member(&bob.sign_pk(), &[], &bob2.record, 0, &after).unwrap();
+    for e in [e1, e2] {
+        let mut l2 = Log { id: log.id, raw: log.raw.clone() };
+        l2.push(e);
+        let ov = l2.view(&owner);
+        assert_eq!(ov.problems.len(), 1, "{:?}", ov.problems);
+        assert_eq!(ov.role_of(&bob.sign_pk()), Some(Role::Editor));
+        assert_eq!(ov.epoch, 0);
+    }
+    // An owner may do it.
+    let (e3, _) = v.writer(&owner, &ring).replace_member(&bob.sign_pk(), &[], &bob2.record, 0, &after).unwrap();
+    log.push(e3);
+    let ov = log.view(&owner);
+    assert!(ov.problems.is_empty(), "{:?}", ov.problems);
+    assert_eq!(ov.role_of(&bob2.sign_pk()), Some(Role::Editor));
 }

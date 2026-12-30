@@ -21,6 +21,7 @@ use crate::Error;
 use crate::api::LogLeaf;
 use crate::crypto::{self, Hash};
 use crate::fixed;
+use crate::identity::IdentityRecord;
 use crate::space::SpaceId;
 
 pub const EMPTY: Hash = [0; 32];
@@ -35,11 +36,13 @@ pub fn space_key(space: &SpaceId) -> Hash {
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub enum MapValue {
-    /// The username's identity record (its hash) and where it is in the log.
+    /// The username's newest identity version (its hash and number) and
+    /// where it is in the log.
     User {
         #[serde(with = "fixed")]
         record_hash: Hash,
         log_index: u64,
+        version: u64,
     },
     /// A space's newest entry.
     Space {
@@ -121,8 +124,19 @@ pub fn verify(root: &Hash, key: &Hash, proof: &MapProof) -> Result<Option<MapVal
 #[derive(Debug)]
 enum Node {
     Empty,
-    Leaf { key: Hash, value: MapValue, hash: Hash },
-    Inner { left: Arc<Node>, right: Arc<Node>, hash: Hash },
+    /// `record`: the full identity record behind a User value, kept so the
+    /// next version can be checked against it (not part of any hash).
+    Leaf {
+        key: Hash,
+        value: MapValue,
+        hash: Hash,
+        record: Option<Arc<IdentityRecord>>,
+    },
+    Inner {
+        left: Arc<Node>,
+        right: Arc<Node>,
+        hash: Hash,
+    },
 }
 
 impl Node {
@@ -133,9 +147,9 @@ impl Node {
         }
     }
 
-    fn leaf(key: Hash, value: MapValue) -> Arc<Node> {
+    fn leaf(key: Hash, value: MapValue, record: Option<Arc<IdentityRecord>>) -> Arc<Node> {
         let hash = leaf_node(&key, &value.hash());
-        Arc::new(Node::Leaf { key, value, hash })
+        Arc::new(Node::Leaf { key, value, hash, record })
     }
 
     fn inner(left: Arc<Node>, right: Arc<Node>) -> Arc<Node> {
@@ -145,20 +159,20 @@ impl Node {
 }
 
 /// Inserts or replaces `key` under `node` at `depth`; returns the new node.
-fn insert(node: &Arc<Node>, depth: usize, key: Hash, value: MapValue) -> Arc<Node> {
+fn insert(node: &Arc<Node>, depth: usize, key: Hash, value: MapValue, record: Option<Arc<IdentityRecord>>) -> Arc<Node> {
     match &**node {
-        Node::Empty => Node::leaf(key, value),
-        Node::Leaf { key: k2, .. } if *k2 == key => Node::leaf(key, value),
+        Node::Empty => Node::leaf(key, value, record),
+        Node::Leaf { key: k2, .. } if *k2 == key => Node::leaf(key, value, record),
         Node::Leaf { key: k2, .. } => {
             // Split: both leaves go down until their bits differ.
             let (k2, old) = (*k2, node.clone());
-            split(depth, old, k2, Node::leaf(key, value), key)
+            split(depth, old, k2, Node::leaf(key, value, record), key)
         }
         Node::Inner { left, right, .. } => {
             if bit(&key, depth) {
-                Node::inner(left.clone(), insert(right, depth + 1, key, value))
+                Node::inner(left.clone(), insert(right, depth + 1, key, value, record))
             } else {
-                Node::inner(insert(left, depth + 1, key, value), right.clone())
+                Node::inner(insert(left, depth + 1, key, value, record), right.clone())
             }
         }
     }
@@ -192,20 +206,41 @@ impl Default for Map {
 /// misbehaved; an auditing witness refuses to cosign.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Misbehavior {
-    DuplicateUsername { index: u64 },
-    SpaceForkOrGap { index: u64 },
-    WrongMapRoot { index: u64 },
-    BadLeaf { index: u64 },
+    DuplicateUsername {
+        index: u64,
+    },
+    /// An identity version that doesn't follow the one before it.
+    BadIdentityChange {
+        index: u64,
+    },
+    SpaceForkOrGap {
+        index: u64,
+    },
+    WrongMapRoot {
+        index: u64,
+    },
+    BadLeaf {
+        index: u64,
+    },
 }
 
 impl Map {
     pub fn get(&self, key: &Hash) -> Option<&MapValue> {
+        self.find(key).map(|(v, _)| v)
+    }
+
+    /// The newest identity record for `username`.
+    pub fn identity(&self, username: &str) -> Option<&IdentityRecord> {
+        self.find(&user_key(username)).and_then(|(_, r)| r.as_deref())
+    }
+
+    fn find(&self, key: &Hash) -> Option<(&MapValue, &Option<Arc<IdentityRecord>>)> {
         let mut n = &self.root;
         let mut depth = 0;
         loop {
             match &**n {
                 Node::Empty => return None,
-                Node::Leaf { key: k, value, .. } => return (k == key).then_some(value),
+                Node::Leaf { key: k, value, record, .. } => return (k == key).then_some((value, record)),
                 Node::Inner { left, right, .. } => {
                     n = if bit(key, depth) { right } else { left };
                     depth += 1;
@@ -222,11 +257,11 @@ impl Map {
         self.len == 0
     }
 
-    fn set(&mut self, key: Hash, value: MapValue) {
+    fn set(&mut self, key: Hash, value: MapValue, record: Option<Arc<IdentityRecord>>) {
         if self.get(&key).is_none() {
             self.len += 1;
         }
-        self.root = insert(&self.root, 0, key, value);
+        self.root = insert(&self.root, 0, key, value, record);
     }
 
     /// Applies one log leaf at `index`. MapRoot leaves are checked against
@@ -238,10 +273,21 @@ impl Map {
                     return Err(Misbehavior::BadLeaf { index });
                 }
                 let k = user_key(&rec.identity.username);
-                if self.get(&k).is_some() {
-                    return Err(Misbehavior::DuplicateUsername { index });
+                match self.find(&k) {
+                    // A new account starts at version 0.
+                    None if rec.identity.version == 0 => {}
+                    None => return Err(Misbehavior::BadIdentityChange { index }),
+                    Some((_, Some(prev))) => {
+                        if rec.identity.version == 0 {
+                            return Err(Misbehavior::DuplicateUsername { index });
+                        }
+                        if crate::identity::check_successor(prev, rec).is_err() {
+                            return Err(Misbehavior::BadIdentityChange { index });
+                        }
+                    }
+                    Some((_, None)) => return Err(Misbehavior::BadLeaf { index }),
                 }
-                self.set(k, MapValue::User { record_hash: rec.hash(), log_index: index });
+                self.set(k, MapValue::User { record_hash: rec.hash(), log_index: index, version: rec.identity.version }, Some(Arc::new(rec.clone())));
             }
             LogLeaf::Entry { space, seq, entry_hash, epoch } => {
                 let k = space_key(space);
@@ -253,7 +299,7 @@ impl Map {
                 if *seq != next {
                     return Err(Misbehavior::SpaceForkOrGap { index });
                 }
-                self.set(k, MapValue::Space { next_seq: next + 1, head: *entry_hash, last_epoch: *epoch });
+                self.set(k, MapValue::Space { next_seq: next + 1, head: *entry_hash, last_epoch: *epoch }, None);
             }
             LogLeaf::MapRoot { root, covers } => {
                 if *covers != index || *root != self.root() {
@@ -429,13 +475,28 @@ mod tests {
 
     #[test]
     fn one_identity_per_username() {
-        let (a, _) = crate::identity::Account::create("sara", 1).unwrap();
-        let (b, _) = crate::identity::Account::create("sara", 2).unwrap();
+        let (_, _, rp) = crate::identity::tests::test_recovery();
+        let d = crate::identity::tests::test_device(1);
+        let (a, sa) = crate::identity::Account::create("sara", 1, &rp, d.clone()).unwrap();
+        let (b, _) = crate::identity::Account::create("sara", 2, &rp, d.clone()).unwrap();
         let mut m = Map::default();
         m.apply(0, &LogLeaf::Identity(a.record.clone())).unwrap();
         assert_eq!(m.apply(1, &LogLeaf::Identity(b.record.clone())), Err(Misbehavior::DuplicateUsername { index: 1 }));
         let k = user_key("sara");
         let v = verify(&m.root(), &k, &m.prove(&k)).unwrap().unwrap();
-        assert_eq!(v, MapValue::User { record_hash: a.record.hash(), log_index: 0 });
+        assert_eq!(v, MapValue::User { record_hash: a.record.hash(), log_index: 0, version: 0 });
+        // A proper next version replaces it; a forged one is misbehavior.
+        let mut id = a.record.identity.clone();
+        id.version = 1;
+        id.prev = a.record.hash();
+        id.devices.push(crate::identity::tests::test_device(2));
+        let v1 =
+            crate::identity::sign_version(id.clone(), &sa, |m| crate::identity::Authority::Account(crate::identity::sign_change(&sa.signing(), m))).unwrap();
+        let x = crate::crypto::SigningKey::generate();
+        let forged = crate::identity::sign_version(id, &sa, |m| crate::identity::Authority::Account(crate::identity::sign_change(&x, m))).unwrap();
+        assert_eq!(m.apply(1, &LogLeaf::Identity(forged)), Err(Misbehavior::BadIdentityChange { index: 1 }));
+        m.apply(1, &LogLeaf::Identity(v1.clone())).unwrap();
+        assert_eq!(m.identity("sara"), Some(&v1));
+        assert!(m.apply(2, &LogLeaf::Identity(v1)).is_err());
     }
 }
