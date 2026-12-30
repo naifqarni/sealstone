@@ -55,6 +55,7 @@ pub fn router(state: AppState) -> Router {
         .route("/log/inclusion", post(log::inclusion))
         .route("/log/consistency", get(log::consistency))
         .route("/log/leaf", get(log::leaf))
+        .route("/log/update", get(log::update))
         .route("/log/leaves", get(log::leaves))
         .route("/map/proofs", post(log::map_proofs))
         .route("/devices", get(devices::list))

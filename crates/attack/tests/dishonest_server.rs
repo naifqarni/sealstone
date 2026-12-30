@@ -219,6 +219,38 @@ fn lying_map_is_noticed_by_the_victim_without_an_auditor() {
 }
 
 /// The auditing witness must not get in the way of an honest server.
+/// `/log/update` must not let a server leave out the checkpoint's last leaf
+/// (its MapRoot): the empty map would prove every user and space absent.
+#[test]
+fn log_update_without_its_last_leaf_is_refused() {
+    run(async {
+        two_people!(srv, cfg, sara, sd, ali, ad, fin);
+        srv.borrow_mut().evil.update_without_leaf = true;
+        sara.upload(&sd, &fin, None, "b.txt", "text/plain", 1, b"b").await.ok();
+        let e = sara.refresh_log(&sd).await.err().expect("refused");
+        assert!(matches!(e, ClientError::Check(_)), "{e:?}");
+        let _ = (&ali, &ad);
+    });
+}
+
+/// Servers from before `/log/update` (404) keep working through the
+/// separate checkpoint and proof routes.
+#[test]
+fn server_without_log_update_still_works() {
+    run(async {
+        let (srv, cfg) = new_server();
+        srv.borrow_mut().evil.no_log_update = true;
+        let (sd, ad) = (device(&srv), device(&srv));
+        let (mut sara, _) = signup(&sd, &cfg, "sara").await;
+        let (mut ali, _) = signup(&ad, &cfg, "ali").await;
+        let fin = sara.create_space(&sd, "Finance").await.unwrap();
+        sara.upload(&sd, &fin, None, "a.txt", "text/plain", 1, b"a").await.unwrap();
+        sara.share(&sd, &fin, "ali", Role::Editor).await.unwrap();
+        ali.sync_all(&ad).await.unwrap();
+        assert!(ali.space(&fin).unwrap().nodes.values().any(|n| n.name == "a.txt"));
+    });
+}
+
 #[test]
 fn audited_honest_server_works() {
     run(async {
