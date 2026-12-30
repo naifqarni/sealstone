@@ -8,22 +8,22 @@
 
 use std::collections::BTreeMap;
 
-use opaque_ke::{
-    ClientLogin, ClientLoginFinishParameters, ClientRegistration, ClientRegistrationFinishParameters, CredentialResponse,
-    RegistrationResponse,
-};
+use opaque_ke::{ClientLogin, ClientLoginFinishParameters, ClientRegistration, ClientRegistrationFinishParameters, CredentialResponse, RegistrationResponse};
 
-use crate::account::{self, BundleKind, RecoveryCode, SealedBundle};
+use crate::Error;
+use crate::account::{self, BundleKind, DeviceState, RecoveryCode};
 use crate::api::{self, AclChange, LogLeaf};
 use crate::auth::{self, ActiveSuite as Suite};
-use crate::content::{Decryptor, Encryptor, CHUNK_SIZE};
-use crate::crypto::{self, Hash, SecretKey};
+use crate::content::{CHUNK_SIZE, Decryptor, Encryptor};
+use crate::crypto::{self, Hash, KemSecret, SecretKey};
 use crate::fixed;
 use crate::identity::{Account, IdentityRecord, PublicIdentity};
+use crate::map::MapValue;
 use crate::merkle;
 use crate::note::{TrustPolicy, VerifiedCheckpoint};
 use crate::space::{self, ContentOp, FileVersion, NodeId, NodeKind, Op, Parent, Role, SignedEntry, SpaceId, SpaceView};
-use crate::Error;
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 // ---------------------------------------------------------------------------
 // Transport
@@ -82,11 +82,7 @@ pub trait Transport {
     async fn delete(&self, path: &str) -> Result<Vec<u8>>;
 }
 
-async fn call<T: Transport, Req: serde::Serialize, Resp: serde::de::DeserializeOwned + serde::Serialize>(
-    t: &T,
-    path: &str,
-    req: &Req,
-) -> Result<Resp> {
+async fn call<T: Transport, Req: serde::Serialize, Resp: serde::de::DeserializeOwned + serde::Serialize>(t: &T, path: &str, req: &Req) -> Result<Resp> {
     let b = t.post(path, fixed::encode(req)).await?;
     Ok(fixed::decode(&b)?)
 }
@@ -131,11 +127,18 @@ pub struct Session {
     pub session_id: [u8; 16],
     pub expires_at: u64,
     identity_log_index: u64,
-    /// Key that opens the password-sealed bundle; kept so the device can
-    /// stay unlocked across reloads (see [`Session::local_unlock`]).
-    bundle_key: SecretKey,
-    unlock_secret: [u8; 32],
+    /// The password half of the device key; kept so the app can reopen the
+    /// account after a reload (see [`Session::reload_key`]).
+    password_key: SecretKey,
+    device: DeviceState,
     checkpoint: Option<VerifiedCheckpoint>,
+    /// Root of the verifiable map at the current checkpoint (proven by the
+    /// checkpoint's last leaf).
+    map_root: Hash,
+    /// From an earlier sign-in on this device ([`Session::import_trust`]):
+    /// the log must extend it.
+    pinned_log: Option<(u64, Hash)>,
+    pinned_heads: BTreeMap<SpaceId, (u64, Hash)>,
     spaces: BTreeMap<SpaceId, SpaceSync>,
     /// People whose keys this device has seen, by username (pinned).
     contacts: BTreeMap<String, IdentityRecord>,
@@ -163,17 +166,84 @@ pub struct TrustStatus {
     pub witnesses: Vec<String>,
 }
 
-/// What signing up returns: the session, and the recovery code to show once.
+/// What signing up or recovering returns. Show the recovery code once (and
+/// have the person type a group back, [`RecoveryCode::confirm_group`]);
+/// keep `device` on this device.
 pub struct Signup {
     pub session: Session,
     pub recovery_code: RecoveryCode,
+    pub device: DeviceState,
+}
+
+/// The result of signing in.
+pub enum Login {
+    /// This device is approved: the account is open.
+    Ready(Session),
+    /// Signed in, but this browser holds no keys yet. Ask another device to
+    /// approve it ([`Pending::request_device`]), or use the recovery code.
+    NeedsApproval(Pending),
+}
+
+/// Signed in with the password, waiting for another device's approval.
+pub struct Pending {
+    config: ClientConfig,
+    info: api::SessionInfo,
+    password_key: SecretKey,
+    username: String,
+    request: Option<PendingRequest>,
+}
+
+struct PendingRequest {
+    id: [u8; 16],
+    device: DeviceState,
+    kem: KemSecret,
+    name: String,
+    code: String,
+    expires_at: u64,
+}
+
+/// Saved between sign-ins on one device, so a server can't roll the log
+/// back, swap a key or rewind a space between visits (review finding
+/// SEAL-18). Keep it with the [`DeviceState`].
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+pub struct TrustState {
+    pub log: Option<(u64, api::HashBytes)>,
+    pub contacts: Vec<IdentityRecord>,
+    pub heads: Vec<(api::HashBytes, u64, api::HashBytes)>,
+}
+
+impl TrustState {
+    pub fn encode(&self) -> Vec<u8> {
+        fixed::encode(self)
+    }
+    pub fn decode(b: &[u8]) -> core::result::Result<Self, Error> {
+        fixed::decode(b)
+    }
+}
+
+fn device_name(name: &str) -> Result<String> {
+    let name = name.trim();
+    if name.chars().count() > 64 {
+        return Err(Error::Invalid("a device name has at most 64 characters").into());
+    }
+    space::check_name(name)?;
+    Ok(name.into())
 }
 
 impl Session {
     // ----- sign-up, sign-in, resume -------------------------------------
 
-    pub async fn signup<T: Transport>(t: &T, config: ClientConfig, username: &str, password: &str, invite: Option<String>, now: u64) -> Result<Signup> {
+    pub async fn signup<T: Transport>(
+        t: &T,
+        config: ClientConfig,
+        username: &str,
+        password: &str,
+        invite: Option<String>,
+        device_name_: &str,
+        now: u64,
+    ) -> Result<Signup> {
         check_password(password, username)?;
+        let name = device_name(device_name_)?;
         let (acct, secrets) = Account::create(username, now)?;
         let mut rng = auth::rng();
         let start = ClientRegistration::<Suite>::start(&mut rng, password.as_bytes()).map_err(|_| Error::Invalid("password could not be processed"))?;
@@ -188,28 +258,33 @@ impl Session {
             .state
             .finish(&mut rng, password.as_bytes(), resp, ClientRegistrationFinishParameters::new(auth::identifiers(username, config.server_id()), None))
             .map_err(|_| Error::Invalid("registration failed"))?;
-        let bundle_key = auth::bundle_key_from_export(&fin.export_key, username);
+        let password_key = secrets.password_key();
         let recovery_code = RecoveryCode::generate();
+        let device = DeviceState::generate(username);
         let (personal, _ring) = space::create_space(&acct, "My files", true)?;
         let req = api::SignupFinish {
             username: username.into(),
             invite,
             registration_upload: fin.message.serialize().to_vec(),
             identity: acct.record.clone(),
-            password_bundle: account::seal_bundle(&secrets, &bundle_key, username, BundleKind::Password),
+            password_wrap: account::wrap_password_key(&password_key, &fin.export_key, username),
             recovery_bundle: account::seal_bundle(&secrets, &recovery_code.bundle_key(username)?, username, BundleKind::Recovery),
+            device: api::DeviceRegistration { device_id: device.device_id, name, bundle: device.seal(&secrets) },
             personal_space: personal.encode(),
         };
         let info: api::SessionInfo = call(t, "/signup/finish", &req).await?;
         if info.identity != acct.record || info.personal_space != personal.header.space {
             return Err(Error::Invalid("the server changed the new account").into());
         }
-        let session = Session::from_info(config, acct, info, bundle_key);
-        Ok(Signup { session, recovery_code })
+        let session = Session::open(config, info, password_key, device.clone(), username)?;
+        Ok(Signup { session, recovery_code, device })
     }
 
-    pub async fn login<T: Transport>(t: &T, config: ClientConfig, username: &str, password: &str) -> Result<Session> {
+    /// Signs in. Pass this device's saved [`DeviceState`] if it has one
+    /// (for this username); without it the result needs approval.
+    pub async fn login<T: Transport>(t: &T, config: ClientConfig, username: &str, password: &str, device: Option<&DeviceState>) -> Result<Login> {
         crate::identity::check_username(username).map_err(|_| ClientError::WrongPassword)?;
+        let device = device.filter(|d| d.username == username);
         let mut rng = auth::rng();
         let start = ClientLogin::<Suite>::start(&mut rng, password.as_bytes()).map_err(|_| Error::Invalid("password could not be processed"))?;
         let resp: api::LoginStartResponse =
@@ -224,60 +299,67 @@ impl Session {
                 ClientLoginFinishParameters::new(Some(auth::CONTEXT), auth::identifiers(username, config.server_id()), None),
             )
             .map_err(|_| ClientError::WrongPassword)?;
-        let info: api::SessionInfo =
-            call(t, "/login/finish", &api::LoginFinish { login_id: resp.login_id, credential_finalization: fin.message.serialize().to_vec() }).await?;
-        let bundle_key = auth::bundle_key_from_export(&fin.export_key, username);
-        Self::unlock(config, info, bundle_key, username)
-    }
-
-    fn unlock(config: ClientConfig, info: api::SessionInfo, bundle_key: SecretKey, username: &str) -> Result<Session> {
+        let info: api::SessionInfo = call(
+            t,
+            "/login/finish",
+            &api::LoginFinish { login_id: resp.login_id, credential_finalization: fin.message.serialize().to_vec(), device_id: device.map(|d| d.device_id) },
+        )
+        .await?;
         if info.identity.identity.username != username {
             return Err(Error::Invalid("the server returned someone else's account").into());
         }
-        let secrets = account::open_bundle(&info.password_bundle, &bundle_key, username, BundleKind::Password)?;
-        // The keys must match the published identity, or the server swapped one.
-        let acct = Account::from_secrets(info.identity.identity.clone(), &secrets)?;
-        Ok(Session::from_info(config, acct, info, bundle_key))
+        let password_key = account::unwrap_password_key(&info.password_wrap, &fin.export_key, username)?;
+        match (device, &info.device) {
+            (Some(d), Some(b)) if b.device_id == d.device_id => Ok(Login::Ready(Session::open(config, info, password_key, d.clone(), username)?)),
+            _ => Ok(Login::NeedsApproval(Pending { config, info, password_key, username: username.into(), request: None })),
+        }
     }
 
-    fn from_info(config: ClientConfig, account: Account, info: api::SessionInfo, bundle_key: SecretKey) -> Session {
+    fn open(config: ClientConfig, info: api::SessionInfo, password_key: SecretKey, device: DeviceState, username: &str) -> Result<Session> {
+        if info.identity.identity.username != username || device.username != username {
+            return Err(Error::Invalid("the server returned someone else's account").into());
+        }
+        let Some(b) = info.device.as_ref().filter(|b| b.device_id == device.device_id) else {
+            return Err(ClientError::NotAllowed { code: "device_removed", message: "This device was removed from the account. Sign in again." });
+        };
+        let secrets = device.open(&b.bundle, &password_key)?;
+        // The keys must match the published identity, or the server swapped one.
+        let acct = Account::from_secrets(info.identity.identity.clone(), &secrets)?;
         let mut contacts = BTreeMap::new();
-        contacts.insert(account.username.clone(), account.record.clone());
-        Session {
+        contacts.insert(acct.username.clone(), acct.record.clone());
+        Ok(Session {
             config,
-            account,
+            account: acct,
             personal_space: info.personal_space,
             session_id: info.session_id,
             expires_at: info.expires_at,
             identity_log_index: info.identity_log_index,
-            bundle_key,
-            unlock_secret: info.unlock_secret,
+            password_key,
+            device,
             checkpoint: None,
+            map_root: crate::map::EMPTY,
+            pinned_log: None,
+            pinned_heads: BTreeMap::new(),
             spaces: BTreeMap::new(),
             contacts,
             proven: BTreeMap::new(),
-        }
+        })
     }
 
-    /// Bytes the app may keep in `sessionStorage` to reopen the account after
-    /// a reload. Useless without this session's server-held unlock secret.
-    pub fn local_unlock(&self) -> Vec<u8> {
-        let k = SecretKey::from_bytes(self.unlock_secret).derive("sealstone/v1/local-unlock", &[&self.session_id]);
-        let mut v = self.account.username.as_bytes().to_vec();
-        v.push(0);
-        v.extend_from_slice(&crypto::seal(&k, self.bundle_key.as_bytes(), self.account.username.as_bytes()));
-        v
+    /// 32 bytes the app may keep for this browser tab only (wrapped by a
+    /// non-extractable, session-only WebCrypto key) to reopen the account
+    /// after a reload. Alone it opens nothing: it needs the device state
+    /// and the session cookie too.
+    pub fn reload_key(&self) -> [u8; 32] {
+        *self.password_key.as_bytes()
     }
 
-    /// Reopens the account after a reload, from [`Session::local_unlock`].
-    pub async fn resume<T: Transport>(t: &T, config: ClientConfig, local: &[u8]) -> Result<Session> {
-        let split = local.iter().position(|&b| b == 0).ok_or(Error::Malformed("local unlock"))?;
-        let username = core::str::from_utf8(&local[..split]).map_err(|_| Error::Malformed("local unlock"))?.to_string();
+    /// Reopens the account after a reload, from the saved device state and
+    /// [`Session::reload_key`], using the session cookie.
+    pub async fn resume<T: Transport>(t: &T, config: ClientConfig, device: &DeviceState, reload_key: &[u8; 32]) -> Result<Session> {
         let info: api::SessionInfo = fetch(t, "/session").await?;
-        let k = SecretKey::from_bytes(info.unlock_secret).derive("sealstone/v1/local-unlock", &[&info.session_id]);
-        let raw = crypto::open(&k, &local[split + 1..], username.as_bytes())?;
-        let bundle_key = SecretKey::from_bytes(raw.try_into().map_err(|_| Error::Malformed("local unlock"))?);
-        Self::unlock(config, info, bundle_key, &username)
+        let username = device.username.clone();
+        Self::open(config, info, SecretKey::from_bytes(*reload_key), device.clone(), &username)
     }
 
     pub async fn logout<T: Transport>(self, t: &T) -> Result<()> {
@@ -289,31 +371,78 @@ impl Session {
         &self.account.username
     }
 
+    pub fn device_id(&self) -> &api::DeviceId {
+        &self.device.device_id
+    }
+
     pub fn safety_number(&self) -> String {
         self.account.record.safety_number()
     }
 
+    // ----- what this device remembers between sign-ins ------------------
+
+    /// The state to save after each sync (log position, pinned contacts,
+    /// space heads).
+    pub fn export_trust(&self) -> TrustState {
+        let log =
+            self.checkpoint.as_ref().map(|c| (c.checkpoint.size, api::HashBytes(c.checkpoint.root))).or(self.pinned_log.map(|(n, r)| (n, api::HashBytes(r))));
+        let mut heads: BTreeMap<SpaceId, (u64, Hash)> = self.pinned_heads.clone();
+        for (id, s) in &self.spaces {
+            if s.view.next_seq > 0 {
+                heads.insert(*id, (s.view.next_seq, s.view.head));
+            }
+        }
+        TrustState {
+            log,
+            contacts: self.contacts.values().cloned().collect(),
+            heads: heads.into_iter().map(|(id, (n, h))| (api::HashBytes(id), n, api::HashBytes(h))).collect(),
+        }
+    }
+
+    /// Loads what [`Session::export_trust`] saved, right after sign-in and
+    /// before the first sync. Fails if it conflicts with this account.
+    pub fn import_trust(&mut self, state: &TrustState) -> Result<()> {
+        if self.checkpoint.is_some() {
+            return Err(Error::Invalid("trust state must be loaded before the first sync").into());
+        }
+        for rec in &state.contacts {
+            rec.verify()?;
+            let u = rec.identity.username.clone();
+            if u == self.account.username && rec != &self.account.record {
+                return Err(ClientError::KeyChanged { username: u });
+            }
+            self.contacts.insert(u, rec.clone());
+        }
+        self.pinned_log = state.log.map(|(n, r)| (n, r.0));
+        self.pinned_heads = state.heads.iter().filter(|(_, n, _)| *n > 0).map(|(id, n, h)| (id.0, (*n, h.0))).collect();
+        Ok(())
+    }
+
     // ----- password and recovery ------------------------------------------
 
-    /// Changes the password (keys stay the same). With `new_recovery`, also
-    /// replaces the recovery code and returns the new one.
-    pub async fn change_password<T: Transport>(&mut self, t: &T, current_password: &str, new_password: &str, new_recovery: bool) -> Result<Option<RecoveryCode>> {
+    /// Changes the password (keys stay the same, and every device keeps
+    /// working). With `new_recovery`, also replaces the recovery code.
+    pub async fn change_password<T: Transport>(
+        &mut self,
+        t: &T,
+        current_password: &str,
+        new_password: &str,
+        new_recovery: bool,
+    ) -> Result<Option<RecoveryCode>> {
         check_password(new_password, &self.account.username)?;
         let user = self.account.username.clone();
         let challenge = self.reauth(t, current_password).await?;
-        let (upload, export) = self.register(t, &user, new_password, &challenge, "password-start", "/password/start").await?;
-        let bundle_key = auth::bundle_key_from_export(&export, &user);
-        let secrets = self.secrets();
-        let password_bundle = account::seal_bundle(&secrets, &bundle_key, &user, BundleKind::Password);
+        let (upload, export) = register(t, &self.config, &self.account.signing, &user, new_password, &challenge, "password-start", "/password/start").await?;
+        let password_wrap = account::wrap_password_key(&self.password_key, &export, &user);
         let code = new_recovery.then(RecoveryCode::generate);
         let recovery_bundle = match &code {
-            Some(c) => Some(account::seal_bundle(&secrets, &c.bundle_key(&user)?, &user, BundleKind::Recovery)),
+            Some(c) => Some(account::seal_bundle(&self.secrets(), &c.bundle_key(&user)?, &user, BundleKind::Recovery)),
             None => None,
         };
-        let payload = fixed::encode(&(&upload, &password_bundle, &recovery_bundle));
+        let payload = fixed::encode(&(&upload, &password_wrap, &recovery_bundle));
         let signature = api::account_proof(&self.account.signing, &user, &challenge, "password-finish", &payload);
-        let _: () = call(t, "/password/finish", &api::PasswordFinish { challenge, registration_upload: upload, password_bundle, recovery_bundle, signature }).await?;
-        self.bundle_key = bundle_key;
+        let _: () =
+            call(t, "/password/finish", &api::PasswordFinish { challenge, registration_upload: upload, password_wrap, recovery_bundle, signature }).await?;
         Ok(code)
     }
 
@@ -323,33 +452,25 @@ impl Session {
         let user = &self.account.username;
         let mut rng = auth::rng();
         let start = ClientLogin::<Suite>::start(&mut rng, password.as_bytes()).map_err(|_| Error::Invalid("password could not be processed"))?;
-        let resp: api::LoginStartResponse = call(t, "/reauth/start", &api::LoginStart { username: user.clone(), credential_request: start.message.serialize().to_vec() }).await?;
+        let resp: api::LoginStartResponse =
+            call(t, "/reauth/start", &api::LoginStart { username: user.clone(), credential_request: start.message.serialize().to_vec() }).await?;
         let cr = CredentialResponse::<Suite>::deserialize(&resp.credential_response).map_err(|_| Error::Malformed("credential response"))?;
         let fin = start
             .state
-            .finish(&mut rng, password.as_bytes(), cr, ClientLoginFinishParameters::new(Some(auth::CONTEXT), auth::identifiers(user, self.config.server_id()), None))
+            .finish(
+                &mut rng,
+                password.as_bytes(),
+                cr,
+                ClientLoginFinishParameters::new(Some(auth::CONTEXT), auth::identifiers(user, self.config.server_id()), None),
+            )
             .map_err(|_| ClientError::WrongPassword)?;
-        let api::Challenge { challenge } =
-            call(t, "/reauth/finish", &api::LoginFinish { login_id: resp.login_id, credential_finalization: fin.message.serialize().to_vec() }).await?;
+        let api::Challenge { challenge } = call(
+            t,
+            "/reauth/finish",
+            &api::LoginFinish { login_id: resp.login_id, credential_finalization: fin.message.serialize().to_vec(), device_id: None },
+        )
+        .await?;
         Ok(challenge)
-    }
-
-    async fn register<T: Transport>(&self, t: &T, user: &str, password: &str, challenge: &[u8; 32], step: &str, path: &str) -> Result<(Vec<u8>, Vec<u8>)> {
-        let mut rng = auth::rng();
-        let start = ClientRegistration::<Suite>::start(&mut rng, password.as_bytes()).map_err(|_| Error::Invalid("password could not be processed"))?;
-        let request = start.message.serialize().to_vec();
-        let signature = api::account_proof(&self.account.signing, user, challenge, step, &request);
-        let resp: api::OpaqueResponse = if step == "password-start" {
-            call(t, path, &api::PasswordStart { challenge: *challenge, registration_request: request, signature }).await?
-        } else {
-            call(t, path, &api::RecoveryRegisterStart { username: user.into(), challenge: *challenge, registration_request: request, signature }).await?
-        };
-        let resp = RegistrationResponse::<Suite>::deserialize(&resp.message).map_err(|_| Error::Malformed("registration response"))?;
-        let fin = start
-            .state
-            .finish(&mut rng, password.as_bytes(), resp, ClientRegistrationFinishParameters::new(auth::identifiers(user, self.config.server_id()), None))
-            .map_err(|_| Error::Invalid("registration failed"))?;
-        Ok((fin.message.serialize().to_vec(), fin.export_key.to_vec()))
     }
 
     fn secrets(&self) -> crate::identity::AccountSecrets {
@@ -357,9 +478,12 @@ impl Session {
     }
 
     /// Lost password: opens the account with the recovery code, sets a new
-    /// password and a new recovery code. Every other session is signed out.
-    pub async fn recover<T: Transport>(t: &T, config: ClientConfig, username: &str, code: &str, new_password: &str) -> Result<Signup> {
+    /// password and a new recovery code, and makes this browser a device.
+    /// Other sessions are signed out; other devices keep working with the
+    /// new password.
+    pub async fn recover<T: Transport>(t: &T, config: ClientConfig, username: &str, code: &str, new_password: &str, device_name_: &str) -> Result<Signup> {
         check_password(new_password, username)?;
+        let name = device_name(device_name_)?;
         let code = RecoveryCode::parse(code)?;
         let ch: api::RecoveryChallenge = call(t, "/recovery/start", &api::RecoveryStart { username: username.into() }).await?;
         if ch.identity.identity.username != username {
@@ -368,36 +492,31 @@ impl Session {
         let secrets = account::open_bundle(&ch.recovery_bundle, &code.bundle_key(username)?, username, BundleKind::Recovery)
             .map_err(|_| ClientError::NotAllowed { code: "recovery_code_wrong", message: "That recovery code doesn't open this account." })?;
         let acct = Account::from_secrets(ch.identity.identity.clone(), &secrets)?;
-        // A throwaway session object, only to reuse the registration code.
-        let tmp = Session::from_info(
-            config.clone(),
-            acct.clone(),
-            api::SessionInfo {
-                identity: acct.record.clone(),
-                identity_log_index: 0,
-                password_bundle: SealedBundle(Vec::new()),
-                unlock_secret: [0; 32],
-                session_id: [0; 16],
-                expires_at: 0,
-                personal_space: [0; 32],
-            },
-            SecretKey::generate(),
-        );
-        let (upload, export) = tmp.register(t, username, new_password, &ch.challenge, "recovery-start", "/recovery/register-start").await?;
-        let bundle_key = auth::bundle_key_from_export(&export, username);
+        let (upload, export) = register(t, &config, &acct.signing, username, new_password, &ch.challenge, "recovery-start", "/recovery/register-start").await?;
+        let password_key = secrets.password_key();
         let new_code = RecoveryCode::generate();
-        let password_bundle = account::seal_bundle(&secrets, &bundle_key, username, BundleKind::Password);
+        let device = DeviceState::generate(username);
+        let password_wrap = account::wrap_password_key(&password_key, &export, username);
         let recovery_bundle = account::seal_bundle(&secrets, &new_code.bundle_key(username)?, username, BundleKind::Recovery);
-        let payload = fixed::encode(&(&upload, &password_bundle, &recovery_bundle));
+        let reg = api::DeviceRegistration { device_id: device.device_id, name, bundle: device.seal(&secrets) };
+        let payload = fixed::encode(&(&upload, &password_wrap, &recovery_bundle, &reg));
         let signature = api::account_proof(&acct.signing, username, &ch.challenge, "recovery-finish", &payload);
         let info: api::SessionInfo = call(
             t,
             "/recovery/register-finish",
-            &api::RecoveryRegisterFinish { username: username.into(), challenge: ch.challenge, registration_upload: upload, password_bundle, recovery_bundle, signature },
+            &api::RecoveryRegisterFinish {
+                username: username.into(),
+                challenge: ch.challenge,
+                registration_upload: upload,
+                password_wrap,
+                recovery_bundle,
+                device: reg,
+                signature,
+            },
         )
         .await?;
-        let session = Self::unlock(config, info, bundle_key, username)?;
-        Ok(Signup { session, recovery_code: new_code })
+        let session = Self::open(config, info, password_key, device.clone(), username)?;
+        Ok(Signup { session, recovery_code: new_code, device })
     }
 
     pub async fn sessions<T: Transport>(&self, t: &T) -> Result<api::SessionList> {
@@ -409,6 +528,138 @@ impl Session {
         Ok(())
     }
 
+    // ----- devices ----------------------------------------------------------
+
+    pub async fn devices<T: Transport>(&self, t: &T) -> Result<api::DeviceList> {
+        fetch(t, "/devices").await
+    }
+
+    /// Deletes a device's copy of the keys and signs it out. A device that
+    /// was stolen while unlocked keeps the keys it already has; only new
+    /// account keys (not built yet) would fix that.
+    pub async fn remove_device<T: Transport>(&self, t: &T, id: &api::DeviceId) -> Result<()> {
+        t.delete(&format!("/devices/{}", hex(id))).await?;
+        Ok(())
+    }
+
+    /// Devices waiting for approval.
+    pub async fn pending_devices<T: Transport>(&self, t: &T) -> Result<Vec<api::PendingDevice>> {
+        let l: api::PendingDeviceList = fetch(t, "/devices/requests").await?;
+        Ok(l.requests)
+    }
+
+    /// Approves a new device. `typed_code` is what the person reads off the
+    /// new device's screen (or its QR code). Only approve a code shown on a
+    /// device you are holding right now.
+    pub async fn approve_device<T: Transport>(&self, t: &T, req: &api::PendingDevice, typed_code: &str) -> Result<()> {
+        let typed = account::parse_approval_code(typed_code)?;
+        let user = &self.account.username;
+        let want = account::approval_code(user, &req.request_id, &req.device_id, &req.kem_pk, &req.name);
+        if !crypto::ct_eq(&typed, &want) {
+            return Err(ClientError::NotAllowed { code: "device_code_mismatch", message: "That code doesn't match this request. Don't approve it." });
+        }
+        if req.expires_at <= (self.config.now)() {
+            return Err(ClientError::NotAllowed { code: "device_request_expired", message: "This request has expired. Ask again on the new device." });
+        }
+        let mut plain = fixed::encode(&self.secrets());
+        let sealed = crypto::kem_seal(&req.kem_pk, &plain, &account::approval_context(user, &req.request_id, &req.device_id));
+        plain.zeroize();
+        let _: () = call(t, &format!("/devices/requests/{}/approve", hex(&req.request_id)), &api::DeviceApproval { sealed: sealed? }).await?;
+        Ok(())
+    }
+}
+
+impl Pending {
+    pub fn username(&self) -> &str {
+        &self.username
+    }
+
+    /// Asks the account's other devices for the keys. Returns the code to
+    /// show (also as a QR code): `XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XX`.
+    pub async fn request_device<T: Transport>(&mut self, t: &T, name: &str) -> Result<String> {
+        let name = device_name(name)?;
+        let device = DeviceState::generate(&self.username);
+        let kem = KemSecret::generate();
+        let r: api::DeviceRequestCreated =
+            call(t, "/devices/request", &api::DeviceRequest { device_id: device.device_id, name: name.clone(), kem_pk: kem.public().to_vec() }).await?;
+        let code = account::display_approval_code(&account::approval_code(&self.username, &r.request_id, &device.device_id, kem.public(), &name));
+        self.request = Some(PendingRequest { id: r.request_id, device, kem, name, code: code.clone(), expires_at: r.expires_at });
+        Ok(code)
+    }
+
+    /// The code from the last [`Pending::request_device`], and when it expires.
+    pub fn code(&self) -> Option<(&str, u64)> {
+        self.request.as_ref().map(|r| (r.code.as_str(), r.expires_at))
+    }
+
+    /// Checks whether another device approved. On approval, registers this
+    /// device and returns the open account and the state to keep.
+    pub async fn poll<T: Transport>(&mut self, t: &T) -> Result<Option<(Session, DeviceState)>> {
+        let Some(r) = &self.request else {
+            return Err(Error::Invalid("no device request yet").into());
+        };
+        let st: api::DeviceRequestStatus = match fetch(t, &format!("/devices/requests/{}", hex(&r.id))).await {
+            Ok(s) => s,
+            Err(ClientError::NotFound) | Err(ClientError::Server { status: 404, .. }) => {
+                return Err(ClientError::NotAllowed { code: "device_request_expired", message: "This request has expired. Ask again." });
+            }
+            Err(e) => return Err(e),
+        };
+        let Some(sealed) = st.sealed else {
+            return Ok(None);
+        };
+        let user = self.username.clone();
+        let mut plain = crypto::kem_open(&r.kem, &sealed.0, &account::approval_context(&user, &r.id, &r.device.device_id))?;
+        let secrets: core::result::Result<crate::identity::AccountSecrets, Error> = fixed::decode(&plain);
+        plain.zeroize();
+        let secrets = secrets?;
+        // The keys must be this account's published ones.
+        let acct = Account::from_secrets(self.info.identity.identity.clone(), &secrets)?;
+        if !crypto::ct_eq(secrets.password_key().as_bytes(), self.password_key.as_bytes()) {
+            return Err(Error::Invalid("the approved keys don't match this account").into());
+        }
+        let reg = api::DeviceRegistration { device_id: r.device.device_id, name: r.name.clone(), bundle: r.device.seal(&secrets) };
+        let mut ch = [0u8; 32];
+        ch.copy_from_slice(&crypto::sha256(&r.id));
+        let signature = api::account_proof(&acct.signing, &user, &ch, "device-register", &fixed::encode(&reg));
+        let info: api::SessionInfo = call(t, "/devices/register", &api::DeviceRegister { request_id: r.id, device: reg, signature }).await?;
+        let device = r.device.clone();
+        let session = Session::open(self.config.clone(), info, self.password_key.clone(), device.clone(), &user)?;
+        self.request = None;
+        Ok(Some((session, device)))
+    }
+}
+
+/// OPAQUE re-registration, signed by the account key.
+#[allow(clippy::too_many_arguments)]
+async fn register<T: Transport>(
+    t: &T,
+    config: &ClientConfig,
+    signing: &crypto::SigningKey,
+    user: &str,
+    password: &str,
+    challenge: &[u8; 32],
+    step: &str,
+    path: &str,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let mut rng = auth::rng();
+    let start = ClientRegistration::<Suite>::start(&mut rng, password.as_bytes()).map_err(|_| Error::Invalid("password could not be processed"))?;
+    let request = start.message.serialize().to_vec();
+    let signature = api::account_proof(signing, user, challenge, step, &request);
+    let resp: api::OpaqueResponse = if step == "password-start" {
+        call(t, path, &api::PasswordStart { challenge: *challenge, registration_request: request, signature }).await?
+    } else {
+        call(t, path, &api::RecoveryRegisterStart { username: user.into(), challenge: *challenge, registration_request: request, signature }).await?
+    };
+    let resp = RegistrationResponse::<Suite>::deserialize(&resp.message).map_err(|_| Error::Malformed("registration response"))?;
+    let fin = start
+        .state
+        .finish(&mut rng, password.as_bytes(), resp, ClientRegistrationFinishParameters::new(auth::identifiers(user, config.server_id()), None))
+        .map_err(|_| Error::Invalid("registration failed"))?;
+    Ok((fin.message.serialize().to_vec(), fin.export_key.to_vec()))
+}
+
+impl Session {
     // ----- transparency ---------------------------------------------------
 
     /// Fetches the newest witnessed checkpoint and checks it extends the
@@ -417,27 +668,98 @@ impl Session {
         let text = t.get("/log/checkpoint").await?;
         let text = String::from_utf8(text).map_err(|_| Error::Malformed("checkpoint"))?;
         let v = self.config.trust.verify(&text, (self.config.now)())?;
-        if let Some(old) = &self.checkpoint {
-            let (m, n) = (old.checkpoint.size, v.checkpoint.size);
+        // The log must extend what this device saw last, in this sign-in or
+        // an earlier one (SEAL-18).
+        if let Some((m, old_root)) = self.checkpoint.as_ref().map(|c| (c.checkpoint.size, c.checkpoint.root)).or(self.pinned_log) {
+            let n = v.checkpoint.size;
             if n < m {
                 return Err(Error::Proof("the log went backwards").into());
             }
             if n > m {
                 let p: api::ConsistencyResponse = fetch(t, &format!("/log/consistency?old={m}&new={n}")).await?;
                 let proof: Vec<Hash> = p.proof.iter().map(|h| h.0).collect();
-                merkle::verify_consistency(m, n, &old.checkpoint.root, &v.checkpoint.root, &proof)?;
-            } else if old.checkpoint.root != v.checkpoint.root {
+                merkle::verify_consistency(m, n, &old_root, &v.checkpoint.root, &proof)?;
+            } else if old_root != v.checkpoint.root {
                 return Err(Error::Proof("two different logs of the same size: the server is showing different histories").into());
             }
         }
+        // The last leaf of every checkpoint commits to the map of everything
+        // before it; without it, absence (hidden entries, a second identity)
+        // could not be proven.
+        let size = v.checkpoint.size;
+        let map_root = if size == 0 {
+            crate::map::EMPTY
+        } else {
+            let raw: api::LeafBytes = fetch(t, &format!("/log/leaf?index={}", size - 1)).await?;
+            let leaf: LogLeaf = fixed::decode(&raw.0).map_err(|_| Error::Malformed("log leaf"))?;
+            let LogLeaf::MapRoot { root, covers } = leaf else {
+                return Err(Error::Proof("the checkpoint does not end with a map root").into());
+            };
+            if covers != size - 1 {
+                return Err(Error::Proof("the map root covers the wrong part of the log").into());
+            }
+            let resp: api::InclusionResponse = call(t, "/log/inclusion", &api::InclusionRequest { size, indices: vec![size - 1] }).await?;
+            let [p] = <[Vec<api::HashBytes>; 1]>::try_from(resp.proofs).map_err(|_| Error::Proof("wrong number of inclusion proofs"))?;
+            let p: Vec<Hash> = p.iter().map(|x| x.0).collect();
+            merkle::verify_inclusion(&merkle::leaf_hash(&raw.0), size - 1, size, &p, &v.checkpoint.root)?;
+            root
+        };
         self.checkpoint = Some(v);
+        self.map_root = map_root;
         Ok(self.checkpoint.as_ref().expect("just set"))
+    }
+
+    /// Map values for `keys` at the current checkpoint, each proven against
+    /// the witnessed map root. None means the map proves the key absent.
+    async fn map_values<T: Transport>(&mut self, t: &T, keys: &[Hash]) -> Result<Vec<Option<MapValue>>> {
+        if self.checkpoint.is_none() {
+            self.refresh_log(t).await?;
+        }
+        for attempt in 0..2 {
+            let size = self.checkpoint.as_ref().map(|c| c.checkpoint.size).unwrap_or(0);
+            let req = api::MapProofRequest { size, keys: keys.iter().map(|k| api::HashBytes(*k)).collect() };
+            match call::<_, _, api::MapProofResponse>(t, "/map/proofs", &req).await {
+                Ok(resp) => {
+                    if resp.proofs.len() != keys.len() {
+                        return Err(Error::Proof("wrong number of map proofs").into());
+                    }
+                    let mut out = Vec::with_capacity(keys.len());
+                    for (k, p) in keys.iter().zip(&resp.proofs) {
+                        out.push(crate::map::verify(&self.map_root, k, p)?);
+                    }
+                    return Ok(out);
+                }
+                // The server no longer keeps the map at our size: catch up.
+                Err(ClientError::Server { status: 409, .. }) if attempt == 0 => {
+                    self.refresh_log(t).await?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(ClientError::Server { status: 409, code: "stale_map".into(), message: "The server is busy. Try again.".into() })
+    }
+
+    /// The map must say `record` (at `log_index`) is the one identity for
+    /// its username. Returns false if the map does not cover it yet.
+    async fn check_user_in_map<T: Transport>(&mut self, t: &T, record: &IdentityRecord, log_index: u64) -> Result<bool> {
+        let username = record.identity.username.clone();
+        let [v] = <[Option<MapValue>; 1]>::try_from(self.map_values(t, &[crate::map::user_key(&username)]).await?).expect("one key");
+        let size = self.checkpoint.as_ref().map(|c| c.checkpoint.size).unwrap_or(0);
+        match v {
+            Some(MapValue::User { record_hash, log_index: i }) if record_hash == record.hash() && i == log_index => Ok(true),
+            Some(MapValue::User { .. }) => Err(ClientError::KeyChanged { username }),
+            Some(_) => Err(Error::Proof("the map holds the wrong kind of value").into()),
+            None if log_index >= size => Ok(false),
+            None => Err(Error::Proof("the server shows an identity that the witnessed map does not have").into()),
+        }
     }
 
     /// Proves the given leaves are in the log at the current checkpoint.
     /// Leaves at or past the checkpoint size are left for later.
     async fn prove<T: Transport>(&mut self, t: &T, leaves: &[(u64, Hash)]) -> Result<()> {
-        let Some(cp) = &self.checkpoint else { return Ok(()) };
+        let Some(cp) = &self.checkpoint else {
+            return Ok(());
+        };
         let (size, root) = (cp.checkpoint.size, cp.checkpoint.root);
         let todo: Vec<(u64, Hash)> = leaves.iter().copied().filter(|(i, h)| *i < size && self.proven.get(i) != Some(h)).collect();
         for batch in todo.chunks(200) {
@@ -463,14 +785,22 @@ impl Session {
         self.prove(t, &[(idx, leaf)]).await?;
         let u = self.account.username.clone();
         let l: api::IdentityLookup = fetch(t, &format!("/identities/{u}")).await?;
-        if l.record != self.account.record {
+        if l.record != self.account.record || l.log_index != idx {
             return Err(ClientError::KeyChanged { username: u });
         }
+        let record = self.account.record.clone();
+        self.check_user_in_map(t, &record, idx).await?;
         Ok(())
     }
 
     /// Looks someone up, checks their identity is in the log, and pins it.
     pub async fn lookup<T: Transport>(&mut self, t: &T, username: &str) -> Result<IdentityRecord> {
+        Ok(self.lookup_proven(t, username).await?.0)
+    }
+
+    /// The record and the log index it was proven at (use this index, never
+    /// a second answer from the server: SEAL-15).
+    async fn lookup_proven<T: Transport>(&mut self, t: &T, username: &str) -> Result<(IdentityRecord, u64)> {
         crate::identity::check_username(username).map_err(|_| ClientError::NotFound)?;
         let l: api::IdentityLookup = fetch(t, &format!("/identities/{username}")).await?;
         l.record.verify()?;
@@ -487,11 +817,11 @@ impl Session {
         }
         let leaf = LogLeaf::Identity(l.record.clone()).leaf_hash();
         self.prove(t, &[(l.log_index, leaf)]).await?;
-        if self.proven.get(&l.log_index) != Some(&leaf) {
+        if self.proven.get(&l.log_index) != Some(&leaf) || !self.check_user_in_map(t, &l.record, l.log_index).await? {
             return Err(Error::Proof("this person's keys are not yet confirmed by the witnesses; try again in a moment").into());
         }
         self.contacts.insert(username.into(), l.record.clone());
-        Ok(l.record)
+        Ok((l.record, l.log_index))
     }
 
     // ----- spaces -----------------------------------------------------------
@@ -508,8 +838,22 @@ impl Session {
         Ok(ids)
     }
 
-    /// Fetches new entries of a space, checks them, and proves them in the log.
+    /// Fetches new entries of a space, checks them, proves them in the log,
+    /// and checks the newest one against the witnessed map.
     pub async fn sync_space<T: Transport>(&mut self, t: &T, id: &SpaceId) -> Result<&SpaceView> {
+        self.fetch_space(t, id).await?;
+        if !self.check_head_in_map(t, id).await? {
+            // The map knows newer entries: fetch once more, then give up.
+            self.fetch_space(t, id).await?;
+            if !self.check_head_in_map(t, id).await? {
+                return Err(Error::Proof("the server is holding back newer changes to this space").into());
+            }
+        }
+        self.check_members(t, id).await?;
+        Ok(&self.spaces[id].view)
+    }
+
+    async fn fetch_space<T: Transport>(&mut self, t: &T, id: &SpaceId) -> Result<()> {
         let (mut from, mut new_raw, mut new_idx) = {
             let s = self.spaces.get(id);
             (s.map(|s| s.view.next_seq).unwrap_or(0), Vec::new(), Vec::new())
@@ -528,6 +872,24 @@ impl Session {
                 break;
             }
         }
+        // Only entries under a witnessed checkpoint are used (SEAL-17): an
+        // unconfirmed entry could be a private fork that never reaches the
+        // log, so it is neither shown nor built on.
+        let have_idx = self.spaces.get(id).and_then(|s| s.log_indices.last().copied());
+        let mut prev = have_idx;
+        for i in &new_idx {
+            if prev.is_some_and(|p| *i <= p) {
+                return Err(Error::Proof("the server gave this space's entries out of log order").into());
+            }
+            prev = Some(*i);
+        }
+        if new_idx.last().is_some_and(|i| self.checkpoint.as_ref().is_none_or(|c| *i >= c.checkpoint.size)) {
+            self.refresh_log(t).await?;
+        }
+        let size = self.checkpoint.as_ref().map(|c| c.checkpoint.size).unwrap_or(0);
+        let confirmed = new_idx.partition_point(|i| *i < size);
+        new_raw.truncate(confirmed);
+        new_idx.truncate(confirmed);
         let account = self.account.clone();
         let sync = self.spaces.entry(*id).or_insert_with(|| SpaceSync { view: SpaceView::new(*id), log_indices: Vec::new(), checked_members: BTreeMap::new() });
         let start = sync.view.next_seq as usize;
@@ -535,7 +897,7 @@ impl Session {
             // A device removed and later re-added needs the whole history again.
             if sync.view.access_ended_at.is_some() {
                 *sync = SpaceSync { view: SpaceView::new(*id), log_indices: Vec::new(), checked_members: BTreeMap::new() };
-                return Box::pin(self.sync_space(t, id)).await;
+                return Box::pin(self.fetch_space(t, id)).await;
             }
             sync.view.apply_entries(&account, &new_raw)?;
             sync.log_indices.extend(new_idx);
@@ -546,14 +908,54 @@ impl Session {
             .iter()
             .enumerate()
             .skip(start.saturating_sub(0))
-            .map(|(seq, h)| (sync.log_indices[seq], LogLeaf::Entry { space: *id, seq: seq as u64, entry_hash: *h }.leaf_hash()))
+            .map(|(seq, h)| {
+                (sync.log_indices[seq], LogLeaf::Entry { space: *id, seq: seq as u64, entry_hash: *h, epoch: sync.view.entry_epochs[seq] }.leaf_hash())
+            })
             .collect();
-        if self.checkpoint.as_ref().is_none_or(|c| leaves.iter().any(|(i, _)| *i >= c.checkpoint.size)) {
-            self.refresh_log(t).await?;
-        }
         self.prove(t, &leaves).await?;
-        self.check_members(t, id).await?;
-        Ok(&self.spaces[id].view)
+        if leaves.iter().any(|(i, h)| self.proven.get(i) != Some(h)) {
+            return Err(Error::Proof("an entry is not in the witnessed log").into());
+        }
+        Ok(())
+    }
+
+    /// The witnessed map holds each space's newest entry. A server that hides
+    /// entries (say, a removal) or forks the space is caught here.
+    /// Returns false if the map knows entries this device hasn't fetched.
+    async fn check_head_in_map<T: Transport>(&mut self, t: &T, id: &SpaceId) -> Result<bool> {
+        let [v] = <[Option<MapValue>; 1]>::try_from(self.map_values(t, &[crate::map::space_key(id)]).await?).expect("one key");
+        let s = &self.spaces[id];
+        let size = self.checkpoint.as_ref().map(|c| c.checkpoint.size).unwrap_or(0);
+        let have = s.view.next_seq;
+        // Every entry this device holds is confirmed, so the map must end
+        // exactly where the view ends.
+        match v {
+            None if have == 0 => {}
+            None => {
+                return Err(Error::Proof("the server shows entries that the witnessed map does not have").into());
+            }
+            Some(MapValue::Space { next_seq, head, last_epoch }) => {
+                if next_seq == 0 {
+                    return Err(Error::Proof("the map holds an empty space").into());
+                }
+                if next_seq > have {
+                    return Ok(false);
+                }
+                let m = (next_seq - 1) as usize;
+                if next_seq < have || s.view.entry_hashes[m] != head || s.view.entry_epochs[m] != last_epoch || s.log_indices[m] >= size {
+                    return Err(Error::Proof("this space's history differs from the witnessed one").into());
+                }
+            }
+            Some(_) => return Err(Error::Proof("the map holds the wrong kind of value").into()),
+        }
+        // And it must extend what this device saw at its last sign-in.
+        if let Some((n, h)) = self.pinned_heads.get(id).copied() {
+            if have < n || s.view.entry_hashes[(n - 1) as usize] != h {
+                return Err(Error::Proof("this space went back to an older or different history since your last visit").into());
+            }
+            self.pinned_heads.remove(id);
+        }
+        Ok(true)
     }
 
     /// Every member's identity must be the one in the log for that username.
@@ -591,7 +993,7 @@ impl Session {
             .enumerate()
             .filter(|(seq, h)| {
                 let idx = s.log_indices[*seq];
-                self.proven.get(&idx) == Some(&LogLeaf::Entry { space: *id, seq: *seq as u64, entry_hash: **h }.leaf_hash())
+                self.proven.get(&idx) == Some(&LogLeaf::Entry { space: *id, seq: *seq as u64, entry_hash: **h, epoch: s.view.entry_epochs[*seq] }.leaf_hash())
             })
             .count() as u64;
         Some(TrustStatus {
@@ -620,11 +1022,13 @@ impl Session {
             let req = api::AppendEntry { entry: entry.encode(), acl };
             match call::<_, _, api::AppendResult>(t, &format!("/spaces/{}/entries", hex(id)), &req).await {
                 Ok(r) => {
+                    // The server answers once a witnessed checkpoint covers
+                    // the entry, so it must now be confirmed, exactly as we
+                    // wrote it.
                     self.sync_space(t, id).await?;
-                    // Our entry must now be in the space exactly as we wrote it.
                     let v = &self.spaces[id].view;
                     if v.entry_hashes.get(seq as usize) != Some(&entry.hash()) {
-                        return Err(Error::Proof("the server did not keep our entry").into());
+                        return Err(Error::Proof("the witnesses have not confirmed our change; it may not have been saved").into());
                     }
                     if let Some(p) = v.problems.iter().find(|p| p.seq == seq) {
                         return Err(ClientError::Check(Error::Policy(p.reason.clone())));
@@ -742,7 +1146,16 @@ impl Session {
     }
 
     /// Uploads a whole file held in memory.
-    pub async fn upload<T: Transport>(&mut self, t: &T, id: &SpaceId, parent: Option<NodeId>, name: &str, mime: &str, modified: u64, data: &[u8]) -> Result<NodeId> {
+    pub async fn upload<T: Transport>(
+        &mut self,
+        t: &T,
+        id: &SpaceId,
+        parent: Option<NodeId>,
+        name: &str,
+        mime: &str,
+        modified: u64,
+        data: &[u8],
+    ) -> Result<NodeId> {
         let mut enc = self.begin_upload(data.len() as u64)?;
         for part in data.chunks(CHUNK_SIZE) {
             self.upload_chunk(t, id, &mut enc, part).await?;
@@ -754,7 +1167,9 @@ impl Session {
     pub fn file_version(&self, id: &SpaceId, node: &NodeId, version: Option<usize>) -> Result<FileVersion> {
         let v = self.space(id).ok_or(ClientError::NotFound)?;
         let n = v.nodes.get(node).ok_or(ClientError::NotFound)?;
-        let NodeKind::File(vs) = &n.kind else { return Err(ClientError::NotFound) };
+        let NodeKind::File(vs) = &n.kind else {
+            return Err(ClientError::NotFound);
+        };
         let i = version.unwrap_or(vs.len() - 1);
         Ok(vs.get(i).ok_or(ClientError::NotFound)?.version.clone())
     }
@@ -776,14 +1191,12 @@ impl Session {
 
     pub async fn share<T: Transport>(&mut self, t: &T, id: &SpaceId, username: &str, role: Role) -> Result<()> {
         if self.space(id).is_some_and(|v| v.personal) {
-            return Err(ClientError::NotAllowed { code: "personal_not_shareable", message: "Your personal space can't be shared. Make a shared space instead." });
+            return Err(ClientError::NotAllowed {
+                code: "personal_not_shareable",
+                message: "Your personal space can't be shared. Make a shared space instead.",
+            });
         }
-        let rec = self.lookup(t, username).await?;
-        let l: api::IdentityLookup = fetch(t, &format!("/identities/{username}")).await?;
-        if l.record != rec {
-            return Err(ClientError::KeyChanged { username: username.into() });
-        }
-        let log_index = l.log_index;
+        let (rec, log_index) = self.lookup_proven(t, username).await?;
         let user = username.to_string();
         self.append(t, id, |v, a| {
             Self::require(v, &a.sign_pk(), true)?;

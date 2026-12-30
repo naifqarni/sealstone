@@ -4,8 +4,8 @@
 //! Proof generation works on the list of leaf hashes; verification follows
 //! RFC 9162 sections 2.1.3.2 and 2.1.4.2 step by step.
 
-use crate::crypto::{Hash, sha256};
 use crate::Error;
+use crate::crypto::{Hash, sha256};
 
 pub fn leaf_hash(data: &[u8]) -> Hash {
     let mut b = Vec::with_capacity(1 + data.len());
@@ -206,7 +206,16 @@ mod tests {
     #[test]
     fn rfc6962_vectors() {
         // The 8-leaf tree from the Certificate Transparency reference tests.
-        let data: [&[u8]; 8] = [b"", &[0x00], &[0x10], &[0x20, 0x21], &[0x30, 0x31], &[0x40, 0x41, 0x42, 0x43], &[0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57], &[0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f]];
+        let data: [&[u8]; 8] = [
+            b"",
+            &[0x00],
+            &[0x10],
+            &[0x20, 0x21],
+            &[0x30, 0x31],
+            &[0x40, 0x41, 0x42, 0x43],
+            &[0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57],
+            &[0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f],
+        ];
         let l: Vec<Hash> = data.iter().map(|d| leaf_hash(d)).collect();
         assert_eq!(hex::encode(root(&l)), "5dc9da79a70659a9ad559cb701ded9a2ab9d823aad2f4960cfe370eff4604328");
         assert_eq!(hex::encode(root(&l[..3])), "aeb6bcfe274b70a14fb067a5e5578264db0fa9b51af5e0ba159158f329e06e77");

@@ -67,8 +67,7 @@ pub fn hkdf(ikm: &[u8], salt: &[u8], info_label: &str, info_parts: &[&[u8]]) -> 
         push_framed(&mut info, p);
     }
     let mut okm = [0u8; KEY_LEN];
-    libcrux_hkdf::hkdf(libcrux_hkdf::Algorithm::Sha256, &mut okm, salt, ikm, &info)
-        .expect("32 bytes is a valid HKDF-SHA-256 output length");
+    libcrux_hkdf::hkdf(libcrux_hkdf::Algorithm::Sha256, &mut okm, salt, ikm, &info).expect("32 bytes is a valid HKDF-SHA-256 output length");
     SecretKey(okm)
 }
 
@@ -116,8 +115,7 @@ pub fn open(key: &SecretKey, sealed: &[u8], aad: &[u8]) -> Result<Vec<u8>, Error
     let nonce: [u8; NONCE_LEN] = sealed[..NONCE_LEN].try_into().expect("length checked");
     let ct = &sealed[NONCE_LEN..];
     let mut out = vec![0u8; ct.len() - TAG_LEN];
-    libcrux_chacha20poly1305::xchacha20_poly1305::decrypt(&key.0, &mut out, ct, aad, &nonce)
-        .map_err(|_| Error::Decrypt)?;
+    libcrux_chacha20poly1305::xchacha20_poly1305::decrypt(&key.0, &mut out, ct, aad, &nonce).map_err(|_| Error::Decrypt)?;
     Ok(out)
 }
 

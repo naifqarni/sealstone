@@ -30,14 +30,12 @@ pub const ARGON2_P: u32 = 1;
 
 impl opaque_ke::ksf::Ksf for HardenedArgon2 {
     fn hash<L: ArrayLength<u8>>(&self, input: GenericArray<u8, L>) -> Result<GenericArray<u8, L>, opaque_ke::errors::InternalError> {
-        let params = argon2::Params::new(ARGON2_M_KIB, ARGON2_T, ARGON2_P, Some(L::USIZE))
-            .map_err(|_| opaque_ke::errors::InternalError::KsfError)?;
+        let params = argon2::Params::new(ARGON2_M_KIB, ARGON2_T, ARGON2_P, Some(L::USIZE)).map_err(|_| opaque_ke::errors::InternalError::KsfError)?;
         let a = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
         let mut out = GenericArray::default();
         // OPAQUE's OPRF output is already unique per user, so a fixed salt is
         // what RFC 9807 specifies.
-        a.hash_password_into(&input, &[0; argon2::RECOMMENDED_SALT_LEN], &mut out)
-            .map_err(|_| opaque_ke::errors::InternalError::KsfError)?;
+        a.hash_password_into(&input, &[0; argon2::RECOMMENDED_SALT_LEN], &mut out).map_err(|_| opaque_ke::errors::InternalError::KsfError)?;
         Ok(out)
     }
 }

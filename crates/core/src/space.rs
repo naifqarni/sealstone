@@ -128,12 +128,32 @@ const fn policy_max_members() -> usize {
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub enum Op {
-    Create { name: String, owner: IdentityRecord, personal: bool },
-    AddMember { member: IdentityRecord, role: Role, log_index: u64 },
-    SetRole { #[serde(with = "fixed")] member: [u8; 32], role: Role },
-    RemoveMember { #[serde(with = "fixed")] member: [u8; 32], recipients: Vec<Recipient> },
-    Rekey { recipients: Vec<Recipient> },
-    Rename { name: String },
+    Create {
+        name: String,
+        owner: IdentityRecord,
+        personal: bool,
+    },
+    AddMember {
+        member: IdentityRecord,
+        role: Role,
+        log_index: u64,
+    },
+    SetRole {
+        #[serde(with = "fixed")]
+        member: [u8; 32],
+        role: Role,
+    },
+    RemoveMember {
+        #[serde(with = "fixed")]
+        member: [u8; 32],
+        recipients: Vec<Recipient>,
+    },
+    Rekey {
+        recipients: Vec<Recipient>,
+    },
+    Rename {
+        name: String,
+    },
     Content(ContentOp),
 }
 
@@ -142,15 +162,43 @@ pub struct Recipient(#[serde(with = "fixed")] pub [u8; 32]);
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub enum ContentOp {
-    NewFolder { #[serde(with = "fixed")] id: NodeId, parent: Option<Parent>, name: String },
+    NewFolder {
+        #[serde(with = "fixed")]
+        id: NodeId,
+        parent: Option<Parent>,
+        name: String,
+    },
     /// A new file, or a new version of `id` if it exists.
-    PutFile { #[serde(with = "fixed")] id: NodeId, parent: Option<Parent>, name: String, version: FileVersion },
-    Rename { #[serde(with = "fixed")] id: NodeId, name: String },
-    Move { #[serde(with = "fixed")] id: NodeId, parent: Option<Parent> },
-    Trash { #[serde(with = "fixed")] id: NodeId },
-    Restore { #[serde(with = "fixed")] id: NodeId },
+    PutFile {
+        #[serde(with = "fixed")]
+        id: NodeId,
+        parent: Option<Parent>,
+        name: String,
+        version: FileVersion,
+    },
+    Rename {
+        #[serde(with = "fixed")]
+        id: NodeId,
+        name: String,
+    },
+    Move {
+        #[serde(with = "fixed")]
+        id: NodeId,
+        parent: Option<Parent>,
+    },
+    Trash {
+        #[serde(with = "fixed")]
+        id: NodeId,
+    },
+    Restore {
+        #[serde(with = "fixed")]
+        id: NodeId,
+    },
     /// Permanently remove a trashed node (and its subtree).
-    Purge { #[serde(with = "fixed")] id: NodeId },
+    Purge {
+        #[serde(with = "fixed")]
+        id: NodeId,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord, Hash)]
@@ -328,7 +376,7 @@ impl Writer<'_> {
 pub fn is_format_char(c: char) -> bool {
     matches!(c as u32,
         0x00AD | 0x034F | 0x061C | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180B..=0x180F
-        | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0x3164 | 0xFE00..=0xFE0F
+        | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x206F | 0x3164 | 0xFE00..=0xFE0F
         | 0xFEFF | 0xFFA0 | 0xFFF0..=0xFFFB | 0x0600..=0x0605 | 0x06DD | 0x070F | 0x08E2
         | 0x110BD | 0x110CD | 0x13430..=0x1343F | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A
         | 0xE0000..=0xE0FFF)
@@ -343,6 +391,11 @@ pub fn check_name(name: &str) -> Result<(), Error> {
     }
     if name.trim() != name {
         return Err(Error::Invalid("a name may not start or end with spaces"));
+    }
+    // One spelling per name: "é" as one character or as "e" plus an accent
+    // would otherwise look the same and differ (SEAL-14).
+    if !unicode_normalization::is_nfc(name) {
+        return Err(Error::Invalid("a name must be in Unicode NFC form"));
     }
     Ok(())
 }
@@ -400,8 +453,10 @@ pub struct SpaceView {
     pub problems: Vec<Problem>,
     /// True if this account was removed: entries after that can't be read.
     pub access_ended_at: Option<u64>,
-    /// Entries already checked, with their hashes (for transparency checks).
+    /// Entries already checked, with their hashes and header epochs (for
+    /// transparency checks).
     pub entry_hashes: Vec<Hash>,
+    pub entry_epochs: Vec<u64>,
     /// Keys whose commitment matched a signed entry, by epoch.
     verified: BTreeMap<u64, KeyBytes>,
     /// Keys received in wraps but not yet matched to a commitment.
@@ -438,6 +493,7 @@ impl SpaceView {
             problems: Vec::new(),
             access_ended_at: None,
             entry_hashes: Vec::new(),
+            entry_epochs: Vec::new(),
             verified: BTreeMap::new(),
             candidates: BTreeMap::new(),
             policy: None,
@@ -478,7 +534,9 @@ impl SpaceView {
         let mut cur = Some(*id);
         let mut steps = 0;
         while let Some(c) = cur {
-            let Some(n) = self.nodes.get(&c) else { return true };
+            let Some(n) = self.nodes.get(&c) else {
+                return true;
+            };
             if n.trashed {
                 return true;
             }
@@ -516,8 +574,12 @@ impl SpaceView {
         let me = account.sign_pk();
         let ctx = wrap_context(&h.space, h.seq, &h.prev, &h.author, &me);
         for w in &h.wraps {
-            let Ok(bytes) = crypto::kem_open(&account.kem, &w.0, &ctx) else { continue };
-            let Ok(ring) = fixed::decode::<Keyring>(&bytes) else { continue };
+            let Ok(bytes) = crypto::kem_open(&account.kem, &w.0, &ctx) else {
+                continue;
+            };
+            let Ok(ring) = fixed::decode::<Keyring>(&bytes) else {
+                continue;
+            };
             for (epoch, k) in ring.0.iter().enumerate() {
                 let list = self.candidates.entry(epoch as u64).or_default();
                 // No cap: junk keys can't match a commitment, and a cap would
@@ -550,6 +612,7 @@ impl SpaceView {
         self.next_seq = seq + 1;
         self.head = hash;
         self.entry_hashes.push(hash);
+        self.entry_epochs.push(h.epoch);
         if self.access_ended_at.is_some() {
             return Ok(());
         }
@@ -695,7 +758,9 @@ impl SpaceView {
         let parent_ok = |p: &Option<Parent>| -> bool {
             match p {
                 None => true,
-                Some(Parent(pid)) => matches!(self.nodes.get(pid), Some(n) if n.kind == NodeKind::Folder && !self.is_hidden(pid)),
+                Some(Parent(pid)) => {
+                    matches!(self.nodes.get(pid), Some(n) if n.kind == NodeKind::Folder && !self.is_hidden(pid))
+                }
             }
         };
         let name_free = |parent: Option<NodeId>, name: &str, except: Option<NodeId>| -> bool {
@@ -726,13 +791,17 @@ impl SpaceView {
                 }
             }
             ContentOp::Rename { id, name } => {
-                let Some(n) = self.nodes.get(id) else { return bad("no such item") };
+                let Some(n) = self.nodes.get(id) else {
+                    return bad("no such item");
+                };
                 if n.trashed || check_name(name).is_err() || !name_free(n.parent, name, Some(*id)) {
                     return bad("bad name");
                 }
             }
             ContentOp::Move { id, parent } => {
-                let Some(n) = self.nodes.get(id) else { return bad("no such item") };
+                let Some(n) = self.nodes.get(id) else {
+                    return bad("no such item");
+                };
                 if n.trashed || !parent_ok(parent) || !name_free(parent.map(|p| p.0), &n.name, Some(*id)) {
                     return bad("cannot move there");
                 }
@@ -751,7 +820,9 @@ impl SpaceView {
                 }
             }
             ContentOp::Restore { id } => {
-                let Some(n) = self.nodes.get(id) else { return bad("no such item") };
+                let Some(n) = self.nodes.get(id) else {
+                    return bad("no such item");
+                };
                 if !n.trashed || !name_free(n.parent, &n.name, Some(*id)) {
                     return bad("cannot restore");
                 }
