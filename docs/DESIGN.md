@@ -138,7 +138,15 @@ Every signature and KDF use carries a `sealstone/v1/...` label.
   SEAL-42): it waits in `held_replacements()` until an owner compares the
   new safety number and calls `let_back_in`. Every device enforces this:
   a recovered member's new keys may move themselves only into spaces where
-  the member was an owner. A device whose own account changed elsewhere gets
+  the member was an owner.
+  The owner's device also suspends the member at once (removes the old
+  keys, which the recovery bundle opens too; SEAL-44); `let_back_in`
+  re-adds the new keys with the old role. Limits: until some owner's
+  device syncs, new files still reach the old keys; the held card lives in
+  that owner's session only (other owners see a plain removal).
+* A device removed and later added back replays the space with the keys
+  from the re-add, and uses the replay only if an accepted AddMember or
+  ReplaceMember of its keys follows the removal (SEAL-46). A device whose own account changed elsewhere gets
   `ClientError::AccountChanged` and signs in again.
 
 ## 6. Spaces: signed, encrypted logs [settled shape; op list draft]

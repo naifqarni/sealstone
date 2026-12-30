@@ -353,3 +353,80 @@ fn recovered_member_needs_an_owner_to_get_back_in() {
     assert!(ov.problems.is_empty(), "{:?}", ov.problems);
     assert_eq!(ov.role_of(&bob2.sign_pk()), Some(Role::Editor));
 }
+
+/// Replays like a device does after a possible rejoin (SEAL-46).
+fn device_view(log: &Log, who: &Account) -> SpaceView {
+    let keys = ReaderKeys::from_account(who);
+    let mut v = SpaceView::new(log.id);
+    v.apply_entries(&keys, &log.raw).unwrap();
+    if v.maybe_rejoined {
+        let mut r = v.restart();
+        r.apply_entries(&keys, &log.raw).unwrap();
+        if r.settle() {
+            return r;
+        }
+        v.maybe_rejoined = false;
+    }
+    v
+}
+
+#[test]
+fn junk_wrap_after_removal_does_not_bring_access_back() {
+    let (owner, bob, vic) = (acct("owner"), acct("bob"), acct("vic"));
+    let mut log = new_space(&owner);
+    for (m, r) in [(&bob, Role::Editor), (&vic, Role::Viewer)] {
+        let v = log.view(&owner);
+        let ring = v.keyring().unwrap();
+        log.push(v.writer(&owner, &ring).add_member(&m.record, r, 0).unwrap());
+    }
+    let v = log.view(&owner);
+    let ring = v.keyring().unwrap();
+    let (e, _) = v.writer(&owner, &ring).remove_member(&bob.sign_pk(), &[owner.identity(), vic.identity()]).unwrap();
+    log.push(e);
+    // Vic (a viewer) writes a refused rekey that wraps junk keys to Bob.
+    let v = log.view(&owner);
+    let junk = Keyring(vec![KeyBytes(crypto::random()), KeyBytes(crypto::random())]);
+    let w = Writer { account: &vic, space: log.id, next_seq: v.next_seq, head: v.head, epoch: v.epoch, keyring: &junk };
+    let (e, _) = w.rotate(None, &[owner.identity(), vic.identity(), bob.identity()]).unwrap();
+    log.push(e);
+    let bv = device_view(&log, &bob);
+    assert_eq!(bv.access_ended_at, Some(3));
+}
+
+#[test]
+fn removed_readded_removed_again_ends_access_twice() {
+    let (owner, bob) = (acct("owner"), acct("bob"));
+    let mut log = new_space(&owner);
+    let add = |log: &mut Log| {
+        let v = log.view(&owner);
+        let ring = v.keyring().unwrap();
+        log.push(v.writer(&owner, &ring).add_member(&bob.record, Role::Editor, 0).unwrap());
+    };
+    let remove = |log: &mut Log| {
+        let v = log.view(&owner);
+        let ring = v.keyring().unwrap();
+        let (e, _) = v.writer(&owner, &ring).remove_member(&bob.sign_pk(), &[owner.identity()]).unwrap();
+        log.push(e);
+    };
+    let put = |log: &mut Log, n: &str| {
+        let v = log.view(&owner);
+        let ring = v.keyring().unwrap();
+        let (id, op) = file(n);
+        log.push(v.writer(&owner, &ring).op(&Op::Content(op)).unwrap());
+        id
+    };
+    add(&mut log);
+    remove(&mut log);
+    let gap = put(&mut log, "while-out");
+    add(&mut log);
+    let back = put(&mut log, "back");
+    let bv = device_view(&log, &bob);
+    assert_eq!(bv.access_ended_at, None);
+    assert!(bv.nodes.contains_key(&gap) && bv.nodes.contains_key(&back));
+    assert!(bv.problems.is_empty(), "{:?}", bv.problems);
+    remove(&mut log);
+    let later = put(&mut log, "later");
+    let bv = device_view(&log, &bob);
+    assert_eq!(bv.access_ended_at, Some(6));
+    assert!(!bv.nodes.contains_key(&later));
+}
