@@ -234,10 +234,7 @@ pub fn sign_checkpoint(cp: &Checkpoint, log_name: &str, key: &SigningKey) -> Res
     check_key_name(log_name)?;
     let text = cp.body();
     let sig = key.sign_raw(text.as_bytes());
-    Ok(SignedNote {
-        text,
-        sigs: vec![NoteSig { name: log_name.to_string(), key_id: key_id(log_name, SIG_TYPE_ED25519, &key.public()), sig: sig.to_vec() }],
-    })
+    Ok(SignedNote { text, sigs: vec![NoteSig { name: log_name.to_string(), key_id: key_id(log_name, SIG_TYPE_ED25519, &key.public()), sig: sig.to_vec() }] })
 }
 
 fn cosignature_message(text: &str, timestamp: u64) -> String {
@@ -417,9 +414,7 @@ impl TrustPolicy {
         if cp.origin != self.origin {
             return Err(Error::Proof("checkpoint is for a different log"));
         }
-        let known = |s: &NoteSig| {
-            core::iter::once(&self.log).chain(self.witnesses.iter()).find(|v| v.name == s.name && v.key_id() == s.key_id)
-        };
+        let known = |s: &NoteSig| core::iter::once(&self.log).chain(self.witnesses.iter()).find(|v| v.name == s.name && v.key_id() == s.key_id);
         // A known key with a bad signature spoils the whole note (c2sp signed-note).
         let mut log_ok = false;
         for s in &n.sigs {
@@ -438,19 +433,19 @@ impl TrustPolicy {
         for name in self.witness_names() {
             // A witness counts once, and only if every key it has in the
             // policy (Ed25519, and ML-DSA-44 if listed) signed. Its time is
-            // the older of its keys' newest lines.
+            // the older of its keys' newest lines. A cosignature dated in the
+            // future (a witness with a wrong clock) is not counted, but
+            // doesn't sink the others (SEAL-16).
             let mut witness_ts: Option<u64> = None;
             let mut all = true;
             for w in self.witnesses.iter().filter(|w| w.name == name) {
-                match n.sigs.iter().filter_map(|s| verify_sig(&n.text, s, w).ok()).max() {
+                let best = n.sigs.iter().filter_map(|s| verify_sig(&n.text, s, w).ok()).filter(|ts| *ts <= now.saturating_add(MAX_CLOCK_SKEW_SECS)).max();
+                match best {
                     Some(ts) => witness_ts = Some(witness_ts.map_or(ts, |t| t.min(ts))),
                     None => all = false,
                 }
             }
             if let (true, Some(ts)) = (all, witness_ts) {
-                if ts > now.saturating_add(MAX_CLOCK_SKEW_SECS) {
-                    return Err(Error::Proof("a witness cosignature is dated in the future"));
-                }
                 names.push(name.to_string());
                 times.push(ts);
             }
@@ -525,10 +520,7 @@ mod tests {
         let policy = TrustPolicy::new(
             "example.com/log",
             NoteVerifier::new("example.com/log", log.public(), VerifierKind::Ed25519).unwrap(),
-            ws.iter()
-                .enumerate()
-                .map(|(i, w)| NoteVerifier::new(&format!("w{i}.example"), w.public(), VerifierKind::Cosignature).unwrap())
-                .collect(),
+            ws.iter().enumerate().map(|(i, w)| NoteVerifier::new(&format!("w{i}.example"), w.public(), VerifierKind::Cosignature).unwrap()).collect(),
             2,
             3600,
         )
@@ -554,10 +546,15 @@ mod tests {
         assert_eq!(v.witnessed_at, 9_500);
         // Stale: an hour after the second-newest cosignature.
         assert!(policy.verify(&n.to_string(), 9_500 + 3601).is_err());
-        // Dated in the future.
+        // Dated in the future: not counted, and doesn't sink the others.
         let mut fut = n.clone();
         fut.sigs.push(cosign(&fut.text, "w1.example", &ws[1], now + 1000).unwrap());
-        assert!(policy.verify(&fut.to_string(), now).is_err());
+        let v = policy.verify(&fut.to_string(), now).unwrap();
+        assert!(!v.witnesses.iter().any(|w| w == "w1.example"));
+        let mut fut2 = sign_checkpoint(&cp, "example.com/log", &log).unwrap();
+        fut2.sigs.push(cosign(&fut2.text, "w0.example", &ws[0], 9_990).unwrap());
+        fut2.sigs.push(cosign(&fut2.text, "w1.example", &ws[1], now + 1000).unwrap());
+        assert!(policy.verify(&fut2.to_string(), now).is_err());
         // A witness signing under another witness's name: a known key with a
         // bad signature rejects the whole note.
         let mut forged = sign_checkpoint(&cp, "example.com/log", &log).unwrap();

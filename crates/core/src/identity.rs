@@ -113,6 +113,11 @@ impl AccountSecrets {
     pub fn from_seeds(sign_seed: [u8; 32], kem_seed: [u8; 32]) -> Self {
         AccountSecrets { sign_seed, kem_seed }
     }
+
+    /// The password half of every device key (see `account::DeviceState`).
+    pub fn password_key(&self) -> crypto::SecretKey {
+        crypto::hkdf(&self.sign_seed, &self.kem_seed, "sealstone/v1/password-key", &[])
+    }
 }
 
 /// Usable account keys, rebuilt from [`AccountSecrets`].

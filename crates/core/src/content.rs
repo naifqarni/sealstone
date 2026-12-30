@@ -103,14 +103,7 @@ impl Encryptor {
         if self.next != self.count {
             return Err(Error::Invalid("not all chunks were encrypted"));
         }
-        Ok(FileVersion {
-            size: self.size,
-            mime: mime.to_string(),
-            modified,
-            chunks: self.chunks,
-            key: *self.key.as_bytes(),
-            sha256: self.hasher.finish(),
-        })
+        Ok(FileVersion { size: self.size, mime: mime.to_string(), modified, chunks: self.chunks, key: *self.key.as_bytes(), sha256: self.hasher.finish() })
     }
 }
 
