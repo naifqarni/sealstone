@@ -1012,6 +1012,9 @@ fn rotation_moves_spaces_and_others_follow() {
         ali.download(&ad, &fin, &fv, |c| got.extend(c)).await.unwrap();
         assert_eq!(got, b"before");
 
+        // Cem never looked Ali up (Sara added both), but still hears of it.
+        cem.sync_all(&cd).await.unwrap();
+        assert!(cem.key_changes().iter().any(|c| c.username == "ali" && !c.by_recovery), "{:?}", cem.key_changes());
         // Sara sees the change, with the new safety number to compare.
         sara.sync_all(&sd).await.unwrap();
         let ch = sara.key_changes().to_vec();

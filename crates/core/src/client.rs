@@ -1448,7 +1448,19 @@ impl Session {
             if self.spaces[id].checked_members.contains_key(&m.sign_pk) {
                 continue;
             }
-            let rec = if m.username == self.account.username { self.account.record.clone() } else { self.lookup(t, &m.username).await? };
+            let rec = if m.username == self.account.username {
+                self.account.record.clone()
+            } else {
+                // Pin the version this space shows before looking up the
+                // current one, so a later change is reported in
+                // key_changes even for members someone else added.
+                if !self.contacts.contains_key(&m.username) {
+                    if let Some(r) = self.spaces[id].view.member_record(&m.sign_pk).cloned() {
+                        self.contacts.insert(m.username.clone(), r);
+                    }
+                }
+                self.lookup(t, &m.username).await?
+            };
             let same_keys = rec.identity.sign_pk == m.sign_pk && rec.identity.kem_pk == m.kem_pk;
             let stale = if rec.identity == m {
                 false
