@@ -149,7 +149,9 @@ pub struct SessionList {
     pub sessions: Vec<SessionSummary>,
 }
 
-/// `POST /password/challenge` answer: a single-use 32-byte challenge.
+/// `POST /reauth/finish` answer (after `POST /reauth/start` with a
+/// [`LoginStart`] for the signed-in user, then a [`LoginFinish`]): a
+/// single-use 32-byte challenge, valid 10 minutes, for a password change.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Challenge {
     #[serde(with = "fixed")]

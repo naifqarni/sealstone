@@ -323,12 +323,23 @@ impl Writer<'_> {
     }
 }
 
+/// Unicode format characters (category Cf) and other invisible marks that
+/// can disguise a name, e.g. U+202E RIGHT-TO-LEFT OVERRIDE ("txt.exe").
+pub fn is_format_char(c: char) -> bool {
+    matches!(c as u32,
+        0x00AD | 0x034F | 0x061C | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180B..=0x180F
+        | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0x3164 | 0xFE00..=0xFE0F
+        | 0xFEFF | 0xFFA0 | 0xFFF0..=0xFFFB | 0x0600..=0x0605 | 0x06DD | 0x070F | 0x08E2
+        | 0x110BD | 0x110CD | 0x13430..=0x1343F | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A
+        | 0xE0000..=0xE0FFF)
+}
+
 pub fn check_name(name: &str) -> Result<(), Error> {
     if name.is_empty() || name.len() > MAX_NAME_BYTES {
         return Err(Error::Invalid("a name has 1 to 255 bytes"));
     }
-    if name == "." || name == ".." || name.contains('/') || name.contains('\\') || name.chars().any(char::is_control) {
-        return Err(Error::Invalid("a name may not contain slashes or control characters"));
+    if name == "." || name == ".." || name.contains('/') || name.contains('\\') || name.chars().any(|c| c.is_control() || is_format_char(c)) {
+        return Err(Error::Invalid("a name may not contain slashes, control or invisible characters"));
     }
     if name.trim() != name {
         return Err(Error::Invalid("a name may not start or end with spaces"));
@@ -509,22 +520,18 @@ impl SpaceView {
             let Ok(ring) = fixed::decode::<Keyring>(&bytes) else { continue };
             for (epoch, k) in ring.0.iter().enumerate() {
                 let list = self.candidates.entry(epoch as u64).or_default();
-                if !list.iter().any(|c| crypto::ct_eq(&c.0, &k.0)) && list.len() < 16 {
+                // No cap: junk keys can't match a commitment, and a cap would
+                // let a member crowd out the real key.
+                if !list.iter().any(|c| crypto::ct_eq(&c.0, &k.0)) {
                     list.push(k.clone());
                 }
             }
         }
     }
 
-    /// The key for `epoch` that matches the entry's commitment, if we have it.
-    fn key_for(&mut self, space: &SpaceId, epoch: u64, commit: &Hash) -> Option<SecretKey> {
-        if let Some(k) = self.verified.get(&epoch) {
-            let k = SecretKey::from_bytes(k.0);
-            return if key_commit(space, epoch, &k) == *commit { Some(k) } else { None };
-        }
-        let found = self.candidates.get(&epoch)?.iter().find(|c| key_commit(space, epoch, &SecretKey::from_bytes(c.0)) == *commit)?.clone();
-        self.verified.insert(epoch, found.clone());
-        Some(SecretKey::from_bytes(found.0))
+    /// A received key for `epoch` matching `commit`, if any.
+    fn candidate(&self, space: &SpaceId, epoch: u64, commit: &Hash) -> Option<KeyBytes> {
+        self.candidates.get(&epoch)?.iter().find(|c| key_commit(space, epoch, &SecretKey::from_bytes(c.0)) == *commit).cloned()
     }
 
     fn apply_one(&mut self, account: &Account, raw: &[u8]) -> Result<(), Error> {
@@ -556,8 +563,9 @@ impl SpaceView {
                     return Err(Error::Policy(format!("the space's first entry is invalid: {reason}")));
                 }
                 self.problems.push(Problem { seq, author, reason });
-                if let Some(p) = &mut self.policy {
-                    p.next_seq = seq + 1;
+                // The proven skip step: the number is used up, nothing else changes.
+                if let Some(p) = &self.policy {
+                    self.policy = Some(policy::skip(p).map_err(|_| Error::Invalid("space is full"))?);
                 }
             }
         }
@@ -566,11 +574,42 @@ impl SpaceView {
 
     fn check_and_apply(&mut self, account: &Account, e: &SignedEntry) -> Result<(), Skip> {
         let h = &e.header;
+        // 1. Who wrote it.
         e.verify_signature().map_err(|_| Skip::Bad("signature does not verify".into()))?;
-        let key = self.key_for(&h.space, h.epoch, &h.key_commit).ok_or(Skip::NoKey)?;
-        let plain = crypto::open(&body_key(&key, &h.space), &h.body, &body_aad(h)).map_err(|_| Skip::Bad("cannot decrypt".into()))?;
-        let op: Op = fixed::decode(&plain).map_err(|_| Skip::Bad("malformed operation".into()))?;
         let author_id = self.ids.id(&h.author);
+        // 2. What they may do, from the state before this entry, so nobody
+        //    without the right role can affect keys or access.
+        let author_role = self.policy.as_ref().map(|p| p.members.iter().find(|m| m.id == author_id).map(|m| m.role));
+        // 3. Which key: only the current epoch's (already verified), or, for
+        //    an owner's rotation, a received key matching the commitment.
+        let key = match (&self.policy, author_role) {
+            (None, _) => {
+                if h.epoch != 0 {
+                    return Err(Skip::Bad("the first entry must use epoch 0".into()));
+                }
+                self.candidate(&h.space, 0, &h.key_commit).ok_or(Skip::NoKey)?
+            }
+            (Some(_), Some(None)) => return Err(Skip::Bad("the author is not a member".into())),
+            (Some(p), Some(Some(role))) => {
+                if h.epoch == p.epoch {
+                    let k = self.verified.get(&h.epoch).ok_or(Skip::NoKey)?.clone();
+                    if key_commit(&h.space, h.epoch, &SecretKey::from_bytes(k.0)) != h.key_commit {
+                        return Err(Skip::Bad("the entry claims a different key for this epoch".into()));
+                    }
+                    k
+                } else if p.epoch.checked_add(1) == Some(h.epoch) && role == Role::Owner {
+                    // Our own wrap in this entry first, then keys received earlier.
+                    self.try_take_keyring(account, e);
+                    self.candidate(&h.space, h.epoch, &h.key_commit).ok_or(Skip::NoKey)?
+                } else {
+                    return Err(Skip::Bad("wrong key epoch".into()));
+                }
+            }
+            (Some(_), None) => unreachable!("author_role is Some when policy is"),
+        };
+        let skey = SecretKey::from_bytes(key.0);
+        let plain = crypto::open(&body_key(&skey, &h.space), &h.body, &body_aad(h)).map_err(|_| Skip::Bad("cannot decrypt".into()))?;
+        let op: Op = fixed::decode(&plain).map_err(|_| Skip::Bad("malformed operation".into()))?;
         let action = self.to_action(h, &op)?;
         let step = policy::Step { seq: h.seq, author: author_id, action };
         let next = match &self.policy {
@@ -585,6 +624,8 @@ impl SpaceView {
         if let Op::Rename { name } | Op::Create { name, .. } = &op {
             check_name(name).map_err(|e| Skip::Bad(e.to_string()))?;
         }
+        // 4. Accepted: only now does the key count as verified.
+        self.verified.entry(h.epoch).or_insert(key);
         self.policy = Some(next);
         self.epoch = self.policy.as_ref().map(|p| p.epoch).unwrap_or(0);
         self.commit(account, h, op);
@@ -850,7 +891,7 @@ pub fn check_version(v: &FileVersion) -> Result<(), Error> {
     if v.chunks.iter().any(|c| c.size as usize > crate::content::CHUNK_SIZE || c.size == 0) {
         return Err(Error::Invalid("bad chunk size"));
     }
-    if v.mime.len() > 255 || v.mime.chars().any(char::is_control) {
+    if v.mime.len() > 255 || !v.mime.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(Error::Invalid("bad media type"));
     }
     Ok(())

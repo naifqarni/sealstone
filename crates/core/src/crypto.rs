@@ -165,11 +165,59 @@ impl SigningKey {
 }
 
 pub fn verify(public: &[u8; SIGN_PK_LEN], label: &str, msg: &[u8], sig: &[u8; SIG_LEN]) -> Result<(), Error> {
+    check_sign_pk(public)?;
     libcrux_ed25519::verify(&labelled(label, msg), public, sig).map_err(|_| Error::BadSignature)
 }
 
 pub fn verify_raw(public: &[u8; SIGN_PK_LEN], msg: &[u8], sig: &[u8; SIG_LEN]) -> Result<(), Error> {
+    check_sign_pk(public)?;
     libcrux_ed25519::verify(msg, public, sig).map_err(|_| Error::BadSignature)
+}
+
+/// Rejects Ed25519 public keys that are not canonical encodings or that are
+/// points of small order. With such a key one signature can verify for many
+/// messages ("Taming the many EdDSAs", Brendel et al. 2020).
+pub fn check_sign_pk(pk: &[u8; SIGN_PK_LEN]) -> Result<(), Error> {
+    // y must be below p = 2^255 - 19 (ignore the sign bit of x).
+    let mut y = *pk;
+    y[31] &= 0x7f;
+    const P: [u8; 32] = {
+        let mut p = [0xffu8; 32];
+        p[0] = 0xed;
+        p[31] = 0x7f;
+        p
+    };
+    let mut ge = true; // y >= p, compared from the most significant byte
+    for i in (0..32).rev() {
+        if y[i] != P[i] {
+            ge = y[i] > P[i];
+            break;
+        }
+    }
+    if ge {
+        return Err(Error::BadKey);
+    }
+    // The 8 points of small order, both sign bits.
+    const SMALL: [&str; 8] = [
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0000000000000000000000000000000000000000000000000000000000000080",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+    ];
+    for h in SMALL {
+        let mut k = [0u8; 32];
+        hex::decode_to_slice(h, &mut k).expect("constant");
+        let mut k2 = k;
+        k2[31] ^= 0x80;
+        if *pk == k || *pk == k2 {
+            return Err(Error::BadKey);
+        }
+    }
+    Ok(())
 }
 
 fn labelled(label: &str, msg: &[u8]) -> Vec<u8> {
@@ -311,6 +359,18 @@ mod tests {
         let b = KemSecret::from_seed([7; 32]);
         assert_eq!(a.public(), b.public());
         assert_eq!(SigningKey::from_seed([1; 32]).public(), SigningKey::from_seed([1; 32]).public());
+    }
+
+    #[test]
+    fn weak_ed25519_keys_rejected() {
+        let mut id = [0u8; 32];
+        id[0] = 1;
+        assert!(check_sign_pk(&id).is_err());
+        // The identity key "verifies" a crafted signature for any message
+        // under a lenient verifier; we refuse the key outright.
+        assert!(verify(&id, "a", b"anything", &[0; 64]).is_err());
+        assert!(check_sign_pk(&[0xff; 32]).is_err()); // non-canonical
+        assert!(check_sign_pk(&SigningKey::generate().public()).is_ok());
     }
 
     #[test]
