@@ -49,7 +49,11 @@ Review 2: core at `b31d840` (space logs, content, accounts, API types, Verus bui
 | SEAL-34 | High (functional) | web | fixed (web PR 5 `acb0a56`, server `79b912c`); verified in headless Chromium | The worker sets `onmessage` only after async wasm init, so the page's first command is lost and the app never leaves the spinner |
 | SEAL-35 | Low | web | fixed (web PR 5 `9a4879a`) | The Trusted Types default policy's HTML filter can be bypassed with entities, tabs/newlines in URLs, or a form feed/CR before an `on…` attribute |
 | SEAL-37 | Low | web | fixed (web PR 5 `f05b7cf`) | The template filter skips to the first `-->`, but browsers also end a comment at `<!-->`, `<!--->` and `--!>`, so markup after them is never checked |
-| SEAL-38 | Low | server | open | quick-xml 0.38.4 (via object_store 0.12) has RUSTSEC-2026-0194/0195: a hostile storage endpoint can make XML parsing slow or exhaust memory; fix is object_store 0.14 |
+| SEAL-38 | Low | server | fixed (PR 6) | quick-xml 0.38.4 (via object_store 0.12) has RUSTSEC-2026-0194/0195: a hostile storage endpoint can make XML parsing slow or exhaust memory; fix is object_store 0.14 |
+| SEAL-39 | Medium | server | fixed (PR 6); residual accepted as Low | The recovery decoy's `created_at` was `now - offset`, so it changed every second while a real account's doesn't: two signed-out `/recovery/start` calls told whether a username exists. Residual: decoys are dated before install, real accounts after, so the newest decoy date approximates the install time; accepted because signed-in members can look up usernames anyway |
+| SEAL-40 | Medium | server | fixed (PR 7 `a79f79d`) | Signed-in rate limiting charged forged-cookie requests only after the handler ran, so a made-up cookie lifted a client from 1200 to 30000 requests a minute on expensive public routes |
+| SEAL-41 | High | core | open (PR 9 `9800529`) | An account-key-signed identity version may also replace the recovery keys, so whoever briefly holds an approved device can lock the owner's recovery code out for good; the change is adopted silently by the owner's other devices |
+| SEAL-42 | Medium | core | open (PR 9) | Owners' devices re-wrap space keys to a member's new keys automatically, even after a recovery-signed change, so a leaked recovery code opens every space that member is in without any owner confirming |
 | SEAL-15 | Medium | web | fixed (`ed0f2ba`) | `AddMember.log_index` is not checked by the core; the app must check the identity's inclusion (and, with SEAL-01, that it is the only one) |
 
 ---
