@@ -77,6 +77,12 @@ cargo build --release -p sealstone-witness
    sealstone-witness init --config /etc/sealstone-witness/witness.toml
    ```
 
+   **Add a log before it has history if you can.** The first checkpoint a
+   witness sees for a log is taken on trust (that's how the protocol
+   works). If the log already has history, check the first checkpoint your
+   witness cosigned (`sealstone-witness history`) against one the operator
+   published or that other witnesses cosigned (their monitoring endpoint).
+
 4. **Run it** with `deploy/sealstone-witness.service` (systemd, sandboxed)
    or the container, and put a TLS reverse proxy (Caddy, nginx) in front of
    `127.0.0.1:7380`.
