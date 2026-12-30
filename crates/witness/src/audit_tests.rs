@@ -325,6 +325,8 @@ fn http_leaf_source_sends_the_token_and_reads_batches() {
     // against the log.
     let w = mk(None);
     assert_eq!(w.add_checkpoint(&t.req(0, 15, &h), 1000).status, 503);
+    assert_eq!(w.with_store(|s| s.evidence_count().unwrap()), 0);
+    assert_eq!(w.with_store(|s| s.misbehaved(ORIGIN).unwrap()), None);
     drop(w);
     let w = mk(Some(TOKEN));
     let r = w.add_checkpoint(&t.req(0, 15, &h), 1001);
