@@ -27,6 +27,9 @@ fn action() -> impl Strategy<Value = Action> {
         (0u64..4, ids(7)).prop_map(|(new_epoch, recipients)| Action::Rekey { new_epoch, recipients }),
         (0u64..4).prop_map(|epoch| Action::Content { epoch }),
         (0u64..4).prop_map(|epoch| Action::Settings { epoch }),
+        (1..=IDS, 1..=IDS, 0u64..4, ids(7), any::<bool>(), any::<bool>()).prop_map(|(old, new, new_epoch, recipients, successor, recovered)| {
+            Action::ReplaceMember { old, new, new_epoch, recipients, successor, recovered }
+        }),
     ]
 }
 
@@ -48,6 +51,10 @@ fn plausible(s: &SpaceState, author: u64, mut a: Action, fix: u8) -> Step {
                 *recipients = s.members.iter().map(|m| m.id).collect();
             }
             Action::AddMember { member, recipients, .. } => *recipients = vec![*member],
+            Action::ReplaceMember { old, new, new_epoch, recipients, .. } => {
+                *new_epoch = s.epoch + 1;
+                *recipients = s.members.iter().map(|m| if m.id == *old { *new } else { m.id }).collect();
+            }
             Action::Content { epoch } | Action::Settings { epoch } => *epoch = s.epoch,
             _ => {}
         }
@@ -68,8 +75,9 @@ proptest! {
             let step = plausible(&s, author, a, fix);
             let Ok(t) = apply(&s, &step) else { continue };
             let author_role = role_of(&s, author);
-            // Only members act.
-            prop_assert!(author_role.is_some());
+            // Only members act, except a member's own new keys replacing them.
+            let self_replace = matches!(&step.action, Action::ReplaceMember { new, .. } if *new == author);
+            prop_assert!(author_role.is_some() || self_replace);
             // Unique ids and at least one owner.
             let mut seen: Vec<u64> = t.members.iter().map(|m| m.id).collect();
             seen.sort();
@@ -79,7 +87,7 @@ proptest! {
             prop_assert_eq!(t.next_seq, s.next_seq + 1);
             prop_assert!(t.epoch == s.epoch || t.epoch == s.epoch + 1);
             let membership_changed = t.members != s.members;
-            if membership_changed || t.epoch != s.epoch {
+            if (membership_changed || t.epoch != s.epoch) && !self_replace {
                 prop_assert_eq!(author_role, Some(Role::Owner));
             }
             match &step.action {
@@ -113,6 +121,29 @@ proptest! {
                     expect.push(Member { id: *member, role: *role });
                     prop_assert_eq!(&t.members, &expect);
                 }
+                // Independent of the Verus spec: the old keys' place, role
+                // and order go to the new keys, which weren't a member; a new
+                // epoch goes to exactly the members after the swap.
+                Action::ReplaceMember { old, new, new_epoch, recipients, successor, recovered } => {
+                    // Only a proven later version of the same account.
+                    prop_assert!(*successor);
+                    // A recovered non-owner needs an owner to let them back in.
+                    if *recovered && role_of(&s, *old) != Some(Role::Owner) {
+                        prop_assert_eq!(author_role, Some(Role::Owner));
+                    }
+                    prop_assert!(role_of(&s, *new).is_none());
+                    let expect: Vec<Member> = s.members.iter().map(|m| if m.id == *old { Member { id: *new, role: m.role } } else { *m }).collect();
+                    prop_assert!(s.members.iter().any(|m| m.id == *old));
+                    prop_assert_eq!(&t.members, &expect);
+                    prop_assert_eq!(*new_epoch, s.epoch + 1);
+                    prop_assert_eq!(t.epoch, s.epoch + 1);
+                    let mut r = recipients.clone();
+                    r.sort();
+                    let mut e: Vec<u64> = expect.iter().map(|m| m.id).collect();
+                    e.sort();
+                    prop_assert_eq!(r, e);
+                    prop_assert!(*new == author || author_role == Some(Role::Owner));
+                }
                 Action::Rekey { .. } | Action::Settings { .. } => prop_assert_eq!(&t.members, &s.members),
                 Action::Create => prop_assert!(false, "Create accepted after genesis"),
             }
@@ -128,10 +159,30 @@ proptest! {
         let s1 = apply(&s0, &Step { seq: 1, author: 1, action: Action::AddMember { member: 2, role: Role::Owner, recipients: vec![2] } }).unwrap();
         let s2 = apply(&s1, &Step { seq: 2, author: 1, action: Action::RemoveMember { member: 2, new_epoch: 1, recipients: vec![1] } }).unwrap();
         for (a, fix) in tries {
+            // ReplaceMember naming the author's own keys is allowed by the
+            // policy alone; see seal43 below.
+            if matches!(a, Action::ReplaceMember { new: 2, successor: true, .. }) { continue; }
             let step = plausible(&s2, 2, a, fix);
             prop_assert!(apply(&s2, &step).is_err());
         }
     }
+}
+
+/// SEAL-43 (proof scope): the Verus-checked policy lets anyone whose keys
+/// are `new` author a ReplaceMember of any member, an owner included, even
+/// after being removed. What stops a removed member from taking the owner's
+/// place is space.rs's identity-chain check (`new` must be a logged later
+/// version of `old`'s own account), which is outside the proof.
+#[test]
+fn seal43_policy_alone_lets_a_removed_member_replace_the_owner() {
+    let s0 = genesis(&Step { seq: 0, author: 1, action: Action::Create }).unwrap();
+    let s1 = apply(&s0, &Step { seq: 1, author: 1, action: Action::AddMember { member: 2, role: Role::Viewer, recipients: vec![2] } }).unwrap();
+    let s2 = apply(&s1, &Step { seq: 2, author: 1, action: Action::RemoveMember { member: 2, new_epoch: 1, recipients: vec![1] } }).unwrap();
+    let r = apply(
+        &s2,
+        &Step { seq: 3, author: 2, action: Action::ReplaceMember { old: 1, new: 2, new_epoch: 2, recipients: vec![2], successor: false, recovered: false } },
+    );
+    assert!(r.is_err(), "the removed viewer became the owner: {:?}", r.map(|t| t.members));
 }
 
 /// DESIGN.md section 6 says an entry that breaks the rules is "skipped

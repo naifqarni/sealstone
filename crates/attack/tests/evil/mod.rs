@@ -39,6 +39,8 @@ pub struct User {
     rec: SealedBundle,
     personal: SpaceId,
     devices: BTreeMap<api::DeviceId, (String, SealedBundle)>,
+    /// Every logged version, oldest first, with its log index.
+    history: Vec<(IdentityRecord, u64)>,
 }
 
 struct DevRequest {
@@ -47,8 +49,7 @@ struct DevRequest {
     device_id: api::DeviceId,
     name: String,
     kem_pk: Vec<u8>,
-    sealed: Option<Vec<u8>>,
-    collected: bool,
+    approved: bool,
 }
 
 pub struct Sess {
@@ -95,6 +96,8 @@ pub struct Shadow {
 
 #[derive(Default, Clone)]
 pub struct Evil {
+    /// Leave every space out of this user's space list.
+    pub hide_spaces_from: Option<String>,
     /// Leave out the entry with this seq when serving any space.
     pub drop_entry: Option<u64>,
     /// Answer identity lookups for a username with another record and index.
@@ -273,10 +276,34 @@ impl Server {
         n.to_string()
     }
 
+    /// A new identity version: must follow the last one (the map checks
+    /// the same rules and the auditors replay them), then it is logged.
+    /// Devices not in it lose their bundles and sessions.
+    fn new_version(&mut self, user: &str, record: IdentityRecord, bundles: Vec<api::DeviceBundle>) -> Result<u64> {
+        let u = &self.users[user];
+        sealstone_core::identity::check_successor(&u.identity, &record).map_err(|_| err(400, "bad_identity"))?;
+        let listed: Vec<api::DeviceId> = record.identity.devices.iter().map(|d| d.device_id).collect();
+        if bundles.iter().any(|b| !listed.contains(&b.device_id)) {
+            return Err(err(400, "bad_device"));
+        }
+        let idx = self.append_leaf(LogLeaf::Identity(record.clone()));
+        let u = self.users.get_mut(user).unwrap();
+        u.identity = record.clone();
+        u.log_index = idx;
+        u.history.push((record, idx));
+        for b in bundles {
+            let name = u.devices.get(&b.device_id).map(|(n, _)| n.clone()).unwrap_or_default();
+            u.devices.insert(b.device_id, (name, b.bundle));
+        }
+        u.devices.retain(|d, _| listed.contains(d));
+        self.sessions.retain(|_, v| v.user != user || v.device.is_none_or(|d| listed.contains(&d)));
+        Ok(idx)
+    }
+
     fn start_session(&mut self, user: &str, device: Option<api::DeviceId>) -> ([u8; 32], api::SessionInfo) {
         let token: [u8; 32] = crypto::random();
         let sid: [u8; 16] = crypto::random();
-        let device = device.filter(|d| self.users[user].devices.contains_key(d));
+        let device = device.filter(|d| self.users[user].devices.contains_key(d) && self.users[user].identity.device(d).is_some());
         self.sessions.insert(token, Sess { user: user.into(), sid, device });
         (token, self.info(&token))
     }
@@ -383,8 +410,11 @@ impl Device {
             ("POST", ["signup", "finish"]) => {
                 let r: api::SignupFinish = dec(&body)?;
                 r.identity.verify().map_err(|_| err(400, "bad_identity"))?;
-                if r.identity.identity.username != r.username || s.users.contains_key(&r.username) {
+                if r.identity.identity.username != r.username || s.users.contains_key(&r.username) || r.identity.identity.version != 0 {
                     return Err(err(400, "bad_identity"));
+                }
+                if r.identity.identity.devices.len() != 1 || r.identity.identity.devices[0].device_id != r.device.device_id {
+                    return Err(err(400, "bad_device"));
                 }
                 let upload = RegistrationUpload::<S>::deserialize(&r.registration_upload).map_err(|_| err(400, "bad"))?;
                 let personal = space::SignedEntry::decode(&r.personal_space).map_err(|_| err(400, "bad"))?.header.space;
@@ -394,12 +424,13 @@ impl Device {
                     r.username.clone(),
                     User {
                         file: ServerRegistration::finish(upload),
-                        identity: r.identity,
+                        identity: r.identity.clone(),
                         log_index,
                         pw_wrap: r.password_wrap,
                         rec: r.recovery_bundle,
                         personal,
                         devices,
+                        history: vec![(r.identity, log_index)],
                     },
                 );
                 s.append_entry(&r.username, personal, api::AppendEntry { entry: r.personal_space, acl: None })?;
@@ -531,20 +562,55 @@ impl Device {
                 if s.challenges.remove(&r.challenge) != Some(r.username.clone()) {
                     return Err(err(403, "bad_challenge"));
                 }
-                let pk = s.users[&r.username].identity.identity.sign_pk;
-                let payload = fixed::encode(&(&r.registration_upload, &r.password_wrap, &r.recovery_bundle, &r.device));
+                // Signed by the new keys, which the recovery key vouches for.
+                if !matches!(r.record.authority, sealstone_core::identity::Authority::Recovery(_)) || r.record.identity.username != r.username {
+                    return Err(err(400, "bad_identity"));
+                }
+                let pk = r.record.identity.sign_pk;
+                let payload = fixed::encode(&(&r.registration_upload, &r.record, &r.password_wrap, &r.recovery_bundle, &r.device, &r.bundles));
                 api::verify_account_proof(&pk, &r.username, &r.challenge, "recovery-finish", &payload, &r.signature).map_err(|_| err(403, "bad_proof"))?;
+                if r.record.device(&r.device.device_id).is_none() || r.bundles.len() + 1 != r.record.identity.devices.len() {
+                    return Err(err(400, "bad_device"));
+                }
                 let upload = RegistrationUpload::<S>::deserialize(&r.registration_upload).map_err(|_| err(400, "bad"))?;
-                let user = s.users.get_mut(&r.username).unwrap();
+                let name = r.username.clone();
+                s.sessions.retain(|_, v| v.user != name);
+                let mut bundles = r.bundles;
+                bundles.push(api::DeviceBundle { device_id: r.device.device_id, bundle: r.device.bundle.clone() });
+                s.new_version(&name, r.record, bundles)?;
+                let user = s.users.get_mut(&name).unwrap();
                 user.file = ServerRegistration::finish(upload);
                 user.pw_wrap = r.password_wrap;
                 user.rec = r.recovery_bundle;
-                user.devices.insert(r.device.device_id, (r.device.name, r.device.bundle));
-                let name = r.username.clone();
-                s.sessions.retain(|_, v| v.user != name);
+                user.devices.get_mut(&r.device.device_id).unwrap().0 = r.device.name;
                 let (tok, info) = s.start_session(&name, Some(r.device.device_id));
                 *self.cookie.borrow_mut() = Some(tok);
                 ok(&info)
+            }
+            ("POST", ["identity", "rotate"]) => {
+                let u = self.user(&s)?;
+                let r: api::IdentityRotate = dec(&body)?;
+                if s.challenges.remove(&r.challenge) != Some(u.clone()) {
+                    return Err(err(403, "bad_challenge"));
+                }
+                let pk = r.record.identity.sign_pk;
+                let payload = fixed::encode(&(&r.record, &r.password_wrap, &r.recovery_bundle, &r.bundles));
+                api::verify_account_proof(&pk, &u, &r.challenge, "identity-rotate", &payload, &r.signature).map_err(|_| err(403, "bad_proof"))?;
+                if r.bundles.len() != r.record.identity.devices.len() {
+                    return Err(err(400, "bad_identity"));
+                }
+                let log_index = s.new_version(&u, r.record, r.bundles)?;
+                let user = s.users.get_mut(&u).unwrap();
+                user.pw_wrap = r.password_wrap;
+                user.rec = r.recovery_bundle;
+                ok(&api::IdentityUpdated { log_index })
+            }
+            ("GET", ["identities", name, "history"]) => {
+                self.user(&s)?;
+                let from: u64 = q.get("from").and_then(|v| v.parse().ok()).ok_or(err(400, "bad"))?;
+                let u = s.users.get(*name).ok_or(err(404, "not_found"))?;
+                let records = u.history.iter().skip(from as usize + 1).map(|(r, i)| api::IdentityLookup { record: r.clone(), log_index: *i }).collect();
+                ok(&api::IdentityHistory { records })
             }
             ("GET", ["identities", name]) => {
                 self.user(&s)?;
@@ -554,10 +620,18 @@ impl Device {
                     }
                 }
                 let u = s.users.get(*name).ok_or(err(404, "not_found"))?;
+                if let Some(v) = q.get("version") {
+                    let v: usize = v.parse().map_err(|_| err(400, "bad"))?;
+                    let (r, i) = u.history.get(v).ok_or(err(404, "not_found"))?;
+                    return ok(&api::IdentityLookup { record: r.clone(), log_index: *i });
+                }
                 ok(&api::IdentityLookup { record: u.identity.clone(), log_index: u.log_index })
             }
             ("GET", ["spaces"]) => {
                 let u = self.user(&s)?;
+                if s.evil.hide_spaces_from.as_deref() == Some(u.as_str()) {
+                    return ok(&api::SpaceList { spaces: vec![] });
+                }
                 let spaces = s
                     .spaces
                     .iter()
@@ -687,8 +761,7 @@ impl Device {
                     return Err(err(429, "too_many_requests"));
                 }
                 let id: [u8; 16] = crypto::random();
-                s.requests
-                    .insert(id, DevRequest { user: u, token: tok, device_id: r.device_id, name: r.name, kem_pk: r.kem_pk, sealed: None, collected: false });
+                s.requests.insert(id, DevRequest { user: u, token: tok, device_id: r.device_id, name: r.name, kem_pk: r.kem_pk, approved: false });
                 ok(&api::DeviceRequestCreated { request_id: id, expires_at: now() + 600 })
             }
             ("GET", ["devices", "requests"]) => {
@@ -700,7 +773,7 @@ impl Device {
                 let requests = s
                     .requests
                     .iter()
-                    .filter(|(_, q)| q.user == u && q.sealed.is_none())
+                    .filter(|(_, q)| q.user == u && !q.approved)
                     .map(|(id, q)| api::PendingDevice {
                         request_id: *id,
                         device_id: q.device_id,
@@ -720,33 +793,34 @@ impl Device {
                 }
                 let id: [u8; 16] = parse_id(id)?;
                 let r: api::DeviceApproval = dec(&body)?;
-                let q = s.requests.get_mut(&id).filter(|q| q.user == u && q.sealed.is_none()).ok_or(err(404, "not_found"))?;
-                q.sealed = Some(r.sealed);
-                ok(&())
+                let q = s.requests.get(&id).filter(|q| q.user == u && !q.approved).ok_or(err(404, "not_found"))?;
+                // The new version must add exactly the requesting device.
+                let (dev_id, name, kem, req_tok) = (q.device_id, q.name.clone(), q.kem_pk.clone(), q.token);
+                let prev = &s.users[&u].identity.identity.devices;
+                let next = &r.record.identity.devices;
+                if next.len() != prev.len() + 1 || next[..prev.len()] != prev[..] || next[prev.len()].device_id != dev_id || next[prev.len()].kem_pk != kem {
+                    return Err(err(400, "bad_device"));
+                }
+                if r.record.identity.sign_pk != s.users[&u].identity.identity.sign_pk {
+                    return Err(err(400, "bad_identity"));
+                }
+                s.users.get_mut(&u).unwrap().devices.insert(dev_id, (name, r.bundle.clone()));
+                let log_index = s.new_version(&u, r.record, vec![api::DeviceBundle { device_id: dev_id, bundle: r.bundle }])?;
+                s.requests.get_mut(&id).unwrap().approved = true;
+                if let Some(sess) = s.sessions.get_mut(&req_tok) {
+                    sess.device = Some(dev_id);
+                }
+                ok(&api::IdentityUpdated { log_index })
             }
             ("GET", ["devices", "requests", id]) => {
                 let tok = self.token()?;
                 let id: [u8; 16] = parse_id(id)?;
-                let q = s.requests.get_mut(&id).filter(|q| q.token == tok && !q.collected).ok_or(err(404, "not_found"))?;
-                let sealed = q.sealed.clone();
-                q.collected = sealed.is_some();
-                ok(&api::DeviceRequestStatus { sealed: sealed.map(api::Bytes) })
-            }
-            ("POST", ["devices", "register"]) => {
-                let tok = self.token()?;
-                let u = self.user(&s)?;
-                let r: api::DeviceRegister = dec(&body)?;
-                let q = s.requests.get(&r.request_id).filter(|q| q.token == tok && q.collected).ok_or(err(403, "not_approved"))?;
-                if q.device_id != r.device.device_id || q.name != r.device.name {
-                    return Err(err(400, "bad_device"));
+                let q = s.requests.get(&id).filter(|q| q.token == tok).ok_or(err(404, "not_found"))?;
+                let approved = q.approved;
+                if approved {
+                    s.requests.remove(&id);
                 }
-                let pk = s.users[&u].identity.identity.sign_pk;
-                let ch = crypto::sha256(&r.request_id);
-                api::verify_account_proof(&pk, &u, &ch, "device-register", &fixed::encode(&r.device), &r.signature).map_err(|_| err(403, "bad_proof"))?;
-                s.requests.remove(&r.request_id);
-                s.users.get_mut(&u).unwrap().devices.insert(r.device.device_id, (r.device.name, r.device.bundle));
-                s.sessions.get_mut(&tok).unwrap().device = Some(r.device.device_id);
-                ok(&s.info(&tok))
+                ok(&api::DeviceRequestStatus { approved })
             }
             ("GET", ["devices"]) => {
                 let tok = self.token()?;
@@ -764,13 +838,6 @@ impl Device {
                     })
                     .collect();
                 ok(&api::DeviceList { devices })
-            }
-            ("DELETE", ["devices", id]) => {
-                let u = self.user(&s)?;
-                let id: api::DeviceId = parse_id(id)?;
-                s.users.get_mut(&u).unwrap().devices.remove(&id).ok_or(err(404, "not_found"))?;
-                s.sessions.retain(|_, v| !(v.user == u && v.device == Some(id)));
-                Ok(vec![])
             }
             ("POST", ["log", "inclusion"]) => {
                 let r: api::InclusionRequest = dec(&body)?;

@@ -4,11 +4,13 @@
 
 use sealstone_core::crypto::{self, Hash};
 use sealstone_core::fixed;
-use sealstone_core::identity::Account;
+use sealstone_core::identity::{Account, DeviceKey, RecoveryPublic};
 use sealstone_core::space::{self, ContentOp, EntryHeader, NodeId, Op, Role, SignedEntry, SpaceId, SpaceView, Wrap};
 
 fn acct(name: &str) -> Account {
-    Account::create(name, 1).unwrap().0
+    let rp = RecoveryPublic { sign_pk: crypto::SigningKey::generate().public(), kem_pk: crypto::KemSecret::generate().public().to_vec() };
+    let dev = DeviceKey { device_id: crypto::random(), kem_pk: crypto::KemSecret::generate().public().to_vec() };
+    Account::create(name, 1, &rp, dev).unwrap().0
 }
 
 struct Log {
@@ -23,7 +25,7 @@ impl Log {
     }
     fn view(&self, who: &Account) -> SpaceView {
         let mut v = SpaceView::new(self.id);
-        v.apply_entries(who, &self.raw).unwrap();
+        v.apply_entries(&space::ReaderKeys::from_account(who), &self.raw).unwrap();
         v
     }
     fn push(&mut self, e: SignedEntry) {
@@ -161,4 +163,32 @@ fn file_names_reject_bidi_and_invisible_characters() {
     for name in ["invoice\u{202E}fdp.exe", "a\u{200B}b", "\u{2066}x", "\u{FEFF}report", "x\u{2028}y"] {
         assert!(space::check_name(name).is_err(), "accepted spoofable name {name:?}");
     }
+}
+
+/// SEAL-43 at the space level: a removed viewer authors a ReplaceMember that
+/// puts their own keys in the owner's place. The policy alone allows it
+/// (author == new); the identity-chain check must refuse it on every device.
+#[test]
+fn removed_member_cannot_replace_the_owner_with_their_own_keys() {
+    let (owner, bob, vera, mut log) = setup();
+    let v = log.view(&owner);
+    let ring = v.keyring().unwrap();
+    let keep: Vec<_> = v.members.iter().map(|(p, _)| p.clone()).filter(|p| p.sign_pk != vera.sign_pk()).collect();
+    let refs: Vec<_> = keep.iter().collect();
+    let (e, _) = v.writer(&owner, &ring).remove_member(&vera.sign_pk(), &refs).unwrap();
+    log.push(e);
+    // Vera doesn't hold the new epoch keys, so she makes up a keyring of
+    // the right length; only her new epoch key has to match her commitment.
+    let v = log.view(&owner);
+    #[derive(serde::Serialize)]
+    struct K(#[serde(with = "sealstone_core::fixed")] [u8; 32]);
+    let keys: Vec<K> = (0..=v.epoch).map(|_| K(crypto::random())).collect();
+    let fake: space::Keyring = fixed::decode(&fixed::encode(&keys)).unwrap();
+    let members = [&vera.record.identity, &bob.record.identity];
+    let (e, _) = v.writer(&vera, &fake).replace_member(&owner.sign_pk(), &[], &vera.record, 1, &members).unwrap();
+    log.push(e);
+    let v = log.view(&owner);
+    assert!(v.role_of(&vera.sign_pk()).is_none(), "the removed viewer took a place in the space");
+    assert_eq!(v.role_of(&owner.sign_pk()), Some(Role::Owner), "the owner lost the space");
+    assert_eq!(v.access_ended_at, None);
 }

@@ -55,8 +55,19 @@ fn identity_record_with_small_order_key_is_rejected() {
     let mut sig = [0u8; 64];
     sig[0] = 1;
     let rec = IdentityRecord {
-        identity: PublicIdentity { username: "sara".into(), sign_pk: pk, kem_pk: crypto::KemSecret::from_seed([3; 32]).public().to_vec(), created_at: 1 },
+        identity: PublicIdentity {
+            username: "sara".into(),
+            version: 0,
+            prev: [0; 32],
+            sign_pk: pk,
+            kem_pk: crypto::KemSecret::from_seed([3; 32]).public().to_vec(),
+            recovery_sign_pk: crypto::SigningKey::from_seed([4; 32]).public(),
+            recovery_kem_pk: crypto::KemSecret::from_seed([5; 32]).public().to_vec(),
+            devices: vec![sealstone_core::identity::DeviceKey { device_id: [1; 16], kem_pk: crypto::KemSecret::from_seed([6; 32]).public().to_vec() }],
+            created_at: 1,
+        },
         sig,
+        authority: sealstone_core::identity::Authority::Genesis,
     };
     assert!(rec.verify().is_err(), "a key anyone can sign for was accepted as an identity");
 }

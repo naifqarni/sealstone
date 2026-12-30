@@ -8,6 +8,7 @@ mod evil;
 use evil::{device, login, new_server, new_server_audited, now, run, signup};
 use sealstone_core::api::LogLeaf;
 use sealstone_core::client::{ClientError, TrustState};
+use sealstone_core::crypto;
 use sealstone_core::identity::Account;
 use sealstone_core::space::Role;
 
@@ -145,7 +146,7 @@ fn unlogged_fake_identity_is_refused() {
         two_people!(srv, cfg, sara, sd, _ali, _ad, fin);
         signup(&device(&srv), &cfg, "omar").await;
         // A fresh key for "omar" that the server holds, never logged.
-        let (fake, _) = Account::create("omar", now()).unwrap();
+        let (fake, _) = fake_account("omar");
         srv.borrow_mut().evil.swap_identity_of = Some(("omar".into(), fake.record.clone(), 3));
         assert!(sara.share(&sd, &fin, "omar", Role::Viewer).await.is_err());
     });
@@ -163,7 +164,7 @@ fn logged_second_identity_is_refused() {
     run(async {
         two_people!(srv, cfg, sara, sd, _ali, _ad, fin);
         signup(&device(&srv), &cfg, "omar").await;
-        let (fake, _) = Account::create("omar", now()).unwrap();
+        let (fake, _) = fake_account("omar");
         let idx = srv.borrow_mut().push_raw(LogLeaf::Identity(fake.record.clone()));
         let size = srv.borrow().leaves.len() as u64;
         let mr = LogLeaf::MapRoot { root: srv.borrow().map.root(), covers: size };
@@ -189,7 +190,7 @@ fn lying_map_for_a_second_identity_is_refused() {
         let fin = sara.create_space(&sd, "Finance").await.unwrap();
         signup(&od, &cfg, "omar").await;
         let real = srv.borrow().users["omar"].log_index;
-        let (fake, _) = Account::create("omar", now()).unwrap();
+        let (fake, _) = fake_account("omar");
         let idx = srv.borrow_mut().push_raw(LogLeaf::Identity(fake.record.clone()));
         srv.borrow_mut().publish_map_skipping(real);
         srv.borrow_mut().evil.swap_identity_of = Some(("omar".into(), fake.record.clone(), idx));
@@ -208,7 +209,7 @@ fn lying_map_is_noticed_by_the_victim_without_an_auditor() {
         let (_sara, _) = signup(&sd, &cfg, "sara").await;
         let (mut omar, _) = signup(&od, &cfg, "omar").await;
         let real = srv.borrow().users["omar"].log_index;
-        let (fake, _) = Account::create("omar", now()).unwrap();
+        let (fake, _) = fake_account("omar");
         let idx = srv.borrow_mut().push_raw(LogLeaf::Identity(fake.record.clone()));
         srv.borrow_mut().publish_map_skipping(real);
         // The server answers omar's own lookups honestly; only the map lies.
@@ -263,7 +264,7 @@ fn hidden_removal_is_detected_before_writing() {
             let mut raw: Vec<Vec<u8>> = s.spaces[&fin].entries[..before as usize].iter().map(|(b, _)| b.clone()).collect();
             raw.extend(s.shadow.entries[&fin].iter().map(|(_, b)| b.clone()));
             let mut view = sealstone_core::space::SpaceView::new(fin);
-            view.apply_entries(&ali.account, &raw).unwrap();
+            view.apply_entries(&sealstone_core::space::ReaderKeys::from_account(&ali.account), &raw).unwrap();
             let leaked = view.nodes.values().any(|n| n.name == "salaries.xlsx");
             panic!("Bob encrypted a new file for a space whose removal the server hid from him; removed member can read it: {leaked}");
         }
@@ -308,4 +309,12 @@ fn rollback_across_sessions_is_refused() {
         let r = again.refresh_log(&sd).await;
         assert!(matches!(r, Err(ClientError::Check(_))), "a returning device accepted an older log than it had seen");
     });
+}
+
+/// A fresh account the server could make up for `name` (never logged).
+fn fake_account(name: &str) -> (Account, sealstone_core::identity::AccountSecrets) {
+    use sealstone_core::identity::{DeviceKey, RecoveryPublic};
+    let rp = RecoveryPublic { sign_pk: crypto::SigningKey::generate().public(), kem_pk: crypto::KemSecret::generate().public().to_vec() };
+    let dev = DeviceKey { device_id: crypto::random(), kem_pk: crypto::KemSecret::generate().public().to_vec() };
+    Account::create(name, now(), &rp, dev).unwrap()
 }
