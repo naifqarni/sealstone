@@ -20,10 +20,11 @@ pub mod store;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use sealstone_core::crypto::{Hash, SigningKey, sha256};
+use sealstone_core::crypto::{Hash, MlDsa44Key, SigningKey, sha256};
 use sealstone_core::merkle::{root as merkle_root, verify_consistency};
 use sealstone_core::note::{
-    AddCheckpoint, Checkpoint, NoteSig, NoteVerifier, SignedNote, VerifierKind, cosign, verify_sig,
+    AddCheckpoint, Checkpoint, NoteSig, NoteVerifier, SignedNote, VerifierKind, cosign,
+    cosign_mldsa44, verify_sig,
 };
 use sealstone_witness_rules as rules;
 
@@ -73,14 +74,26 @@ impl Reply {
 pub struct Witness<S> {
     name: String,
     key: SigningKey,
+    /// Post-quantum key; when set, every cosignature is given twice (Ed25519
+    /// for existing tools, ML-DSA-44 as c2sp.org/tlog-witness recommends).
+    pq_key: Option<MlDsa44Key>,
     logs: BTreeMap<String, LogConfig>,
     store: Mutex<S>,
 }
 
 impl<S: Store> Witness<S> {
-    pub fn new(name: &str, key: SigningKey, logs: Vec<LogConfig>, store: S) -> Result<Self, Error> {
+    pub fn new(
+        name: &str,
+        key: SigningKey,
+        pq_key: Option<MlDsa44Key>,
+        logs: Vec<LogConfig>,
+        store: S,
+    ) -> Result<Self, Error> {
         // Validates the name the same way note verifiers do.
         NoteVerifier::new(name, key.public(), VerifierKind::Cosignature)?;
+        if let Some(k) = &pq_key {
+            NoteVerifier::new_mldsa44(name, k.public())?;
+        }
         let mut map = BTreeMap::new();
         for l in logs {
             if l.origin.is_empty()
@@ -96,7 +109,7 @@ impl<S: Store> Witness<S> {
                 return Err(Error::Config(format!("log {} has no keys", l.origin)));
             }
             for k in &l.keys {
-                if k.key == key.public() {
+                if k.key == key.public() || pq_key.as_ref().is_some_and(|p| k.key == p.public()) {
                     return Err(Error::Config("a log key equals the witness key".into()));
                 }
             }
@@ -107,15 +120,22 @@ impl<S: Store> Witness<S> {
         Ok(Witness {
             name: name.to_string(),
             key,
+            pq_key,
             logs: map,
             store: Mutex::new(store),
         })
     }
 
     /// The witness's cosignature verifier key (vkey), to put in trust policies.
-    pub fn verifier(&self) -> NoteVerifier {
-        NoteVerifier::new(&self.name, self.key.public(), VerifierKind::Cosignature)
-            .expect("name checked in new")
+    pub fn verifiers(&self) -> Vec<NoteVerifier> {
+        let mut v = vec![
+            NoteVerifier::new(&self.name, self.key.public(), VerifierKind::Cosignature)
+                .expect("checked in new"),
+        ];
+        if let Some(k) = &self.pq_key {
+            v.push(NoteVerifier::new_mldsa44(&self.name, k.public()).expect("checked in new"));
+        }
+        v
     }
 
     /// `POST <prefix>/add-checkpoint`, exactly as c2sp.org/tlog-witness
@@ -226,15 +246,22 @@ impl<S: Store> Witness<S> {
                 return Reply::text(422, why);
             }
         };
-        let sig = match cosign(&note.text, &self.name, &self.key, ts) {
-            Ok(s) => s,
+        let mut ours = match cosign(&note.text, &self.name, &self.key, ts) {
+            Ok(s) => vec![s],
             Err(_) => return Reply::text(500, "internal error"),
         };
+        if let Some(k) = &self.pq_key {
+            // Checkpoints the binary format can't express (an origin over
+            // 255 bytes) get only the Ed25519 line.
+            if let Ok(s) = cosign_mldsa44(&note.text, &self.name, k, ts) {
+                ours.push(s);
+            }
+        }
         let mut kept = SignedNote {
             text: note.text.clone(),
             sigs: log_sigs,
         };
-        kept.sigs.push(sig.clone());
+        kept.sigs.extend(ours.iter().cloned());
         let new = Stored {
             size: cp.size,
             root: cp.root,
@@ -250,7 +277,11 @@ impl<S: Store> Witness<S> {
         Reply {
             status: 200,
             content_type: "text/plain; charset=utf-8",
-            body: sig.line().into_bytes(),
+            body: ours
+                .iter()
+                .map(|s| s.line())
+                .collect::<String>()
+                .into_bytes(),
         }
     }
 

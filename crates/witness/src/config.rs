@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use sealstone_core::crypto::SigningKey;
+use sealstone_core::crypto::{MlDsa44Key, SigningKey};
 use sealstone_core::note::{NoteVerifier, VerifierKind};
 use serde::Deserialize;
 use zeroize::Zeroizing;
@@ -15,7 +15,11 @@ use crate::{Error, LogConfig};
 pub struct File {
     /// The witness's cosigner name, e.g. `witness.example.org/sealstone`.
     pub name: String,
+    /// Ed25519 cosigning key (needed by today's tools).
     pub key_file: PathBuf,
+    /// ML-DSA-44 cosigning key (post-quantum; recommended).
+    #[serde(default)]
+    pub mldsa_key_file: Option<PathBuf>,
     pub database: PathBuf,
     #[serde(default = "default_listen")]
     pub listen: SocketAddr,
@@ -78,12 +82,12 @@ impl File {
 }
 
 const KEY_HEADER: &str = "sealstone-witness-ed25519-v1";
+const MLDSA_KEY_HEADER: &str = "sealstone-witness-mldsa44-v1";
 
-/// Writes a new random key. Refuses to overwrite, and creates the file
-/// readable by its owner only.
-pub fn write_new_key(path: &Path) -> Result<SigningKey, Error> {
-    let key = SigningKey::generate();
-    let text = Zeroizing::new(format!("{KEY_HEADER}\n{}\n", hex::encode(key.seed())));
+/// Writes a new random 32-byte seed. Refuses to overwrite, and creates the
+/// file readable by its owner only.
+fn write_seed(path: &Path, header: &str, seed: &[u8; 32]) -> Result<(), Error> {
+    let text = Zeroizing::new(format!("{header}\n{}\n", hex::encode(seed)));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -97,11 +101,10 @@ pub fn write_new_key(path: &Path) -> Result<SigningKey, Error> {
     use std::io::Write;
     f.write_all(text.as_bytes())
         .and_then(|_| f.sync_all())
-        .map_err(|e| Error::Config(e.to_string()))?;
-    Ok(key)
+        .map_err(|e| Error::Config(e.to_string()))
 }
 
-pub fn read_key(path: &Path) -> Result<SigningKey, Error> {
+fn read_seed(path: &Path, header: &str) -> Result<Zeroizing<[u8; 32]>, Error> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -119,8 +122,11 @@ pub fn read_key(path: &Path) -> Result<SigningKey, Error> {
             .map_err(|e| Error::Config(format!("{}: {e}", path.display())))?,
     );
     let mut lines = text.lines();
-    if lines.next() != Some(KEY_HEADER) {
-        return Err(Error::Config("not a sealstone witness key file".into()));
+    if lines.next() != Some(header) {
+        return Err(Error::Config(format!(
+            "{} is not a {header} key file",
+            path.display()
+        )));
     }
     let hexseed = lines
         .next()
@@ -131,9 +137,33 @@ pub fn read_key(path: &Path) -> Result<SigningKey, Error> {
     if lines.next().is_some() {
         return Err(Error::Config("key file has trailing data".into()));
     }
-    Ok(SigningKey::from_seed(*seed))
+    Ok(seed)
+}
+
+pub fn write_new_key(path: &Path) -> Result<SigningKey, Error> {
+    let key = SigningKey::generate();
+    write_seed(path, KEY_HEADER, key.seed())?;
+    Ok(key)
+}
+
+pub fn read_key(path: &Path) -> Result<SigningKey, Error> {
+    Ok(SigningKey::from_seed(*read_seed(path, KEY_HEADER)?))
+}
+
+pub fn write_new_mldsa_key(path: &Path) -> Result<MlDsa44Key, Error> {
+    let key = MlDsa44Key::generate();
+    write_seed(path, MLDSA_KEY_HEADER, key.seed())?;
+    Ok(key)
+}
+
+pub fn read_mldsa_key(path: &Path) -> Result<MlDsa44Key, Error> {
+    Ok(MlDsa44Key::from_seed(*read_seed(path, MLDSA_KEY_HEADER)?))
 }
 
 pub fn vkey(name: &str, key: &SigningKey) -> Result<String, Error> {
     Ok(NoteVerifier::new(name, key.public(), VerifierKind::Cosignature)?.to_vkey())
+}
+
+pub fn mldsa_vkey(name: &str, key: &MlDsa44Key) -> Result<String, Error> {
+    Ok(NoteVerifier::new_mldsa44(name, key.public())?.to_vkey())
 }

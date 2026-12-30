@@ -36,16 +36,19 @@ pub const MAX_RESPONSE: usize = 64 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct WitnessConfig {
-    /// The witness's cosignature key (`VerifierKind::Cosignature`).
-    pub verifier: NoteVerifier,
+    /// The witness's name (its cosigner name).
+    pub name: String,
+    /// Its cosignature keys: an Ed25519 one, and an ML-DSA-44 one if it has
+    /// it. A response counts only if every one of these keys signed.
+    pub verifiers: Vec<NoteVerifier>,
     /// Submission prefix; `add-checkpoint` is appended.
     pub url: String,
 }
 
 impl WitnessConfig {
-    /// Stable id for per-witness state: the vkey (name, key id and key).
+    /// Stable id for per-witness state: the witness's name.
     pub fn id(&self) -> String {
-        self.verifier.to_vkey()
+        self.name.clone()
     }
 }
 
@@ -128,26 +131,47 @@ impl<T: WitnessTransport> Publisher<T> {
         {
             return bad("trust policy does not match the log key and origin");
         }
-        if policy.quorum == 0 || policy.quorum > policy.witnesses.len() {
-            return bad("trust policy quorum cannot be met");
-        }
+        // Re-run core's checks (quorum counts distinct witnesses, no key
+        // counted twice), in case the policy was built field by field.
+        TrustPolicy::new(
+            &policy.origin,
+            policy.log.clone(),
+            policy.witnesses.clone(),
+            policy.quorum,
+            policy.max_age_secs,
+        )?;
         for w in &witnesses {
-            if w.verifier.kind != VerifierKind::Cosignature {
-                return bad("witness key must be a cosignature key");
+            if w.verifiers.is_empty() || w.verifiers.len() > 2 {
+                return bad("a witness has one or two keys");
+            }
+            for (i, v) in w.verifiers.iter().enumerate() {
+                if v.name != w.name || v.kind == VerifierKind::Ed25519 {
+                    return bad("witness keys must be cosignature keys under the witness's name");
+                }
+                if w.verifiers[..i].iter().any(|o| o.kind == v.kind) {
+                    return bad("a witness has two keys of the same kind");
+                }
             }
             if !w.url.starts_with("https://") && !w.url.starts_with("http://") {
                 return bad("witness URL must be http(s)");
             }
         }
-        let mut ids: Vec<String> = witnesses.iter().map(|w| w.verifier.name.clone()).collect();
+        let mut ids: Vec<String> = witnesses.iter().map(|w| w.name.clone()).collect();
         ids.sort();
         ids.dedup();
         if ids.len() != witnesses.len() {
             return bad("two witnesses share a name");
         }
         for pw in &policy.witnesses {
-            if !witnesses.iter().any(|w| w.verifier == *pw) {
+            if !witnesses.iter().any(|w| w.verifiers.contains(pw)) {
                 return bad("a policy witness has no URL configured");
+            }
+        }
+        for w in &witnesses {
+            for v in &w.verifiers {
+                if !policy.witnesses.contains(v) {
+                    return bad("a configured witness key is not in the trust policy");
+                }
             }
         }
         Ok(Publisher {
@@ -269,7 +293,7 @@ impl<T: WitnessTransport> Publisher<T> {
             .zip(outcomes)
             .map(|(w, o)| {
                 (
-                    w.verifier.name.clone(),
+                    w.name.clone(),
                     o.unwrap_or(Outcome::Failed("not attempted".into())),
                 )
             })
@@ -330,7 +354,7 @@ impl<T: WitnessTransport> Publisher<T> {
             return Judged::Done(Outcome::Failed("response too large".into()), Vec::new());
         }
         match r.status {
-            200 => match verify_cosignatures(&r.body, &signed.text, &w.verifier, now) {
+            200 => match verify_cosignatures(&r.body, &signed.text, &w.verifiers, now) {
                 Ok(lines) => Judged::Done(Outcome::Cosigned { lines: lines.len() }, lines),
                 Err(e) => Judged::Done(Outcome::Failed(e), Vec::new()),
             },
@@ -411,7 +435,7 @@ fn parse_decimal(s: &str) -> Option<u64> {
 pub fn verify_cosignatures(
     body: &[u8],
     text: &str,
-    v: &NoteVerifier,
+    vs: &[NoteVerifier],
     now: u64,
 ) -> Result<Vec<NoteSig>, String> {
     let body = std::str::from_utf8(body).map_err(|_| "response is not UTF-8".to_string())?;
@@ -419,23 +443,28 @@ pub fn verify_cosignatures(
         .strip_suffix('\n')
         .ok_or("response must end with a newline")?;
     let mut keep = Vec::new();
+    let mut signed_by = vec![false; vs.len()];
     for line in body.split('\n') {
         let sig =
             NoteSig::parse_line(line).map_err(|e| format!("malformed signature line: {e}"))?;
-        if sig.name != v.name || sig.key_id != v.key_id() {
+        let Some(k) = vs
+            .iter()
+            .position(|v| sig.name == v.name && sig.key_id == v.key_id())
+        else {
             continue;
-        }
-        let ts = verify_sig(text, &sig, v)
+        };
+        let ts = verify_sig(text, &sig, &vs[k])
             .map_err(|_| "a cosignature under the witness's key does not verify".to_string())?;
         if ts > now.saturating_add(MAX_CLOCK_SKEW_SECS) {
             return Err(format!("cosignature timestamp {ts} is in the future"));
         }
+        signed_by[k] = true;
         if !keep.contains(&sig) {
             keep.push(sig);
         }
     }
-    if keep.is_empty() {
-        return Err("no cosignature from the witness's key".into());
+    if !signed_by.iter().all(|b| *b) {
+        return Err("the witness did not sign with every key it is configured with".into());
     }
     Ok(keep)
 }

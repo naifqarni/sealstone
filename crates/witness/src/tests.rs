@@ -23,7 +23,14 @@ fn setup() -> T {
         origin: ORIGIN.into(),
         keys: vec![NoteVerifier::new(ORIGIN, log.public(), VerifierKind::Ed25519).unwrap()],
     };
-    let w = Witness::new(WNAME, SigningKey::from_seed([9; 32]), vec![logcfg], store).unwrap();
+    let w = Witness::new(
+        WNAME,
+        SigningKey::from_seed([9; 32]),
+        Some(sealstone_core::crypto::MlDsa44Key::from_seed([8; 32])),
+        vec![logcfg],
+        store,
+    )
+    .unwrap();
     T {
         log,
         w,
@@ -75,7 +82,7 @@ fn happy_path_and_cosignature_verifies_under_client_policy() {
     let policy = TrustPolicy::new(
         ORIGIN,
         NoteVerifier::new(ORIGIN, t.log.public(), VerifierKind::Ed25519).unwrap(),
-        vec![t.w.verifier()],
+        t.w.verifiers(),
         1,
         3600,
     )
@@ -334,7 +341,10 @@ fn timestamps_never_go_back() {
     assert_eq!(t.w.add_checkpoint(&req(0, 5, &l, &n), 5000).status, 200);
     let r = t.w.add_checkpoint(&req(5, 5, &l, &n), 10);
     let line = String::from_utf8(r.body).unwrap();
-    let sig = NoteSig::parse_line(line.trim_end()).unwrap();
+    let sig = NoteSig::parse_line(line.lines().next().unwrap()).unwrap();
+    assert_eq!(line.lines().count(), 2, "Ed25519 and ML-DSA-44 lines");
+    let pq = NoteSig::parse_line(line.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(u64::from_be_bytes(pq.sig[..8].try_into().unwrap()), 5000);
     assert_eq!(u64::from_be_bytes(sig.sig[..8].try_into().unwrap()), 5000);
 }
 
@@ -392,7 +402,7 @@ fn monitoring_endpoint() {
     let r = t.w.get_checkpoint(&h);
     assert_eq!(r.status, 200);
     let n = SignedNote::parse(std::str::from_utf8(&r.body).unwrap()).unwrap();
-    assert_eq!(n.sigs.len(), 2, "log signature plus ours");
+    assert_eq!(n.sigs.len(), 3, "log signature plus our two");
     assert_eq!(t.w.get_checkpoint("00").status, 404);
 }
 

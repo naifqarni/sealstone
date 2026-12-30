@@ -229,6 +229,65 @@ fn labelled(label: &str, msg: &[u8]) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
+// Post-quantum signatures (ML-DSA-44, FIPS 204), for witness cosignatures
+// ---------------------------------------------------------------------------
+
+pub const MLDSA44_PK_LEN: usize = libcrux_ml_dsa::ml_dsa_44::MLDSA44VerificationKey::len();
+pub const MLDSA44_SIG_LEN: usize = libcrux_ml_dsa::ml_dsa_44::MLDSA44Signature::len();
+const MLDSA44_SK_LEN: usize = libcrux_ml_dsa::ml_dsa_44::MLDSA44SigningKey::len();
+
+/// An ML-DSA-44 signing key, kept as its 32-byte FIPS 204 seed (xi) plus
+/// the expanded key. Signing is hedged (fresh randomness per signature).
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct MlDsa44Key {
+    seed: [u8; 32],
+    sk: Box<[u8; MLDSA44_SK_LEN]>,
+    #[zeroize(skip)]
+    public: Box<[u8; MLDSA44_PK_LEN]>,
+}
+
+impl core::fmt::Debug for MlDsa44Key {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "MlDsa44Key({})", hex::encode(&sha256(&self.public[..])[..8]))
+    }
+}
+
+impl MlDsa44Key {
+    pub fn from_seed(seed: [u8; 32]) -> Self {
+        let mut kp = libcrux_ml_dsa::ml_dsa_44::generate_key_pair(seed);
+        let mut sk = Box::new([0u8; MLDSA44_SK_LEN]);
+        sk.copy_from_slice(kp.signing_key.as_slice());
+        kp.signing_key.as_ref_mut().zeroize();
+        let mut public = Box::new([0u8; MLDSA44_PK_LEN]);
+        public.copy_from_slice(kp.verification_key.as_slice());
+        MlDsa44Key { seed, sk, public }
+    }
+    pub fn generate() -> Self {
+        Self::from_seed(random())
+    }
+    pub fn seed(&self) -> &[u8; 32] {
+        &self.seed
+    }
+    pub fn public(&self) -> &[u8; MLDSA44_PK_LEN] {
+        &self.public
+    }
+    /// Pure ML-DSA-44 with an empty context, as c2sp.org/tlog-cosignature uses.
+    pub fn sign_raw(&self, msg: &[u8]) -> Vec<u8> {
+        let mut sk = libcrux_ml_dsa::ml_dsa_44::MLDSA44SigningKey::new(*self.sk);
+        let sig = libcrux_ml_dsa::ml_dsa_44::sign(&sk, msg, b"", random()).expect("ML-DSA-44 signing with an empty context cannot fail");
+        sk.as_ref_mut().zeroize();
+        sig.as_slice().to_vec()
+    }
+}
+
+pub fn verify_mldsa44(public: &[u8], msg: &[u8], sig: &[u8]) -> Result<(), Error> {
+    let pk: [u8; MLDSA44_PK_LEN] = public.try_into().map_err(|_| Error::BadKey)?;
+    let sig: [u8; MLDSA44_SIG_LEN] = sig.try_into().map_err(|_| Error::BadSignature)?;
+    libcrux_ml_dsa::ml_dsa_44::verify(&libcrux_ml_dsa::ml_dsa_44::MLDSA44VerificationKey::new(pk), msg, b"", &libcrux_ml_dsa::ml_dsa_44::MLDSA44Signature::new(sig))
+        .map_err(|_| Error::BadSignature)
+}
+
+// ---------------------------------------------------------------------------
 // Hybrid post-quantum key encapsulation (X-Wing)
 // ---------------------------------------------------------------------------
 

@@ -2,7 +2,7 @@
 //! c2sp.org/tlog-witness (e.g. litewitness) and check every answer.
 //!
 //!   cargo run -p sealstone-tlog --example interop -- vkey ORIGIN
-//!   cargo run -p sealstone-tlog --example interop -- run ORIGIN URL WITNESS_VKEY
+//!   cargo run -p sealstone-tlog --example interop -- run ORIGIN URL WITNESS_VKEY [WITNESS_VKEY2]
 //!
 //! The log key is derived from a fixed test seed; never use it for real.
 
@@ -50,13 +50,21 @@ async fn main() {
         return;
     }
     let url = args[3].clone();
-    let wv = NoteVerifier::from_vkey(&args[4]).expect("witness vkey");
+    let wvs: Vec<NoteVerifier> = args[4..]
+        .iter()
+        .map(|a| NoteVerifier::from_vkey(a).expect("witness vkey"))
+        .collect();
+    let wname = wvs[0].name.clone();
     let logv = NoteVerifier::new(&origin, log.public(), VerifierKind::Ed25519).unwrap();
-    let policy = TrustPolicy::new(&origin, logv, vec![wv.clone()], 1, 3600).unwrap();
+    let policy = TrustPolicy::new(&origin, logv, wvs.clone(), 1, 3600).unwrap();
     let p = Publisher::new(
         &origin,
         log,
-        vec![WitnessConfig { verifier: wv, url }],
+        vec![WitnessConfig {
+            name: wname.clone(),
+            verifiers: wvs,
+            url,
+        }],
         policy.clone(),
         HttpTransport::new(Duration::from_secs(10)).unwrap(),
     )
@@ -110,7 +118,7 @@ async fn main() {
     let mut fork = MemStore::new();
     let (fn_, fr) = append(&mut fork, 0, &leaves(0, n + 10, 1)).await.unwrap();
     let mut fst = St::default();
-    fst.0.insert(p_id(&args[4]), n);
+    fst.0.insert(wname.clone(), n);
     let rep = p
         .publish(&mut fork, &mut fst, fn_, fr, now())
         .await
@@ -121,8 +129,4 @@ async fn main() {
         rep.outcomes
     );
     println!("ok: fork raised an alarm: {:?}", rep.outcomes[0].1);
-}
-
-fn p_id(vkey: &str) -> String {
-    NoteVerifier::from_vkey(vkey).unwrap().to_vkey()
 }

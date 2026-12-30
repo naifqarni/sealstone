@@ -86,6 +86,8 @@ fn env(n: usize, quorum: usize) -> Env {
         let w = Witness::new(
             &format!("w{i}.example"),
             SigningKey::from_seed([40 + i as u8; 32]),
+            // Odd witnesses are post-quantum too: mixed deployments work.
+            (i % 2 == 1).then(|| sealstone_core::crypto::MlDsa44Key::from_seed([60 + i as u8; 32])),
             vec![LogConfig {
                 origin: ORIGIN.into(),
                 keys: vec![logv.clone()],
@@ -95,7 +97,8 @@ fn env(n: usize, quorum: usize) -> Env {
         .unwrap();
         let url = format!("https://w{i}.example/witness");
         cfgs.push(WitnessConfig {
-            verifier: w.verifier(),
+            name: format!("w{i}.example"),
+            verifiers: w.verifiers(),
             url: url.clone(),
         });
         fake.ws.lock().unwrap().insert(url, Arc::new(w));
@@ -104,7 +107,7 @@ fn env(n: usize, quorum: usize) -> Env {
     let policy = TrustPolicy::new(
         ORIGIN,
         logv,
-        cfgs.iter().map(|c| c.verifier.clone()).collect(),
+        cfgs.iter().flat_map(|c| c.verifiers.clone()).collect(),
         quorum,
         3600,
     )
