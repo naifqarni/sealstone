@@ -69,3 +69,24 @@ path = "fuzz_targets/vkey.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "map_proof"
+path = "fuzz_targets/map_proof.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "auditor"
+path = "fuzz_targets/auditor.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "local_state"
+path = "fuzz_targets/local_state.rs"
+test = false
+doc = false
+bench = false

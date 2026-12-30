@@ -14,34 +14,35 @@ Review 2: core at `b31d840` (space logs, content, accounts, API types, Verus bui
 
 | ID | Severity | Owner | Status | Title |
 |---|---|---|---|---|
-| SEAL-01 | High | core | open | No proof of a space's latest head or of a username's only identity (global log has no verifiable map) |
+| SEAL-01 | High | core | partly fixed (`396f466`: clients check the map); the map itself is unaudited, see SEAL-29 | No proof of a space's latest head or of a username's only identity (global log has no verifiable map) |
 | SEAL-02 | High | core | fixed in `52477c6` (proven `skip`/`apply_or_skip`) | "Skip a rejected entry" is not in the proven policy; decryption-dependent skips let devices disagree |
 | SEAL-03 | Medium | core | fixed in `52477c6`; re-check with mutation pending | Verus `ensures` for SetRole and RemoveMember don't pin the other members |
 | SEAL-04 | Medium | core | fixed in `ceb4bda` | `witnessed_at` takes one witness's timestamp: one colluding witness hides a freeze |
-| SEAL-05 | High | core | partly: password strength in `52477c6`; passkey/device keys/rotation is an open design item | One account key, unlocked only by a password the server can attack offline; no rotation or device revocation |
+| SEAL-05 | High | core | mostly fixed (`396f466`: device keys, approval codes); logged device list still open | One account key, unlocked only by a password the server can attack offline; no rotation or device revocation |
 | SEAL-06 | Medium | core | fixed in `52477c6` | Small-order Ed25519 public keys accepted (anyone can sign as such a key) |
 | SEAL-07 | Medium | server | open | Server ACL changes come from client claims; any member could make the server re-admit a removed member |
 | SEAL-08 | Medium | core | fixed in `908568c` (key_commit, wrap context) | Proofs cover recipient ids, not the wraps: members can be given different epoch keys |
 | SEAL-09 | Low | core | fixed in `908568c` (body_aad) | Entry body AAD not specified |
 | SEAL-10 | High (known) | web + core | open | The web bundle is served by the untrusted server |
 | SEAL-11 | Low | core | fixed in `52477c6` (renamed, compile_error in release) | `test-fast-ksf` feature makes a no-cost password suite available outside tests |
-| SEAL-12 | Low | web | open | Session unlock key kept in `sessionStorage` |
+| SEAL-12 | Low | web | fixed (`396f466`: reload key replaces sessionStorage unlock) | Session unlock key kept in `sessionStorage` |
 | SEAL-13 | High | core | fixed in `52477c6` (all three variants pass) | Any member, even a viewer, can end every member's access to a space (and poison the next epoch key) |
-| SEAL-14 | Low | core | partly fixed in `52477c6`: U+2028/2029 and non-NFC names still accepted | File and space names may contain bidi controls and invisible characters |
-| SEAL-16 | Low | core | open | One future-dated cosignature (from a single witness) rejects the whole checkpoint |
-| SEAL-17 | High | core | open | Entries no witness has confirmed are applied, shown and written on top of |
-| SEAL-18 | Medium | core + web | open | Checkpoints and pinned contacts are not kept between sessions |
+| SEAL-14 | Low | core | fixed (`396f466`), test un-ignored | File and space names may contain bidi controls and invisible characters |
+| SEAL-16 | Low | core | fixed (`396f466`), test un-ignored | One future-dated cosignature (from a single witness) rejects the whole checkpoint |
+| SEAL-17 | High | core | fixed (`396f466`), test un-ignored | Entries no witness has confirmed are applied, shown and written on top of |
+| SEAL-18 | Medium | core + web | fixed (`396f466`), test un-ignored | Checkpoints and pinned contacts are not kept between sessions |
 | SEAL-19 | Low | core | open | Verus used for proofs (main, 2026-12-30) is not the version of the `vstd` macros that compile the shipped code (2026-12-27) |
 | SEAL-20 | Low | core | open | `verify-proofs.sh` counts any Verus failure (even a compile error) as a caught mutation |
 | SEAL-21 | Medium | server | fixed (server `cf2054c`, re-checked) | Anyone can lock any account out of sign-in by starting 10 sign-ins for its username |
 | SEAL-22 | Medium | server + web | fixed (server `cf2054c`, re-checked) | Logout sends `Clear-Site-Data: "storage"`, which will erase the device key in the SEAL-05 design |
 | SEAL-23 | Low | server | fixed (server `cf2054c`; must be confirmed in the browser, see e2e) | Web CSP lacks `require-trusted-types-for 'script'` |
 | SEAL-24 | Low | server | fixed (server `cf2054c`, decoy answers) | Unauthenticated `/recovery/start` reveals which usernames exist and can evict a user's pending password-change challenge |
-| SEAL-25 | Low | witness + core | open (design constraint) | The witness cosigns any extension lines, so the SEAL-01 map root must go in a log leaf, never an extension line |
-| SEAL-26 | Low | witness | open | A stored timestamp from a clock that ran ahead is carried into every later cosignature |
+| SEAL-25 | Low | witness + core | closed (design: map root only in a leaf) | The witness cosigns any extension lines, so the SEAL-01 map root must go in a log leaf, never an extension line |
+| SEAL-26 | Low | witness | fixed (witness PR 2) | A stored timestamp from a clock that ran ahead is carried into every later cosignature |
 | SEAL-27 | Low | web | open | Server-supplied error text is shown verbatim inside the trusted UI |
 | SEAL-28 | Low | web | open | A release build without `SEALSTONE_TRUST` silently bakes in the dev trust file (fails closed at run time, should fail the build) |
-| SEAL-15 | Medium | web | open | `AddMember.log_index` is not checked by the core; the app must check the identity's inclusion (and, with SEAL-01, that it is the only one) |
+| SEAL-29 | High | core + witness | open | Nothing checks that the map matches the log: no witness audits, and `check_own_identity` is never called, so a server can publish a lying map with a second identity |
+| SEAL-15 | Medium | web | fixed (`ed0f2ba`) | `AddMember.log_index` is not checked by the core; the app must check the identity's inclusion (and, with SEAL-01, that it is the only one) |
 
 ---
 
@@ -447,3 +448,35 @@ show a generic text with the code for anything else.
 `build.rs` falls back to `trust.dev.conf` when `SEALSTONE_TRUST` is unset. It
 fails closed at run time, but a release build should refuse to build
 (`PROFILE=release` without `SEALSTONE_TRUST`), so a broken bundle never ships.
+
+## Re-check of core `396f466` / `ed0f2ba`
+
+The dishonest server was rebuilt from the new reference server (all old
+lies kept, plus `push_raw` and `publish_map_skipping`). Now caught: hidden
+removal (Bob's write on a frozen view fails), a logged second identity with
+an honest map, unconfirmed (shadow) appends (the writer gets an error and
+nobody applies them), and rollback across sign-ins via `import_trust`.
+Three new fuzz targets: `map_proof` (soundness against a real map),
+`auditor`, `local_state` (trust state, device state, recovery and approval
+codes); 40 s each, clean.
+
+### SEAL-29 (High, core + witness): the map is not audited
+DESIGN.md says auditing witnesses replay the log with `map::Auditor` and
+refuse bad checkpoints, but the witness (branch tcggqc) is a plain C2SP
+witness and nothing else calls `Auditor`. The client trusts the map root in
+the last leaf. So a server can log a second identity for "omar" and publish
+a map built as if omar's real record were not there: Sara's `share`
+succeeds and wraps the space key to the server's key
+(`lying_map_for_a_second_identity_is_refused`, ignored, fails when run).
+The self-check that would catch it, `Session::check_own_identity`, is only
+called by a test.
+
+Fix, both halves:
+1. Witness: an auditing mode that fetches `/log/leaves` from its last size,
+   replays them with `map::Auditor`, and refuses (422, kept as evidence) a
+   checkpoint that breaks a rule or does not end on the right MapRoot. The
+   trust policy should mark which witnesses audit, and the client should
+   require at least one auditing cosignature in the quorum (ideally the
+   quorum itself).
+2. Client: run `check_own_identity` on every sign-in and resume and with
+   `sync_all`, and stop with a clear warning if it fails.
