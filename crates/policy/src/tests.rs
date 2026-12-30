@@ -31,22 +31,10 @@ fn genesis_needs_create_at_zero() {
 #[test]
 fn only_owner_adds_and_recipient_must_be_new_member() {
     let s = with_alice_editor();
-    assert_eq!(
-        apply(&s, &st(2, ALICE, Action::AddMember { member: BOB, role: Role::Viewer, recipients: vec![BOB] })),
-        Err(Reject::NotOwner)
-    );
-    assert_eq!(
-        apply(&s, &st(2, OWNER, Action::AddMember { member: BOB, role: Role::Viewer, recipients: vec![EVE] })),
-        Err(Reject::BadRecipients)
-    );
-    assert_eq!(
-        apply(&s, &st(2, OWNER, Action::AddMember { member: BOB, role: Role::Viewer, recipients: vec![BOB, EVE] })),
-        Err(Reject::BadRecipients)
-    );
-    assert_eq!(
-        apply(&s, &st(2, OWNER, Action::AddMember { member: ALICE, role: Role::Viewer, recipients: vec![ALICE] })),
-        Err(Reject::MemberExists)
-    );
+    assert_eq!(apply(&s, &st(2, ALICE, Action::AddMember { member: BOB, role: Role::Viewer, recipients: vec![BOB] })), Err(Reject::NotOwner));
+    assert_eq!(apply(&s, &st(2, OWNER, Action::AddMember { member: BOB, role: Role::Viewer, recipients: vec![EVE] })), Err(Reject::BadRecipients));
+    assert_eq!(apply(&s, &st(2, OWNER, Action::AddMember { member: BOB, role: Role::Viewer, recipients: vec![BOB, EVE] })), Err(Reject::BadRecipients));
+    assert_eq!(apply(&s, &st(2, OWNER, Action::AddMember { member: ALICE, role: Role::Viewer, recipients: vec![ALICE] })), Err(Reject::MemberExists));
 }
 
 #[test]
@@ -73,23 +61,11 @@ fn removal_rekeys_to_exactly_the_rest() {
     let s = with_alice_editor();
     let s = apply(&s, &st(2, OWNER, Action::AddMember { member: BOB, role: Role::Viewer, recipients: vec![BOB] })).unwrap();
     // The removed member may not receive the new key.
-    assert_eq!(
-        apply(&s, &st(3, OWNER, Action::RemoveMember { member: BOB, new_epoch: 1, recipients: vec![OWNER, ALICE, BOB] })),
-        Err(Reject::BadRecipients)
-    );
+    assert_eq!(apply(&s, &st(3, OWNER, Action::RemoveMember { member: BOB, new_epoch: 1, recipients: vec![OWNER, ALICE, BOB] })), Err(Reject::BadRecipients));
     // Nobody remaining may be left out, and nobody may appear twice.
-    assert_eq!(
-        apply(&s, &st(3, OWNER, Action::RemoveMember { member: BOB, new_epoch: 1, recipients: vec![OWNER] })),
-        Err(Reject::BadRecipients)
-    );
-    assert_eq!(
-        apply(&s, &st(3, OWNER, Action::RemoveMember { member: BOB, new_epoch: 1, recipients: vec![OWNER, OWNER] })),
-        Err(Reject::BadRecipients)
-    );
-    assert_eq!(
-        apply(&s, &st(3, OWNER, Action::RemoveMember { member: BOB, new_epoch: 2, recipients: vec![ALICE, OWNER] })),
-        Err(Reject::BadEpoch)
-    );
+    assert_eq!(apply(&s, &st(3, OWNER, Action::RemoveMember { member: BOB, new_epoch: 1, recipients: vec![OWNER] })), Err(Reject::BadRecipients));
+    assert_eq!(apply(&s, &st(3, OWNER, Action::RemoveMember { member: BOB, new_epoch: 1, recipients: vec![OWNER, OWNER] })), Err(Reject::BadRecipients));
+    assert_eq!(apply(&s, &st(3, OWNER, Action::RemoveMember { member: BOB, new_epoch: 2, recipients: vec![ALICE, OWNER] })), Err(Reject::BadEpoch));
     let t = apply(&s, &st(3, OWNER, Action::RemoveMember { member: BOB, new_epoch: 1, recipients: vec![ALICE, OWNER] })).unwrap();
     assert_eq!(t.epoch, 1);
     assert!(t.members.iter().all(|m| m.id != BOB));
@@ -101,10 +77,7 @@ fn removal_rekeys_to_exactly_the_rest() {
 #[test]
 fn no_self_removal_and_last_owner_kept() {
     let s = with_alice_editor();
-    assert_eq!(
-        apply(&s, &st(2, OWNER, Action::RemoveMember { member: OWNER, new_epoch: 1, recipients: vec![ALICE] })),
-        Err(Reject::SelfRemoval)
-    );
+    assert_eq!(apply(&s, &st(2, OWNER, Action::RemoveMember { member: OWNER, new_epoch: 1, recipients: vec![ALICE] })), Err(Reject::SelfRemoval));
     assert_eq!(apply(&s, &st(2, OWNER, Action::SetRole { member: OWNER, role: Role::Editor })), Err(Reject::LastOwner));
     let s = apply(&s, &st(2, OWNER, Action::SetRole { member: ALICE, role: Role::Owner })).unwrap();
     let s = apply(&s, &st(3, OWNER, Action::SetRole { member: OWNER, role: Role::Viewer })).unwrap();

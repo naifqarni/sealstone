@@ -42,6 +42,27 @@ contributes no runtime code beyond the prelude.
 What the proofs do *not* cover: the glue in `crates/core/src/space.rs` that
 turns decrypted entries into policy steps and picks keys (tested, see below).
 
+### The witness's decision rule (`crates/witness-rules`)
+
+`scripts/verify-witness-proofs.sh` (current result: 18 verified, 0 errors;
+7 planted bugs, each caught). Verus proves, for **every** stored state,
+request and clock value, that the rule `sealstone-witness` runs:
+
+1. follows c2sp.org/tlog-witness exactly (400 / 409 with our size / 422,
+   in the spec's order), and refuses (503) rather than sign a timestamp more
+   than 5 minutes ahead of its clock;
+2. **never cosigns a fork**: over any sequence of requests, every tree it
+   cosigns has all the leaves of every tree it cosigned before, so two
+   different histories of one log can never both get its cosignature;
+3. never lets cosigned sizes or timestamps go backwards.
+
+Assumed for (2): an accepted RFC 9162 consistency proof means a prefix
+(true unless SHA-256 collides; the check itself is tested, not proven), and
+the stored state isn't rolled back behind the witness's back (the SQLite
+store refuses to shrink or delete it, but can't stop an operator restoring
+an old disk). The witness's optional auditing mode only adds refusals, so it
+can't weaken (2).
+
 ## Verified by others (we rely on it)
 
 All cryptography comes from Cryspen's **libcrux**, whose implementations
@@ -56,6 +77,14 @@ X25519, XChaCha20-Poly1305, SHA-256, HKDF. OPAQUE comes from `opaque-ke`
   tampering cases.
 * C2SP signed notes, checkpoints, cosignatures, witness request bodies:
   round trips, forged and duplicated witness signatures, wrong origins.
+* Witness and transparency log (`crates/witness`, `crates/tlog`): one test
+  per tlog-witness rule, concurrent requests, restart and rollback guards,
+  random mutation fuzzing (a mutated request never gets a dishonest tree
+  cosigned), node-store proofs identical to `core::merkle` for every pair of
+  sizes up to 70 and random trees, and interop in both directions with Go's
+  reference code (`interop/run.sh`: x/mod/sumdb/tlog, torchwood,
+  litewitness). ML-DSA-44 cosignatures match vectors made with Go's
+  crypto/mldsa.
 * Space logs: dropped, reordered, replayed and altered entries; forged
   authors; outsiders, viewers and removed members writing; bad removals;
   folder rules (no cycles, unique names, trash and purge).

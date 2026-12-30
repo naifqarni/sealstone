@@ -1,0 +1,43 @@
+[Unit]
+Description=Sealstone transparency log witness (c2sp.org/tlog-witness)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=sealstone-witness
+Group=sealstone-witness
+ExecStart=/usr/local/bin/sealstone-witness serve --config /etc/sealstone-witness/witness.toml
+Restart=on-failure
+RestartSec=5
+# The state database must never be restored from an old copy; keep it on
+# local disk (SQLite locking does not work on network file systems).
+StateDirectory=sealstone-witness
+StateDirectoryMode=0700
+ConfigurationDirectory=sealstone-witness
+# Hardening: the witness needs nothing but its state directory and the network.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
