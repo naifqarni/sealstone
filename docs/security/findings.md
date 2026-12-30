@@ -33,10 +33,14 @@ Review 2: core at `b31d840` (space logs, content, accounts, API types, Verus bui
 | SEAL-18 | Medium | core + web | open | Checkpoints and pinned contacts are not kept between sessions |
 | SEAL-19 | Low | core | open | Verus used for proofs (main, 2026-12-30) is not the version of the `vstd` macros that compile the shipped code (2026-12-27) |
 | SEAL-20 | Low | core | open | `verify-proofs.sh` counts any Verus failure (even a compile error) as a caught mutation |
-| SEAL-21 | Medium | server | open | Anyone can lock any account out of sign-in by starting 10 sign-ins for its username |
-| SEAL-22 | Medium | server + web | open | Logout sends `Clear-Site-Data: "storage"`, which will erase the device key in the SEAL-05 design |
-| SEAL-23 | Low | server | open | Web CSP lacks `require-trusted-types-for 'script'` |
-| SEAL-24 | Low | server | open | Unauthenticated `/recovery/start` reveals which usernames exist and can evict a user's pending password-change challenge |
+| SEAL-21 | Medium | server | fixed (server `cf2054c`, re-checked) | Anyone can lock any account out of sign-in by starting 10 sign-ins for its username |
+| SEAL-22 | Medium | server + web | fixed (server `cf2054c`, re-checked) | Logout sends `Clear-Site-Data: "storage"`, which will erase the device key in the SEAL-05 design |
+| SEAL-23 | Low | server | fixed (server `cf2054c`; must be confirmed in the browser, see e2e) | Web CSP lacks `require-trusted-types-for 'script'` |
+| SEAL-24 | Low | server | fixed (server `cf2054c`, decoy answers) | Unauthenticated `/recovery/start` reveals which usernames exist and can evict a user's pending password-change challenge |
+| SEAL-25 | Low | witness + core | open (design constraint) | The witness cosigns any extension lines, so the SEAL-01 map root must go in a log leaf, never an extension line |
+| SEAL-26 | Low | witness | open | A stored timestamp from a clock that ran ahead is carried into every later cosignature |
+| SEAL-27 | Low | web | open | Server-supplied error text is shown verbatim inside the trusted UI |
+| SEAL-28 | Low | web | open | A release build without `SEALSTONE_TRUST` silently bakes in the dev trust file (fails closed at run time, should fail the build) |
 | SEAL-15 | Medium | web | open | `AddMember.log_index` is not checked by the core; the app must check the identity's inclusion (and, with SEAL-01, that it is the only one) |
 
 ---
@@ -385,3 +389,61 @@ usernames exist (rate-limited, and sign-up reveals it too, so Low). Each call al
 challenge and trims the account's pending challenges to 4, so repeated calls can evict the
 owner's in-progress password-change challenge. Keep recovery challenges in their own budget, and
 answer unknown names with a fake challenge and a random bundle of the right size.
+
+## Witness review (branch `claude/project-thread-tcggqc`)
+
+Read: `crates/witness` (lib, store, server, config, main) and `crates/witness-rules`.
+Verus: 17 verified, 0 errors locally. Two extra mutations of my own (drop the
+proof check in spec and code together; drop the `max` on timestamps) were
+both caught (2 errors, 1 error). The running witness calls `rules::decide`
+directly and computes `proof_verifies` from the *stored* size and root, never
+from the request, which is what the proof's `proof_sound` assumption needs.
+The store refuses rollback with SQLite triggers, opens exclusively, and
+`init` refuses to overwrite. Key files are written 0600 and refused if
+group/world readable. 12 tests pass.
+
+What the proof does not cover: `verify_consistency` itself (tested and
+fuzzed, not proven), parsing and signature checks before `decide`, and an
+operator restoring an old disk image (documented).
+
+### SEAL-25 (Low, design constraint): extension lines
+Two checkpoints with the same size and root but different extension lines
+are both cosigned (equal sizes, equal roots, empty proof). Today clients
+reject extension lines, so this is harmless. If SEAL-01's map root were put
+in an extension line, the server could get honest witnesses to cosign two
+different maps for one tree. Put the map root in a leaf (as proposed).
+
+### SEAL-26 (Low): timestamps stuck in the future
+`decide` cosigns with `max(now, stored.timestamp)`. If the witness clock once
+ran ahead (say a day), every later cosignature carries that future time and
+clients reject it as future-dated (with SEAL-16, the whole checkpoint) until
+real time catches up. Fix: refuse (503) and log loudly when
+`stored.timestamp > now + 300`, rather than signing a future time.
+
+First checkpoint is trust-on-first-use (spec behaviour); install docs should
+say to start a witness before the log has history, or seed it from a known
+checkpoint.
+
+## Web review (branch `claude/project-thread-qtq18o` at `8674395`)
+
+Good: keys and the core live only in a dedicated worker; the page gets display
+data. Fetch is same-origin, `redirect: error`, `no-store`, CSRF header on
+writes. Downloads are always `application/octet-stream`; previews only for
+raster images (no SVG) and text shown as a text node. The trust policy is
+compiled in and quorum 0 is refused by the core. The inline boot script is
+moved to a file with SRI.
+
+SEAL-15 is still present in core `Session::share`: the record is proven at
+the index from `lookup`, but `add_member` is given `log_index` from a second,
+unproven fetch. Owner: core.
+
+### SEAL-27 (Low): server text in the trusted UI
+`ClientError::Refused { message }` shows the server's message as is. A lying
+server can put instructions in Sealstone's own UI ("your key is compromised,
+re-enter your recovery code at ..."). Map known codes to local strings and
+show a generic text with the code for anything else.
+
+### SEAL-28 (Low): dev trust file in release builds
+`build.rs` falls back to `trust.dev.conf` when `SEALSTONE_TRUST` is unset. It
+fails closed at run time, but a release build should refuse to build
+(`PROFILE=release` without `SEALSTONE_TRUST`), so a broken bundle never ships.
