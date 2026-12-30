@@ -245,6 +245,23 @@ strings! {
     ApprovedBody => "It is opening your files now. You can remove it any time under Devices.", "إنه يفتح ملفاتك الآن. يمكنك إزالته في أي وقت من قسم الأجهزة.";
     AlarmTitle => "Sealstone stopped to protect you", "توقف Sealstone لحمايتك";
     AlarmBody => "The server is showing this browser an older or different history than it saw before. That can mean the server was tampered with.", "يعرض الخادم على هذا المتصفح سجلًا أقدم أو مختلفًا عمّا رآه سابقًا. قد يعني ذلك أن الخادم تعرّض للعبث.";
+    UploadFiles => "Upload files", "رفع ملفات";
+    UploadFolder => "Upload a folder", "رفع مجلد";
+    TooManyFiles => "That's more than {} files at once. Upload fewer at a time.", "هذا أكثر من {} ملف دفعة واحدة. ارفع عددًا أقل في كل مرة.";
+    Trash => "Trash", "المحذوفات";
+    TrashNote => "Deleted items stay here, for everyone in the space, until someone deletes them for good.", "تبقى العناصر المحذوفة هنا لجميع أعضاء المساحة، حتى يحذفها أحدهم نهائيًا.";
+    TrashEmpty => "Nothing in the trash", "لا شيء في المحذوفات";
+    Restore => "Restore", "استعادة";
+    Restored => "Restored “{}”", "تمت استعادة «{}»";
+    RestoreNameTaken => "Can't restore “{}”: something with that name is already there. Rename it first.", "تعذّرت استعادة «{}»: يوجد عنصر بالاسم نفسه. غيّر اسمه أولًا.";
+    DeleteForever => "Delete for good", "حذف نهائي";
+    EmptyTrash => "Empty trash", "إفراغ المحذوفات";
+    PurgeTitle => "Delete “{}” for good?", "حذف «{}» نهائيًا؟";
+    PurgeBody => "It can't be brought back, by you or anyone in this space.", "لا يمكن استعادته بعد ذلك، لا منك ولا من أي عضو في هذه المساحة.";
+    EmptyTrashTitle => "Empty the trash?", "إفراغ المحذوفات؟";
+    EmptyTrashBody => "{} items are deleted for good, for everyone in this space.", "ستُحذف {} عناصر نهائيًا لدى جميع أعضاء هذه المساحة.";
+    MovedToTrash => "Moved “{}” to the trash", "نُقل «{}» إلى المحذوفات";
+    Undo => "Undo", "تراجع";
     AlarmIdentity => "The server is showing different security keys for your own account than the ones your devices made. The server may be pretending to be you.", "يعرض الخادم مفاتيح أمان لحسابك تختلف عن المفاتيح التي أنشأتها أجهزتك. قد يكون الخادم ينتحل هويتك.";
     AlarmWhat => "Nothing was changed. Don't sign in again from this browser; tell your administrator, and include the time this happened.", "لم يتغير شيء. لا تسجّل الدخول مجددًا من هذا المتصفح؛ أبلغ المسؤول واذكر وقت حدوث ذلك.";
     Devices => "Devices", "الأجهزة";
@@ -385,6 +402,10 @@ pub fn when(lang: Lang, secs: u64) -> String {
     if ago < 7.0 * 86400.0 {
         let opts = js_sys::Object::new();
         let _ = js_sys::Reflect::set(&opts, &"numeric".into(), &"auto".into());
+        if lang == Lang::Ar {
+            // Same digits as the rest of the Arabic screens.
+            let _ = js_sys::Reflect::set(&opts, &"numberingSystem".into(), &"arab".into());
+        }
         let rtf = js_sys::Intl::RelativeTimeFormat::new(&locales, &opts);
         let (v, unit) = if ago < 45.0 {
             (0.0, "second")
@@ -399,6 +420,10 @@ pub fn when(lang: Lang, secs: u64) -> String {
     }
     let opts = js_sys::Object::new();
     let _ = js_sys::Reflect::set(&opts, &"dateStyle".into(), &"medium".into());
+    if lang == Lang::Ar {
+        // Same digits as the rest of the Arabic screens.
+        let _ = js_sys::Reflect::set(&opts, &"numberingSystem".into(), &"arab".into());
+    }
     let dtf = js_sys::Intl::DateTimeFormat::new(&locales, &opts);
     let d = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(secs as f64 * 1000.0));
     dtf.format().call1(&dtf, &d).ok().and_then(|v| v.as_string()).unwrap_or_default()

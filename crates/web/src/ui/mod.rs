@@ -158,12 +158,14 @@ pub fn SafetyDigits(number: String) -> impl IntoView {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Toast {
     pub id: u64,
     pub text: String,
     pub progress: Option<f64>,
     pub error: bool,
+    /// A button on the note, such as Undo.
+    pub action: Option<(String, Callback<()>)>,
 }
 
 #[derive(Clone, Copy)]
@@ -179,7 +181,7 @@ impl Toasts {
     pub fn push(&self, text: String, error: bool) -> u64 {
         let id = self.next.get_untracked() + 1;
         self.next.set(id);
-        self.list.update(|l| l.push(Toast { id, text, progress: None, error }));
+        self.list.update(|l| l.push(Toast { id, text, progress: None, error, action: None }));
         if !error {
             let me = *self;
             leptos::task::spawn_local(async move {
@@ -192,7 +194,7 @@ impl Toasts {
     pub fn progress(&self, text: String) -> u64 {
         let id = self.next.get_untracked() + 1;
         self.next.set(id);
-        self.list.update(|l| l.push(Toast { id, text, progress: Some(0.0), error: false }));
+        self.list.update(|l| l.push(Toast { id, text, progress: Some(0.0), error: false, action: None }));
         id
     }
     pub fn set_progress(&self, id: u64, p: f64) {
@@ -215,6 +217,18 @@ impl Toasts {
             me.dismiss(id);
         });
     }
+    /// A note with a button (such as Undo) that stays a little longer.
+    pub fn with_action(&self, text: String, label: String, f: Callback<()>) -> u64 {
+        let id = self.next.get_untracked() + 1;
+        self.next.set(id);
+        self.list.update(|l| l.push(Toast { id, text, progress: None, error: false, action: Some((label, f)) }));
+        let me = *self;
+        leptos::task::spawn_local(async move {
+            gloo_timers::future::TimeoutFuture::new(8000).await;
+            me.dismiss(id);
+        });
+        id
+    }
     pub fn dismiss(&self, id: u64) {
         self.list.update(|l| l.retain(|t| t.id != id));
     }
@@ -235,6 +249,9 @@ pub fn ToastStack() -> impl IntoView {
                         <span>{t.text.clone()}</span>
                         {t.progress.map(|p| view! { <progress class="bar" max="1" value=p.to_string()></progress> })}
                     </div>
+                    {t.action.clone().map(|(label, f)| view! {
+                        <button class="toast-action" on:click=move |_| { toasts.dismiss(t.id); f.run(()) }>{label}</button>
+                    })}
                     <button class="ghost icon-only small" aria-label=move || i.t(K::Close)
                         on:click=move |_| toasts.dismiss(t.id)><I icon=Icon::Close/></button>
                 </div>

@@ -15,14 +15,7 @@ pub fn Shell(children: Children) -> impl IntoView {
     let i = use_i18n();
     let nav_open = RwSignal::new(false);
     let new_space = RwSignal::new(false);
-    let spaces = {
-        let app = app.clone();
-        LocalResource::new(move || {
-            let app = app.clone();
-            app.changes.track();
-            async move { app.client().spaces().await.unwrap_or_default() }
-        })
-    };
+    let spaces = app.spaces;
     let location = use_location();
     // Close the drawer after moving to another page.
     Effect::new(move |_| {

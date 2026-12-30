@@ -220,6 +220,13 @@ pub enum Cmd {
     Rename { space: Id, node: Id, name: String },
     Move { space: Id, node: Id, folder: Option<Id> },
     Trash { space: Id, node: Id },
+    /// Items in the space's trash (trashed, with no trashed parent).
+    Trashed { space: Id },
+    Restore { space: Id, node: Id },
+    /// Deletes a trashed item for good.
+    Purge { space: Id, node: Id },
+    /// The folder with this name under `parent`, made if missing.
+    EnsureFolder { space: Id, parent: Option<Id>, name: String },
     Integrity { space: Id },
     Members { space: Id },
     AddMember { space: Id, username: String, role: Role },
@@ -261,6 +268,9 @@ pub enum Event {
     Ready,
     Answer { id: u32, result: Result<Reply> },
     Progress { id: u32, done: f64 },
+    /// The server said something changed: a space (None: the list of
+    /// spaces). The worker has already fetched and checked it.
+    Changed { space: Option<Id> },
 }
 
 /// Page to worker.

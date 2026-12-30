@@ -18,17 +18,36 @@ impl Fetch {
         Self { base: format!("{}/api/v1", scope.location().origin()) }
     }
 
+    /// Sends, and when the server says "slow down" (429) waits as long as it
+    /// asks (Retry-After, 1 to 20 s) and tries again, up to 3 times. A
+    /// refused request had no effect, so trying again is safe for writes too.
     async fn send(&self, method: &str, path: &str, body: Option<Vec<u8>>) -> Result<Vec<u8>> {
+        let mut tries = 0;
+        loop {
+            match self.send_inner(method, path, body.clone()).await {
+                Err((_, Some(secs))) if tries < 3 => {
+                    tries += 1;
+                    let ms = (secs.clamp(1, 20) * 1000) as u32 + (js_sys::Math::random() * 500.0) as u32;
+                    gloo_timers::future::TimeoutFuture::new(ms).await;
+                }
+                Err((e, _)) => return Err(e),
+                Ok(r) => return Ok(r),
+            }
+        }
+    }
+
+    /// One try. On 429 the error carries the wait the server asked for.
+    async fn send_inner(&self, method: &str, path: &str, body: Option<Vec<u8>>) -> std::result::Result<Vec<u8>, (ClientError, Option<u64>)> {
         // Paths come from the core and never carry another origin.
         if !path.starts_with('/') || path.starts_with("//") {
-            return Err(ClientError::Network("bad path".into()));
+            return Err((ClientError::Network("bad path".into()), None));
         }
         let init = web_sys::RequestInit::new();
         init.set_method(method);
         init.set_credentials(web_sys::RequestCredentials::SameOrigin);
         init.set_redirect(web_sys::RequestRedirect::Error);
         init.set_cache(web_sys::RequestCache::NoStore);
-        let headers = web_sys::Headers::new().map_err(|_| ClientError::Network("headers".into()))?;
+        let headers = web_sys::Headers::new().map_err(|_| (ClientError::Network("headers".into()), None))?;
         if method != "GET" {
             let _ = headers.set("X-Sealstone", "1");
             let _ = headers.set("Content-Type", "application/octet-stream");
@@ -42,11 +61,11 @@ impl Fetch {
         let scope: web_sys::WorkerGlobalScope = js_sys::global().unchecked_into();
         let resp = JsFuture::from(scope.fetch_with_str_and_init(&url, &init))
             .await
-            .map_err(|_| ClientError::Network("unreachable".into()))?;
+            .map_err(|_| (ClientError::Network("unreachable".into()), None))?;
         let resp: web_sys::Response = resp.unchecked_into();
-        let buf = JsFuture::from(resp.array_buffer().map_err(|_| ClientError::Network("body".into()))?)
+        let buf = JsFuture::from(resp.array_buffer().map_err(|_| (ClientError::Network("body".into()), None))?)
             .await
-            .map_err(|_| ClientError::Network("body".into()))?;
+            .map_err(|_| (ClientError::Network("body".into()), None))?;
         let bytes = Uint8Array::new(&buf).to_vec();
         let status = resp.status();
         if (200..300).contains(&status) {
@@ -56,7 +75,8 @@ impl Fetch {
             Ok(e) => (e.code, e.message),
             Err(_) => ("http".into(), format!("The server answered {status}.")),
         };
-        Err(ClientError::Server { status, code, message })
+        let wait = (status == 429).then(|| resp.headers().get("Retry-After").ok().flatten().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(2));
+        Err((ClientError::Server { status, code, message }, wait))
     }
 }
 
