@@ -42,6 +42,21 @@ pub fn trust_policy(state: &AppState, witnesses: &[WitnessConfig]) -> TrustPolic
     }
 }
 
+/// The policy as the web build reads it (lines: origin, log, witness..., quorum, max-age).
+pub fn trust_policy_file(state: &AppState) -> anyhow::Result<String> {
+    let witnesses = parse_witnesses(&state.cfg.witnesses)?;
+    if state.cfg.witness_quorum == 0 || witnesses.is_empty() {
+        anyhow::bail!("configure at least one witness and SEALSTONE_WITNESS_QUORUM >= 1 first");
+    }
+    let p = trust_policy(state, &witnesses);
+    let mut out = format!("origin {}\nlog {}\n", p.origin, p.log.to_vkey());
+    for w in &p.witnesses {
+        out.push_str(&format!("witness {}\n", w.to_vkey()));
+    }
+    out.push_str(&format!("quorum {}\nmax-age {}\n", p.quorum, p.max_age_secs));
+    Ok(out)
+}
+
 struct PgWitnessState<'a>(&'a PgPool);
 
 impl WitnessState for PgWitnessState<'_> {

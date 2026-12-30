@@ -14,8 +14,10 @@ struct Cli {
 enum Cmd {
     /// Run the server.
     Serve(Config),
-    /// Print the transparency log's verifier key (build it into the web app's trust policy).
+    /// Print the transparency log's verifier key.
     LogKey(Config),
+    /// Print the trust policy file the web app is built with (SEALSTONE_TRUST).
+    TrustPolicy(Config),
     /// Create a one-time sign-up invite code.
     Invite {
         #[command(flatten)]
@@ -51,6 +53,10 @@ async fn main() -> anyhow::Result<()> {
         Cmd::LogKey(cfg) => {
             let state = sealstone_server::build_state(cfg).await?;
             println!("{}", state.keys.log_verifier.to_vkey());
+        }
+        Cmd::TrustPolicy(cfg) => {
+            let state = sealstone_server::build_state(cfg).await?;
+            print!("{}", sealstone_server::checkpoints::trust_policy_file(&state)?);
         }
         Cmd::Invite { cfg, days, note } => {
             let state = sealstone_server::build_state(cfg).await?;

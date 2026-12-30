@@ -7,6 +7,7 @@ use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware;
+use axum::response::IntoResponse;
 use axum::routing::{get, post, put};
 use tower::ServiceBuilder;
 use tower_http::catch_panic::CatchPanicLayer;
@@ -20,7 +21,8 @@ use crate::{auth, blobs, events, limits as rate, log, session, spaces};
 
 /// Content-Security-Policy for the web app: only our own scripts, WASM
 /// allowed, nothing inline, no framing, no plugins.
-pub const WEB_CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; font-src 'self'; connect-src 'self'; worker-src 'self' blob:; manifest-src 'self'; frame-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; require-trusted-types-for 'script'";
+/// Agreed with the web app thread; the build has no inline scripts or styles.
+pub const WEB_CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; img-src 'self' blob:; style-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 /// API responses are never documents.
 pub const API_CSP: &str = "default-src 'none'; frame-ancestors 'none'; sandbox";
 
@@ -84,10 +86,12 @@ pub fn router(state: AppState) -> Router {
             .not_found_service(tower_http::services::ServeFile::new(index));
         app = app.fallback_service(
             ServiceBuilder::new()
+                .layer(middleware::from_fn(web_headers))
                 .layer(SetResponseHeaderLayer::overriding(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(WEB_CSP)))
-                .layer(SetResponseHeaderLayer::if_not_present(header::CACHE_CONTROL, HeaderValue::from_static("no-cache")))
                 .service(serve),
         );
+    } else {
+        app = app.fallback(|| async { StatusCode::NOT_FOUND });
     }
 
     let hsts = if state.cfg.secure_cookies() { "max-age=63072000; includeSubDomains" } else { "max-age=0" };
@@ -115,15 +119,51 @@ pub fn router(state: AppState) -> Router {
             ))
             .layer(SetResponseHeaderLayer::overriding(
                 HeaderName::from_static("permissions-policy"),
-                HeaderValue::from_static("camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()"),
+                HeaderValue::from_static("camera=(), microphone=(), geolocation=(), payment=(), usb=()"),
             )),
     )
     .with_state(state)
+}
+
+/// Trunk names build outputs `name-<16+ hex>.ext`; those never change, so
+/// cache them for a year. Everything else (index.html, the worker) is
+/// revalidated each load so a new release takes effect at once.
+fn is_hashed_asset(path: &str) -> bool {
+    let file = path.rsplit('/').next().unwrap_or("");
+    let stem = file.split('.').next().unwrap_or("");
+    match stem.rsplit_once('-') {
+        Some((_, h)) => h.len() >= 16 && h.bytes().all(|b| b.is_ascii_hexdigit()),
+        None => false,
+    }
+}
+
+async fn web_headers(req: axum::extract::Request, next: middleware::Next) -> axum::response::Response {
+    let path = req.uri().path().to_string();
+    if path == "/api" || path.starts_with("/api/") {
+        // Unknown API paths must not fall through to the app's index.html.
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let mut resp = next.run(req).await;
+    let cache = if is_hashed_asset(&path) && resp.status().is_success() { "public, max-age=31536000, immutable" } else { "no-cache" };
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    resp
 }
 
 async fn readyz(axum::extract::State(state): axum::extract::State<AppState>) -> StatusCode {
     match sqlx::query("SELECT 1").execute(&state.db).await {
         Ok(_) => StatusCode::OK,
         Err(_) => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn hashed_assets() {
+        assert!(super::is_hashed_asset("/sealstone-web-3f2a9c0d1e2b3c4d.wasm"));
+        assert!(super::is_hashed_asset("/x/app-0123456789abcdef0123.js"));
+        assert!(!super::is_hashed_asset("/index.html"));
+        assert!(!super::is_hashed_asset("/worker.js"));
+        assert!(!super::is_hashed_asset("/fonts/inter-regular.woff2"));
     }
 }
