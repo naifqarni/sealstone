@@ -30,7 +30,7 @@ How sure that is:
   Verus**: for every possible stored state and request, it follows the
   tlog-witness rules, timestamps never go back, and the cosigned trees always
   form one chain of prefixes. Run `scripts/verify-witness-proofs.sh`
-  (17 verified; 6 planted bugs must each be caught).
+  (18 verified; 8 planted bugs must each be caught).
 * It assumes the consistency proof check is sound, which holds unless
   someone breaks SHA-256 (the same assumption Certificate Transparency
   makes). That check is tested against RFC vectors and Go's reference code.
@@ -38,6 +38,29 @@ How sure that is:
   (`interop/run.sh`), fuzzed, and covered by one test per protocol rule.
 * Cosignatures are Ed25519 and, if you configure it (recommended), also
   **ML-DSA-44** (post-quantum, FIPS 204).
+
+## Auditing mode (Sealstone logs)
+
+A plain witness proves "no fork". Sealstone devices also need someone to
+check the log's *content*: one identity per username, every space's entries
+in order with none hidden or forked, and every checkpoint ending on the
+correct map root. Devices only accept checkpoints cosigned by enough
+**auditing** witnesses, so run Sealstone witnesses in auditing mode: give
+each Sealstone log an `audit_url` (`https://<server>/api/v1/log/leaves`).
+
+The witness then downloads every new leaf (keeping them in `state.db`),
+checks they hash to the root the log signed, replays them with
+`sealstone_core::map::Auditor`, and only then cosigns. The Verus-checked
+rule includes this: an audited log is cosigned only when the audit passed.
+
+* Leaves that can't be fetched or don't match the signed root answer 503
+  ("try later"). That is the server's network or bug, not evidence.
+* Authentic leaves that break a rule answer 422. The signed checkpoint is
+  kept as evidence and **the log is refused for good**; that is proof the
+  server misbehaved, so tell its customers.
+* The first sync downloads the whole log (about 100 bytes a leaf); after
+  that only new leaves. Turning auditing on for a log you already witness
+  works: the old leaves must match what you cosigned before.
 
 What it does *not* do: it can't stop the server from refusing or delaying
 service, and it can't help if a quorum of witnesses collude with the server.
@@ -115,6 +138,8 @@ witness continues from where it was.
   witnesses catches a split view.
 * `sealstone-witness history --config ... --origin ...` lists every
   cosignature ever made for a log (it's append-only).
+* In auditing mode, a log caught breaking Sealstone's rules is listed in
+  the `misbehaved` table, with the checkpoint in `evidence`.
 * Validly signed but inconsistent checkpoints are kept in the `evidence`
   table of `state.db` (up to 10,000). One of those is proof that the log
   misbehaved: keep it and tell the operator and its customers.
@@ -125,4 +150,6 @@ Put each witness in the devices' trust policy with all of its keys (one
 Ed25519 key, plus an ML-DSA-44 key if it has one; devices then need both).
 Suggested starting point: 5 witnesses, quorum 3, and at least 3 of the 5 run
 by parties independent of you (the customer, an auditor, a public witness).
+Name the auditing ones in the policy (`TrustPolicy::with_auditors`) and
+require at least one; the bundled witness runs in auditing mode.
 If you run all of the witnesses yourself, they prove little.

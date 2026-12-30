@@ -236,10 +236,19 @@ const MLDSA44_SK_LEN: usize = libcrux_ml_dsa::ml_dsa_44::MLDSA44SigningKey::len(
 
 /// An ML-DSA-44 signing key, kept as its 32-byte FIPS 204 seed (xi) plus
 /// the expanded key. Signing is hedged (fresh randomness per signature).
+#[derive(Clone)]
+struct MlDsa44Secret(Box<libcrux_ml_dsa::ml_dsa_44::MLDSA44SigningKey>);
+
+impl Zeroize for MlDsa44Secret {
+    fn zeroize(&mut self) {
+        self.0.as_ref_mut().zeroize();
+    }
+}
+
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct MlDsa44Key {
     seed: [u8; 32],
-    sk: Box<[u8; MLDSA44_SK_LEN]>,
+    sk: MlDsa44Secret,
     #[zeroize(skip)]
     public: Box<[u8; MLDSA44_PK_LEN]>,
 }
@@ -253,8 +262,9 @@ impl core::fmt::Debug for MlDsa44Key {
 impl MlDsa44Key {
     pub fn from_seed(seed: [u8; 32]) -> Self {
         let mut kp = libcrux_ml_dsa::ml_dsa_44::generate_key_pair(seed);
-        let mut sk = Box::new([0u8; MLDSA44_SK_LEN]);
-        sk.copy_from_slice(kp.signing_key.as_slice());
+        // Built on the heap so signing needs no stack copy of the key.
+        let mut sk = MlDsa44Secret(Box::new(libcrux_ml_dsa::ml_dsa_44::MLDSA44SigningKey::new([0u8; MLDSA44_SK_LEN])));
+        sk.0.as_ref_mut().copy_from_slice(kp.signing_key.as_slice());
         kp.signing_key.as_ref_mut().zeroize();
         let mut public = Box::new([0u8; MLDSA44_PK_LEN]);
         public.copy_from_slice(kp.verification_key.as_slice());
@@ -271,9 +281,7 @@ impl MlDsa44Key {
     }
     /// Pure ML-DSA-44 with an empty context, as c2sp.org/tlog-cosignature uses.
     pub fn sign_raw(&self, msg: &[u8]) -> Vec<u8> {
-        let mut sk = libcrux_ml_dsa::ml_dsa_44::MLDSA44SigningKey::new(*self.sk);
-        let sig = libcrux_ml_dsa::ml_dsa_44::sign(&sk, msg, b"", random()).expect("ML-DSA-44 signing with an empty context cannot fail");
-        sk.as_ref_mut().zeroize();
+        let sig = libcrux_ml_dsa::ml_dsa_44::sign(&self.sk.0, msg, b"", random()).expect("ML-DSA-44 signing with an empty context cannot fail");
         sig.as_slice().to_vec()
     }
 }

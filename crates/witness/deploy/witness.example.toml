@@ -20,3 +20,6 @@ listen = "127.0.0.1:7380"
 [[log]]
 origin = "drive.example.com/sealstone-log"
 keys = ["drive.example.com/sealstone-log+12345678+AQ..."]
+# Auditing mode (recommended for Sealstone logs; devices require auditing
+# witnesses): check every entry against Sealstone's rules before cosigning.
+audit_url = "https://drive.example.com/api/v1/log/leaves"

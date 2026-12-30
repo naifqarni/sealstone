@@ -56,7 +56,7 @@ pub fn router<S: Store + 'static>(w: Arc<Witness<S>>, prefix: &str) -> Router {
     };
     let info = {
         let vkeys: String = w.verifiers().iter().map(|v| format!("vkey {}\n", v.to_vkey())).collect();
-        let logs: Vec<String> = w.logs().map(|l| l.origin.clone()).collect();
+        let logs: Vec<String> = w.logs().map(|l| if l.audit.is_some() { format!("{} audited", l.origin) } else { l.origin.clone() }).collect();
         move || {
             let body = format!("sealstone-witness {}\n{vkeys}{}", env!("CARGO_PKG_VERSION"), logs.iter().map(|o| format!("log {o}\n")).collect::<String>());
             async move { respond(Reply { status: 200, content_type: "text/plain; charset=utf-8", body: body.into_bytes() }) }

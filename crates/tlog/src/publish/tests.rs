@@ -224,3 +224,25 @@ fn rejects_mismatched_policy() {
     cfgs.pop();
     assert!(Publisher::new(ORIGIN, e.log.clone(), cfgs, e.policy.clone(), e.fake.clone()).is_err());
 }
+
+#[test]
+fn auditor_quorum_is_enforced() {
+    rt().block_on(async {
+        let mut e = env(3, 2);
+        e.policy = e.policy.clone().with_auditors(vec!["w2.example".into()], 1).unwrap();
+        let p = publisher(&e);
+        // Two plain witnesses meet the quorum, but no auditor signed: not served.
+        e.fake.down.lock().unwrap().push("https://w2.example/witness".into());
+        let (mut nodes, mut st) = (MemStore::new(), State::default());
+        let (n, r) = append(&mut nodes, 0, &leaves(0, 4)).await.unwrap();
+        let rep = p.publish(&mut nodes, &mut st, n, r, e.fake.now).await.unwrap();
+        assert!(rep.note.is_none());
+        e.fake.down.lock().unwrap().clear();
+        let rep = p.publish(&mut nodes, &mut st, n, r, e.fake.now).await.unwrap();
+        assert!(rep.note.is_some());
+        // A policy naming an auditor the publisher can't check is refused.
+        let mut bad = e.policy.clone();
+        bad.audit_quorum = 2;
+        assert!(Publisher::new(ORIGIN, e.log.clone(), e.cfgs.clone(), bad, e.fake.clone()).is_err());
+    });
+}

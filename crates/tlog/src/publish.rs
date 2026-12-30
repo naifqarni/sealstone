@@ -121,7 +121,8 @@ impl<T: WitnessTransport> Publisher<T> {
         }
         // Re-run core's checks (quorum counts distinct witnesses, no key
         // counted twice), in case the policy was built field by field.
-        TrustPolicy::new(&policy.origin, policy.log.clone(), policy.witnesses.clone(), policy.quorum, policy.max_age_secs)?;
+        TrustPolicy::new(&policy.origin, policy.log.clone(), policy.witnesses.clone(), policy.quorum, policy.max_age_secs)?
+            .with_auditors(policy.auditors.clone(), policy.audit_quorum)?;
         for w in &witnesses {
             if w.verifiers.is_empty() || w.verifiers.len() > 2 {
                 return bad("a witness has one or two keys");
