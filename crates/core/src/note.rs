@@ -7,17 +7,19 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 
 use crate::Error;
-use crate::crypto::{Hash, SIG_LEN, SIGN_PK_LEN, SigningKey, sha256, verify_raw};
+use crate::crypto::{Hash, MLDSA44_PK_LEN, MLDSA44_SIG_LEN, MlDsa44Key, SIG_LEN, SIGN_PK_LEN, SigningKey, sha256, verify_mldsa44, verify_raw};
 
 const SIG_TYPE_ED25519: u8 = 0x01;
 const SIG_TYPE_COSIGNATURE_V1: u8 = 0x04;
+const SIG_TYPE_MLDSA44_COSIGNATURE: u8 = 0x06;
 const EM_DASH_PREFIX: &str = "\u{2014} ";
 
 /// A public key that may sign notes or cosignatures, with its name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NoteVerifier {
     pub name: String,
-    pub key: [u8; SIGN_PK_LEN],
+    /// 32 bytes for the Ed25519 kinds, 1312 for ML-DSA-44.
+    pub key: Vec<u8>,
     pub kind: VerifierKind,
 }
 
@@ -25,21 +27,39 @@ pub struct NoteVerifier {
 pub enum VerifierKind {
     /// A log's own Ed25519 note signature.
     Ed25519,
-    /// A witness's timestamped cosignature (cosignature/v1).
+    /// A witness's timestamped Ed25519 cosignature (cosignature/v1).
     Cosignature,
+    /// A witness's timestamped ML-DSA-44 cosignature (post-quantum,
+    /// c2sp.org/tlog-cosignature over the `CosignedSubtree` structure).
+    MlDsa44Cosignature,
 }
 
 impl NoteVerifier {
+    /// An Ed25519 verifier (`Ed25519` or `Cosignature`).
     pub fn new(name: &str, key: [u8; SIGN_PK_LEN], kind: VerifierKind) -> Result<Self, Error> {
         check_key_name(name)?;
+        if kind == VerifierKind::MlDsa44Cosignature {
+            return Err(Error::BadKey);
+        }
         crate::crypto::check_sign_pk(&key)?;
-        Ok(NoteVerifier { name: name.to_string(), key, kind })
+        Ok(NoteVerifier { name: name.to_string(), key: key.to_vec(), kind })
+    }
+
+    /// An ML-DSA-44 cosignature verifier.
+    pub fn new_mldsa44(name: &str, key: &[u8]) -> Result<Self, Error> {
+        check_key_name(name)?;
+        check_cosigner_name(name)?;
+        if key.len() != MLDSA44_PK_LEN {
+            return Err(Error::BadKey);
+        }
+        Ok(NoteVerifier { name: name.to_string(), key: key.to_vec(), kind: VerifierKind::MlDsa44Cosignature })
     }
 
     fn sig_type(&self) -> u8 {
         match self.kind {
             VerifierKind::Ed25519 => SIG_TYPE_ED25519,
             VerifierKind::Cosignature => SIG_TYPE_COSIGNATURE_V1,
+            VerifierKind::MlDsa44Cosignature => SIG_TYPE_MLDSA44_COSIGNATURE,
         }
     }
 
@@ -60,15 +80,19 @@ impl NoteVerifier {
             return Err(Error::Malformed("verifier key"));
         };
         let k = B64.decode(k).map_err(|_| Error::Malformed("verifier key base64"))?;
-        if k.len() != 1 + SIGN_PK_LEN {
-            return Err(Error::Malformed("verifier key length"));
-        }
-        let kind = match k[0] {
-            SIG_TYPE_ED25519 => VerifierKind::Ed25519,
-            SIG_TYPE_COSIGNATURE_V1 => VerifierKind::Cosignature,
+        let (kind, len) = match k.first() {
+            Some(&SIG_TYPE_ED25519) => (VerifierKind::Ed25519, SIGN_PK_LEN),
+            Some(&SIG_TYPE_COSIGNATURE_V1) => (VerifierKind::Cosignature, SIGN_PK_LEN),
+            Some(&SIG_TYPE_MLDSA44_COSIGNATURE) => (VerifierKind::MlDsa44Cosignature, MLDSA44_PK_LEN),
             _ => return Err(Error::Malformed("verifier key type")),
         };
-        let v = NoteVerifier::new(name, k[1..].try_into().expect("length checked"), kind)?;
+        if k.len() != 1 + len {
+            return Err(Error::Malformed("verifier key length"));
+        }
+        let v = match kind {
+            VerifierKind::MlDsa44Cosignature => NoteVerifier::new_mldsa44(name, &k[1..])?,
+            _ => NoteVerifier::new(name, k[1..].try_into().expect("length checked"), kind)?,
+        };
         if hex::encode(v.key_id()) != id {
             return Err(Error::Malformed("verifier key hash"));
         }
@@ -226,6 +250,55 @@ pub fn cosign(text: &str, witness_name: &str, key: &SigningKey, timestamp: u64) 
     Ok(NoteSig { name: witness_name.to_string(), key_id: key_id(witness_name, SIG_TYPE_COSIGNATURE_V1, &key.public()), sig: body })
 }
 
+fn ed_key(v: &NoteVerifier) -> Result<[u8; SIGN_PK_LEN], Error> {
+    v.key.as_slice().try_into().map_err(|_| Error::BadKey)
+}
+
+/// Cosigner names and log origins in the binary cosignature format are
+/// 1 to 255 bytes (c2sp.org/tlog-cosignature).
+fn check_cosigner_name(name: &str) -> Result<(), Error> {
+    if name.is_empty() || name.len() > 255 {
+        return Err(Error::Malformed("cosigner name must be 1 to 255 bytes"));
+    }
+    Ok(())
+}
+
+/// The `CosignedSubtree` message ML-DSA-44 cosignatures sign
+/// (c2sp.org/tlog-cosignature). For checkpoint cosignatures start = 0 and
+/// end = the tree size.
+pub fn subtree_message(cosigner: &str, timestamp: u64, origin: &str, start: u64, end: u64, hash: &Hash) -> Result<Vec<u8>, Error> {
+    check_cosigner_name(cosigner)?;
+    check_cosigner_name(origin)?;
+    if start != 0 && timestamp != 0 {
+        return Err(Error::Malformed("subtree cosignatures carry no timestamp"));
+    }
+    if start > end || timestamp > i64::MAX as u64 {
+        return Err(Error::Malformed("subtree range"));
+    }
+    let mut m = Vec::with_capacity(12 + 1 + cosigner.len() + 8 + 1 + origin.len() + 16 + 32);
+    m.extend_from_slice(b"subtree/v1\n\0");
+    m.push(cosigner.len() as u8);
+    m.extend_from_slice(cosigner.as_bytes());
+    m.extend_from_slice(&timestamp.to_be_bytes());
+    m.push(origin.len() as u8);
+    m.extend_from_slice(origin.as_bytes());
+    m.extend_from_slice(&start.to_be_bytes());
+    m.extend_from_slice(&end.to_be_bytes());
+    m.extend_from_slice(hash);
+    Ok(m)
+}
+
+/// Makes a post-quantum (ML-DSA-44) witness cosignature line over a
+/// checkpoint text.
+pub fn cosign_mldsa44(text: &str, witness_name: &str, key: &MlDsa44Key, timestamp: u64) -> Result<NoteSig, Error> {
+    check_key_name(witness_name)?;
+    let cp = Checkpoint::parse_body(text)?;
+    let msg = subtree_message(witness_name, timestamp, &cp.origin, 0, cp.size, &cp.root)?;
+    let mut body = timestamp.to_be_bytes().to_vec();
+    body.extend_from_slice(&key.sign_raw(&msg));
+    Ok(NoteSig { name: witness_name.to_string(), key_id: key_id(witness_name, SIG_TYPE_MLDSA44_COSIGNATURE, key.public()), sig: body })
+}
+
 /// Verifies one signature line against one verifier. Returns the cosignature
 /// timestamp for witnesses, 0 for the log's own signature.
 pub fn verify_sig(text: &str, sig: &NoteSig, v: &NoteVerifier) -> Result<u64, Error> {
@@ -235,7 +308,7 @@ pub fn verify_sig(text: &str, sig: &NoteSig, v: &NoteVerifier) -> Result<u64, Er
     match v.kind {
         VerifierKind::Ed25519 => {
             let s: [u8; SIG_LEN] = sig.sig.as_slice().try_into().map_err(|_| Error::BadSignature)?;
-            verify_raw(&v.key, text.as_bytes(), &s)?;
+            verify_raw(&ed_key(v)?, text.as_bytes(), &s)?;
             Ok(0)
         }
         VerifierKind::Cosignature => {
@@ -244,7 +317,17 @@ pub fn verify_sig(text: &str, sig: &NoteSig, v: &NoteVerifier) -> Result<u64, Er
             }
             let ts = u64::from_be_bytes(sig.sig[..8].try_into().expect("8 bytes"));
             let s: [u8; SIG_LEN] = sig.sig[8..].try_into().expect("64 bytes");
-            verify_raw(&v.key, cosignature_message(text, ts).as_bytes(), &s)?;
+            verify_raw(&ed_key(v)?, cosignature_message(text, ts).as_bytes(), &s)?;
+            Ok(ts)
+        }
+        VerifierKind::MlDsa44Cosignature => {
+            if sig.sig.len() != 8 + MLDSA44_SIG_LEN {
+                return Err(Error::BadSignature);
+            }
+            let ts = u64::from_be_bytes(sig.sig[..8].try_into().expect("8 bytes"));
+            let cp = Checkpoint::parse_body(text).map_err(|_| Error::BadSignature)?;
+            let msg = subtree_message(&v.name, ts, &cp.origin, 0, cp.size, &cp.root)?;
+            verify_mldsa44(&v.key, &msg, &sig.sig[8..])?;
             Ok(ts)
         }
     }
@@ -311,23 +394,37 @@ impl TrustPolicy {
         if self.log.kind != VerifierKind::Ed25519 {
             return Err(Error::Invalid("the log key must be a note signing key"));
         }
-        if self.quorum == 0 || self.quorum > self.witnesses.len() {
+        if self.quorum == 0 || self.quorum > self.witness_names().len() {
             return Err(Error::Invalid("witness quorum is not satisfiable"));
         }
         for (i, w) in self.witnesses.iter().enumerate() {
-            if w.kind != VerifierKind::Cosignature {
+            if w.kind == VerifierKind::Ed25519 {
                 return Err(Error::Invalid("witness keys must be cosignature keys"));
             }
-            if w.key == self.log.key {
-                return Err(Error::Invalid("a witness may not use the log's key"));
+            if w.key == self.log.key || w.name == self.log.name {
+                return Err(Error::Invalid("a witness may not use the log's key or name"));
             }
             for o in &self.witnesses[..i] {
-                if o.key == w.key || o.name == w.name {
+                // A witness may have one Ed25519 and one ML-DSA-44 key under
+                // its name, and then must sign with both. Anything else is
+                // the same witness listed twice.
+                if o.key == w.key || (o.name == w.name && o.kind == w.kind) {
                     return Err(Error::Invalid("the same witness is listed twice"));
                 }
             }
         }
         Ok(())
+    }
+
+    /// Distinct witness names, in policy order.
+    fn witness_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = Vec::new();
+        for w in &self.witnesses {
+            if !names.contains(&w.name.as_str()) {
+                names.push(&w.name);
+            }
+        }
+        names
     }
 
     /// Verifies a checkpoint note, its freshness against `now` (seconds since
@@ -355,13 +452,23 @@ impl TrustPolicy {
         }
         let mut names = Vec::new();
         let mut times = Vec::new();
-        for w in &self.witnesses {
-            // Count each witness once (its newest line), however many lines it has.
-            // A cosignature dated in the future (a witness with a wrong
-            // clock) is not counted, but doesn't sink the others (SEAL-16).
-            let best = n.sigs.iter().filter_map(|s| verify_sig(&n.text, s, w).ok()).filter(|ts| *ts <= now.saturating_add(MAX_CLOCK_SKEW_SECS)).max();
-            if let Some(ts) = best {
-                names.push(w.name.clone());
+        for name in self.witness_names() {
+            // A witness counts once, and only if every key it has in the
+            // policy (Ed25519, and ML-DSA-44 if listed) signed. Its time is
+            // the older of its keys' newest lines. A cosignature dated in the
+            // future (a witness with a wrong clock) is not counted, but
+            // doesn't sink the others (SEAL-16).
+            let mut witness_ts: Option<u64> = None;
+            let mut all = true;
+            for w in self.witnesses.iter().filter(|w| w.name == name) {
+                let best = n.sigs.iter().filter_map(|s| verify_sig(&n.text, s, w).ok()).filter(|ts| *ts <= now.saturating_add(MAX_CLOCK_SKEW_SECS)).max();
+                match best {
+                    Some(ts) => witness_ts = Some(witness_ts.map_or(ts, |t| t.min(ts))),
+                    None => all = false,
+                }
+            }
+            if let (true, Some(ts)) = (all, witness_ts) {
+                names.push(name.to_string());
                 times.push(ts);
             }
         }
