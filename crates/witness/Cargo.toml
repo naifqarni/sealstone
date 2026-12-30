@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 sealstone-core.workspace = true
+sealstone-witness-rules.workspace = true
 thiserror.workspace = true
 base64.workspace = true
 hex.workspace = true

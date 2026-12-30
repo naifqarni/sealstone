@@ -2231,6 +2231,7 @@ dependencies = [
  "hex",
  "rusqlite",
  "sealstone-core",
+ "sealstone-witness-rules",
  "serde",
  "tempfile",
  "thiserror",
@@ -2239,6 +2240,13 @@ dependencies = [
  "tower",
  "tower-http",
  "zeroize",
+]
+
+[[package]]
+name = "sealstone-witness-rules"
+version = "0.1.0"
+dependencies = [
+ "vstd",
 ]
 
 [[package]]

@@ -25,6 +25,7 @@ use sealstone_core::merkle::{root as merkle_root, verify_consistency};
 use sealstone_core::note::{
     AddCheckpoint, Checkpoint, NoteSig, NoteVerifier, SignedNote, VerifierKind, cosign, verify_sig,
 };
+use sealstone_witness_rules as rules;
 
 pub use store::{SqliteStore, Store, Stored};
 
@@ -167,10 +168,6 @@ impl<S: Store> Witness<S> {
             return Reply::text(403, "checkpoint is not signed by the log");
         }
 
-        if req.old_size > cp.size {
-            return Reply::text(400, "old size is larger than the checkpoint size");
-        }
-
         // From here to the end, the stored state may not change under us
         // (the rollback race in the spec). The store also checks the old
         // size again inside its own transaction.
@@ -182,47 +179,53 @@ impl<S: Store> Witness<S> {
             Ok(p) => p,
             Err(_) => return Reply::text(500, "storage error"),
         };
-        let prev_size = prev.as_ref().map_or(0, |p| p.size);
-        if req.old_size != prev_size {
-            return Reply {
-                status: 409,
-                content_type: "text/x.tlog.size",
-                body: format!("{prev_size}\n").into_bytes(),
-            };
-        }
-
-        let reject = |store: &mut S, why: &str| {
-            // Validly signed but inconsistent: keep it as evidence.
-            let _ = store.record_evidence(&cp.origin, body, why, now);
-            Reply::text(422, why)
+        // The decision itself is the Verus-verified rule
+        // (crates/witness-rules): it never cosigns a fork.
+        let head = prev.as_ref().map(|p| rules::Head {
+            size: p.size,
+            root: p.root,
+            timestamp: p.timestamp,
+        });
+        let proof_verifies = match &prev {
+            // The proof is always checked from the size and root *we*
+            // stored, never from anything the request claims.
+            Some(p) => verify_consistency(p.size, cp.size, &p.root, &cp.root, &req.proof).is_ok(),
+            None => false,
         };
-        if cp.size == 0 && cp.root != merkle_root(&[]) {
-            return reject(
-                &mut store,
-                "a size-zero checkpoint must have the empty tree's root",
-            );
-        }
-        match &prev {
-            None => {
-                if !req.proof.is_empty() {
-                    return reject(
-                        &mut store,
-                        "no consistency proof is expected from size zero",
-                    );
-                }
+        let rreq = rules::Request {
+            old_size: req.old_size,
+            size: cp.size,
+            root: cp.root,
+            has_proof: !req.proof.is_empty(),
+            root_is_empty_tree: cp.root == merkle_root(&[]),
+            proof_verifies,
+        };
+        let ts = match rules::decide(head, rreq, now) {
+            rules::Decision::Cosign { timestamp } => timestamp,
+            rules::Decision::BadRequest => {
+                return Reply::text(400, "old size is larger than the checkpoint size");
             }
-            Some(p) => {
-                if let Err(e) = verify_consistency(p.size, cp.size, &p.root, &cp.root, &req.proof) {
-                    return reject(
-                        &mut store,
-                        &format!("consistency proof does not verify: {e}"),
-                    );
-                }
+            rules::Decision::Conflict { size } => {
+                return Reply {
+                    status: 409,
+                    content_type: "text/x.tlog.size",
+                    body: format!("{size}\n").into_bytes(),
+                };
             }
-        }
-
-        // Timestamps never go backwards, even if the clock does.
-        let ts = now.max(prev.as_ref().map_or(0, |p| p.timestamp));
+            rules::Decision::Unprocessable => {
+                // Validly signed but not consistent with what we cosigned:
+                // keep it as evidence of log misbehaviour.
+                let why = if cp.size == 0 && !rreq.root_is_empty_tree {
+                    "a size-zero checkpoint must have the empty tree's root"
+                } else if prev.is_none() {
+                    "no consistency proof is expected from size zero"
+                } else {
+                    "consistency proof does not verify"
+                };
+                let _ = store.record_evidence(&cp.origin, body, why, now);
+                return Reply::text(422, why);
+            }
+        };
         let sig = match cosign(&note.text, &self.name, &self.key, ts) {
             Ok(s) => s,
             Err(_) => return Reply::text(500, "internal error"),

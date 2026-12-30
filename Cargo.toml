@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/policy", "crates/core", "crates/tlog", "crates/witness"]
+members = ["crates/policy", "crates/core", "crates/tlog", "crates/witness", "crates/witness-rules"]
 
 [workspace.package]
 edition = "2024"
@@ -11,6 +11,7 @@ rust-version = "1.90"
 [workspace.dependencies]
 sealstone-policy = { path = "crates/policy" }
 sealstone-core = { path = "crates/core" }
+sealstone-witness-rules = { path = "crates/witness-rules" }
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", features = ["alloc"] }
 thiserror = "2"
