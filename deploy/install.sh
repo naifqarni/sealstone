@@ -38,6 +38,9 @@ run() {
 LOG_VKEY="$(run /usr/local/bin/sealstone-server log-key --key-dir /data/keys --log-origin "$LOG_ORIGIN")"
 WITNESS_VKEY="$(run /usr/local/bin/sealstone-witness keygen --name "$WITNESS_NAME" --key /witness/witness.key)"
 
+# Lets the bundled witness read the log's leaves to audit them (SEAL-30).
+AUDITOR_TOKEN="$(openssl rand -hex 32)"
+
 cat > data/witness/witness.toml <<EOF
 name = "$WITNESS_NAME"
 key_file = "/witness/witness.key"
@@ -47,7 +50,10 @@ listen = "0.0.0.0:7380"
 [[log]]
 origin = "$LOG_ORIGIN"
 keys = ["$LOG_VKEY"]
+audit_url = "http://server:8080/api/v1/log/leaves"
+audit_token = "$AUDITOR_TOKEN"
 EOF
+chmod 600 data/witness/witness.toml
 chown "$UID_NONROOT:$UID_NONROOT" data/witness/witness.toml
 run /usr/local/bin/sealstone-witness init --config /witness/witness.toml >/dev/null
 
@@ -62,7 +68,7 @@ SEALSTONE_WITNESS_QUORUM=1
 SEALSTONE_AUDITORS=$WITNESS_NAME
 SEALSTONE_AUDIT_QUORUM=1
 # Lets the auditing witness read the log's leaves (they name users).
-SEALSTONE_AUDITOR_TOKENS=$(openssl rand -hex 32)
+SEALSTONE_AUDITOR_TOKENS=$AUDITOR_TOKEN
 SEALSTONE_SIGNUP=invite
 # For S3-compatible storage instead of local disk:
 # SEALSTONE_STORAGE=s3://bucket/prefix
