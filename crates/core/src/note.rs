@@ -374,6 +374,15 @@ impl TrustPolicy {
         Ok(p)
     }
 
+    /// How many witnesses can collude with the server without it being able
+    /// to show two devices different histories: 2q - n - 1 (two quorums
+    /// overlap in at least 2q - n witnesses, and an honest witness cosigns
+    /// only one history). 0 means any one colluding witness is enough, as
+    /// with a single witness or 2 of 3.
+    pub fn colluders_tolerated(&self) -> usize {
+        (2 * self.quorum).saturating_sub(self.witness_names().len() + 1)
+    }
+
     /// Requires `audit_quorum` of the named auditing witnesses to cosign.
     pub fn with_auditors(mut self, auditors: Vec<String>, audit_quorum: usize) -> Result<Self, Error> {
         self.auditors = auditors;
@@ -396,6 +405,12 @@ impl TrustPolicy {
         }
         if self.quorum == 0 || self.quorum > self.witness_names().len() {
             return Err(Error::Invalid("witness quorum is not satisfiable"));
+        }
+        // Two different histories each need a quorum, so they share at
+        // least 2q - n witnesses: with q at or below half of n, honest
+        // witnesses alone could cosign both (formal analysis, F1).
+        if 2 * self.quorum <= self.witness_names().len() {
+            return Err(Error::Invalid("witness quorum must be more than half of the witnesses"));
         }
         for (i, w) in self.witnesses.iter().enumerate() {
             if w.kind == VerifierKind::Ed25519 {

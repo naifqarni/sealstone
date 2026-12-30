@@ -174,6 +174,12 @@ pub struct Session {
     map_cache_root: Option<Hash>,
 }
 
+/// Writes need a checkpoint witnessed this recently (seconds). Witnesses
+/// cosign about every minute (tlog publish), so this leaves room for one
+/// late round and a little clock difference, and bounds how long a server
+/// can hide a removal or key change from a writer (SEAL-50).
+pub const WRITE_MAX_AGE_SECS: u64 = 90;
+
 /// The server's limit on keys per `/map/proofs` call (MAX_MAP_KEYS_PER_REQUEST).
 const MAP_KEYS_PER_REQUEST: usize = 256;
 /// Values kept for one map root before the cache starts over.
@@ -1011,6 +1017,36 @@ impl Session {
 
     /// Refreshes the log unless the checkpoint was fetched within the reuse
     /// window ([`Session::set_checkpoint_reuse`]).
+    /// Before encrypting to a space's key or choosing whom to wrap keys to:
+    /// a checkpoint witnessed within [`WRITE_MAX_AGE_SECS`]. A server could
+    /// otherwise answer with an older checkpoint that is still within
+    /// `max_age` (from before a removal or a key change) and have the write
+    /// encrypted for someone already gone (formal analysis, F2). Reads keep
+    /// the longer `max_age`.
+    /// Returns true if it had to fetch a newer checkpoint.
+    async fn fresh_for_write<T: Transport>(&mut self, t: &T) -> Result<bool> {
+        if self.write_fresh() {
+            return Ok(false);
+        }
+        self.refresh_log(t).await?;
+        if !self.write_fresh() {
+            return Err(Self::stale_for_write());
+        }
+        Ok(true)
+    }
+
+    fn write_fresh(&self) -> bool {
+        let limit = WRITE_MAX_AGE_SECS.min(self.config.trust.max_age_secs);
+        self.checkpoint.as_ref().is_some_and(|c| (self.config.now)().saturating_sub(c.witnessed_at) <= limit)
+    }
+
+    fn stale_for_write() -> ClientError {
+        Error::Proof(
+            "the witnesses haven't confirmed the log in the last minute or two, so nothing was written; check this device's clock, or try again shortly",
+        )
+        .into()
+    }
+
     async fn fresh_log<T: Transport>(&mut self, t: &T) -> Result<()> {
         let now = (self.config.now)();
         if self.checkpoint.is_none() || self.checkpoint_reuse_secs == 0 || now.saturating_sub(self.checked_at) >= self.checkpoint_reuse_secs {
@@ -1813,6 +1849,13 @@ impl Session {
             } else {
                 self.sync_space_fresh(t, id).await?;
             }
+            // The view we write from must rest on a recent checkpoint (SEAL-50).
+            if self.fresh_for_write(t).await? {
+                self.sync_space_fresh(t, id).await?;
+                if !self.write_fresh() {
+                    return Err(Self::stale_for_write());
+                }
+            }
             let view = &self.spaces[id].view;
             if view.access_ended_at.is_some() {
                 return Err(ClientError::NotAllowed { code: "access_ended", message: "You no longer have access to this space." });
@@ -2005,6 +2048,8 @@ impl Session {
                 message: "Your personal space can't be shared. Make a shared space instead.",
             });
         }
+        // The person's current keys, not ones from before a rotation (F2).
+        self.fresh_for_write(t).await?;
         let (rec, log_index) = self.lookup_proven(t, username).await?;
         let user = username.to_string();
         self.append(t, id, |v, a| {

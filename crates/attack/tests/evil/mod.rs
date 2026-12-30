@@ -27,8 +27,18 @@ use sealstone_core::space::{self, Role, SpaceHead, SpaceId};
 
 pub const ORIGIN: &str = "test.example/sealstone-log";
 
+thread_local! {
+    /// Seconds added to the clock by [`advance_clock`] (per test thread).
+    static CLOCK: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
 pub fn now() -> u64 {
-    1_000_000
+    1_000_000 + CLOCK.with(|c| c.get())
+}
+
+/// Moves this test's clock (server, witnesses and devices) forward.
+pub fn advance_clock(secs: u64) {
+    CLOCK.with(|c| c.set(c.get() + secs));
 }
 
 pub struct User {
