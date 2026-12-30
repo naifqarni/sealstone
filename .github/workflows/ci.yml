@@ -139,6 +139,7 @@ jobs:
           export VERUS_Z3_PATH=~/verus/source/z3
           export PATH=~/verus/source/target-verus/release:$PATH
           scripts/verify-proofs.sh
+          scripts/verify-witness-proofs.sh
       - name: Independent mutation checks (testing thread)
         run: |
           export VERUS_Z3_PATH=~/verus/source/z3
@@ -147,10 +148,10 @@ jobs:
       - name: Count trusted escape hatches (assume, admit, external_body)
         run: |
           set -euo pipefail
-          hits=$(grep -nE '\b(assume|admit)\s*\(|external_body|external_fn_specification|assume_specification' crates/policy/src/*.rs || true)
+          hits=$(grep -nE '\b(assume|admit)\s*\(|external_body|external_fn_specification|assume_specification' crates/policy/src/*.rs crates/witness-rules/src/*.rs || true)
           echo "$hits"
           n=$(printf '%s' "$hits" | grep -c . || true)
-          echo "trusted escape hatches in crates/policy: $n"
+          echo "trusted escape hatches in the verified crates: $n"
           if [ "$n" -ne 0 ]; then echo "::error::unproven assumptions in the verified crate"; exit 1; fi
 
   fuzz:
