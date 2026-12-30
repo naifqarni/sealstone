@@ -1,0 +1,22 @@
+use sealstone_web::{app, client};
+use std::rc::Rc;
+
+fn main() {
+    console_error_panic_hook::set_once();
+    let client: client::Client = match option_env!("SEALSTONE_FAKE") {
+        // Development only: an in-memory stand-in with no cryptography.
+        Some("1") => Rc::new(client::fake::FakeClient::new()),
+        _ => Rc::new(client::worker::WorkerClient::new(&worker_url()).expect("worker")),
+    };
+    leptos::mount::mount_to_body(move || leptos::view! { <app::App client=client.clone()/> });
+}
+
+/// The worker script's hashed name, written into the page by the build.
+fn worker_url() -> String {
+    let doc = leptos::prelude::document();
+    doc.query_selector("link[rel=sealstone-worker]")
+        .ok()
+        .flatten()
+        .and_then(|l| l.get_attribute("href"))
+        .unwrap_or_else(|| "/sealstone-worker_loader.js".into())
+}

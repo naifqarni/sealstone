@@ -1,0 +1,78 @@
+//! The one boundary between the screens and everything that touches keys.
+//!
+//! Screens only ever see names, sizes, roles and verification results. Key
+//! material, plaintext keys and signatures stay behind this trait, inside the
+//! Sealstone core (which runs in a dedicated worker in the real client). The
+//! in-memory [`fake::FakeClient`] lets every screen be built and tested
+//! before the core and server are wired in.
+
+pub mod fake;
+pub mod worker;
+
+use async_trait::async_trait;
+use std::rc::Rc;
+
+
+pub use crate::protocol::*;
+
+#[async_trait(?Send)]
+pub trait DriveClient {
+    // Account
+    async fn current(&self) -> Option<Account>;
+    /// Creates the account. Returns the recovery code, shown once.
+    async fn create_account(&self, username: &str, password: &str) -> Result<(Account, String)>;
+    async fn sign_in(&self, username: &str, password: &str) -> Result<Account>;
+    /// Opens the account with the recovery code and sets a new password.
+    /// Returns the new recovery code; the old one stops working.
+    async fn recover(&self, username: &str, code: &str, new_password: &str) -> Result<(Account, String)>;
+    async fn sign_out(&self);
+    async fn sessions(&self) -> Result<Vec<Session>>;
+    async fn end_session(&self, id: &str) -> Result<()>;
+    async fn new_recovery_code(&self, password: &str) -> Result<String>;
+    async fn change_password(&self, old: &str, new: &str) -> Result<()>;
+    /// How hard a password is to guess (0 to 4), and whether sign-up will
+    /// accept it. Runs in the worker; the page never scores passwords.
+    async fn password_strength(&self, password: &str, username: &str) -> (u8, bool);
+    /// Looks a person up and checks their identity's inclusion proof.
+    async fn find_person(&self, username: &str) -> Result<Person>;
+
+    // Spaces and files
+    async fn spaces(&self) -> Result<Vec<Space>>;
+    async fn create_space(&self, name: &str) -> Result<Space>;
+    async fn list(&self, space: &str, folder: Option<&str>) -> Result<Vec<Item>>;
+    async fn path(&self, space: &str, folder: Option<&str>) -> Result<Vec<Crumb>>;
+    async fn create_folder(&self, space: &str, parent: Option<&str>, name: &str) -> Result<Item>;
+    async fn upload(
+        &self,
+        space: &str,
+        parent: Option<&str>,
+        name: &str,
+        mime: &str,
+        bytes: Vec<u8>,
+        progress: Rc<dyn Fn(f64)>,
+    ) -> Result<Item>;
+    /// Uploads a browser File. The real client passes the File to the
+    /// worker, which reads and encrypts it chunk by chunk.
+    async fn upload_file(&self, space: &str, parent: Option<&str>, file: web_sys::File, progress: Rc<dyn Fn(f64)>) -> Result<Item> {
+        let name = file.name();
+        let mime = crate::pages::guess_mime(&name, &file.type_());
+        let buf = wasm_bindgen_futures::JsFuture::from(file.array_buffer())
+            .await
+            .map_err(|_| ClientError::Other("could not read the file".into()))?;
+        let bytes = js_sys::Uint8Array::new(&buf).to_vec();
+        self.upload(space, parent, &name, &mime, bytes, progress).await
+    }
+    async fn download(&self, item: &Item) -> Result<Vec<u8>>;
+    async fn rename(&self, item: &Item, name: &str) -> Result<()>;
+    async fn move_to(&self, item: &Item, folder: Option<&str>) -> Result<()>;
+    async fn delete(&self, item: &Item) -> Result<()>;
+    async fn integrity(&self, space: &str) -> Result<Integrity>;
+
+    // Sharing
+    async fn members(&self, space: &str) -> Result<Vec<Member>>;
+    async fn add_member(&self, space: &str, username: &str, role: Role) -> Result<()>;
+    async fn change_role(&self, space: &str, username: &str, role: Role) -> Result<()>;
+    async fn remove_member(&self, space: &str, username: &str) -> Result<()>;
+}
+
+pub type Client = Rc<dyn DriveClient>;

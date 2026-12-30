@@ -1,0 +1,219 @@
+//! What the page and the key-holding worker say to each other. Only
+//! display data crosses this line: names, sizes, roles, verification
+//! results. Keys and the unlock material never do.
+
+use serde::{Deserialize, Serialize};
+
+pub type Id = String;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Account {
+    pub username: String,
+    /// 60 digits from the account's published identity, grouped by the screens.
+    pub safety_number: String,
+}
+
+/// A signed-in browser or device of this account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Session {
+    pub id: Id,
+    pub label: String,
+    /// Seconds since the Unix epoch; the page formats them.
+    pub started: u64,
+    pub last_seen: u64,
+    pub this_one: bool,
+}
+
+/// A person's identity as proven by the transparency log.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Person {
+    pub username: String,
+    pub safety_number: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Role {
+    Owner,
+    Editor,
+    Viewer,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Member {
+    pub username: String,
+    pub safety_number: String,
+    pub role: Role,
+    pub you: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Space {
+    pub id: Id,
+    pub name: String,
+    pub personal: bool,
+    pub your_role: Role,
+    pub member_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ItemKind {
+    Folder,
+    File { size: u64, mime: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Item {
+    pub id: Id,
+    pub space: Id,
+    pub name: String,
+    pub kind: ItemKind,
+    /// Seconds since the Unix epoch, 0 if unknown.
+    pub modified: u64,
+    pub modified_by: String,
+}
+
+impl Item {
+    pub fn is_folder(&self) -> bool {
+        matches!(self.kind, ItemKind::Folder)
+    }
+}
+
+/// Where a folder sits, from the space root down.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Crumb {
+    pub id: Option<Id>,
+    pub name: String,
+}
+
+/// What the core last checked about the space's signed history.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Integrity {
+    pub ok: bool,
+    pub witnesses_signed: u32,
+    pub witnesses_total: u32,
+    /// When the witnesses last confirmed the log (seconds since epoch).
+    pub checked: u64,
+    /// Recent changes the witnesses haven't confirmed yet.
+    pub pending: u64,
+    /// Entries the core refused while replaying (bad signature, not
+    /// allowed by the space rules, or unreadable). They are left out of
+    /// the view; the screens say so.
+    pub refused: Vec<Refused>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Refused {
+    pub seq: u64,
+    pub author: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
+pub enum ClientError {
+    #[error("wrong username or password")]
+    BadCredentials,
+    #[error("this username is taken")]
+    UsernameTaken,
+    #[error("usernames use lower-case letters, digits, dots, dashes and underscores")]
+    BadUsername,
+    #[error("nobody uses this username")]
+    UnknownPerson,
+    #[error("this person's key could not be proven")]
+    KeyNotProven,
+    #[error("that recovery code doesn't match this account")]
+    BadCode,
+    #[error("an item with this name is already here")]
+    NameTaken,
+    #[error("you don't have permission to do that")]
+    NotAllowed,
+    #[error("the server's history doesn't check out")]
+    IntegrityFailure,
+    #[error("can't reach the server")]
+    Offline,
+    #[error("{0}'s security keys changed")]
+    KeyChanged(String),
+    #[error("your session has ended")]
+    SignedOut,
+    /// Refused by the core's rules or the server, with a stable code and
+    /// an English message written for people.
+    #[error("{message}")]
+    Refused { code: String, message: String },
+    #[error("{0}")]
+    Other(String),
+}
+
+pub type Result<T> = std::result::Result<T, ClientError>;
+
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Cmd {
+    Current,
+    Signup { username: String, password: String },
+    Login { username: String, password: String },
+    Recover { username: String, code: String, new_password: String },
+    Logout,
+    Sessions,
+    EndSession { id: Id },
+    NewRecoveryCode { password: String },
+    ChangePassword { old: String, new: String },
+    FindPerson { username: String },
+    /// Strength of a password being typed (0 to 4) and whether it's accepted.
+    CheckPassword { password: String, username: String },
+    Spaces,
+    CreateSpace { name: String },
+    List { space: Id, folder: Option<Id> },
+    Path { space: Id, folder: Option<Id> },
+    NewFolder { space: Id, parent: Option<Id>, name: String },
+    /// The file itself travels next to the message, as a browser File.
+    Upload { space: Id, parent: Option<Id>, name: String, mime: String, modified: u64 },
+    Download { space: Id, node: Id },
+    Rename { space: Id, node: Id, name: String },
+    Move { space: Id, node: Id, folder: Option<Id> },
+    Trash { space: Id, node: Id },
+    Integrity { space: Id },
+    Members { space: Id },
+    AddMember { space: Id, username: String, role: Role },
+    ChangeRole { space: Id, username: String, role: Role },
+    RemoveMember { space: Id, username: String },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Reply {
+    Done,
+    Account(Option<Account>),
+    AccountAndCode(Account, String),
+    Code(String),
+    Sessions(Vec<Session>),
+    Person(Person),
+    Strength { score: u8, ok: bool },
+    Spaces(Vec<Space>),
+    Space(Space),
+    Items(Vec<Item>),
+    Path(Vec<Crumb>),
+    Item(Item),
+    /// Decrypted bytes travel next to the message, as a transferred buffer.
+    Bytes,
+    Integrity(Integrity),
+    Members(Vec<Member>),
+}
+
+/// Worker to page.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Event {
+    Answer { id: u32, result: Result<Reply> },
+    Progress { id: u32, done: f64 },
+}
+
+/// Page to worker.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Request {
+    pub id: u32,
+    pub cmd: Cmd,
+}
+
+pub fn encode<T: Serialize>(v: &T) -> Vec<u8> {
+    postcard::to_allocvec(v).expect("encodable")
+}
+
+pub fn decode<T: for<'a> Deserialize<'a>>(b: &[u8]) -> Option<T> {
+    postcard::from_bytes(b).ok()
+}

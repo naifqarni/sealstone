@@ -1,0 +1,225 @@
+use super::auth::{RecoveryCodePanel, password_problem};
+use super::shell::Shell;
+use crate::app::{Theme, use_app};
+use crate::i18n::{K, Lang, err_text, tr, use_i18n, when};
+use crate::ui::icons::{I, Icon};
+use crate::ui::{Field, Modal, SafetyDigits, Spinner, Toasts};
+use leptos::prelude::*;
+
+#[component]
+pub fn Settings() -> impl IntoView {
+    let app = use_app();
+    let i = use_i18n();
+    let acct = app.account.get_untracked();
+    view! {
+        <Shell>
+            <section class="settings">
+                <header class="toolbar"><h1 class="crumb-current">{tr(K::Settings)}</h1></header>
+                <div class="settings-body">
+                    <section class="card">
+                        <h2>{tr(K::Account)}</h2>
+                        <p class="strong" dir="ltr">{acct.as_ref().map(|a| a.username.clone())}</p>
+                        <h3>{tr(K::YourSafety)}</h3>
+                        <p class="muted">{tr(K::YourSafetyHelp)}</p>
+                        {acct.map(|a| view! { <SafetyDigits number=a.safety_number/> })}
+                    </section>
+                    <Sessions/>
+                    <PasswordCard/>
+                    <RecoveryCard/>
+                    <section class="card">
+                        <h2>{tr(K::Appearance)}</h2>
+                        <div class="segmented" role="radiogroup" aria-label=move || i.t(K::Appearance)>
+                            {[(Theme::Light, K::Light), (Theme::Dark, K::Dark), (Theme::System, K::MatchDevice)].into_iter().map(|(t, k)| view! {
+                                <button role="radio" aria-checked=move || (app.theme.get() == t).to_string()
+                                    class:on=move || app.theme.get() == t on:click=move |_| app.theme.set(t)>{tr(k)}</button>
+                            }).collect_view()}
+                        </div>
+                        <h3>{tr(K::Language)}</h3>
+                        <div class="segmented" role="radiogroup" aria-label=move || i.t(K::Language)>
+                            {[(Lang::En, "English"), (Lang::Ar, "العربية")].into_iter().map(|(l, label)| view! {
+                                <button role="radio" lang=l.code() aria-checked=move || (i.lang.get() == l).to_string()
+                                    class:on=move || i.lang.get() == l on:click=move |_| i.lang.set(l)>{label}</button>
+                            }).collect_view()}
+                        </div>
+                    </section>
+                </div>
+            </section>
+        </Shell>
+    }
+}
+
+#[component]
+fn Sessions() -> impl IntoView {
+    let app = use_app();
+    let i = use_i18n();
+    let toasts = expect_context::<Toasts>();
+    let reload = RwSignal::new(0u32);
+    let list = {
+        let app = app.clone();
+        LocalResource::new(move || {
+            let app = app.clone();
+            reload.track();
+            async move { app.client().sessions().await }
+        })
+    };
+    let end = move |id: String| {
+        let app = app.clone();
+        leptos::task::spawn_local(async move {
+            if let Err(e) = app.client().end_session(&id).await {
+                toasts.push(err_text(i, &e), true);
+            }
+            reload.update(|n| *n += 1);
+        });
+    };
+    let end = StoredValue::new(end);
+    view! {
+        <section class="card">
+            <h2>{tr(K::Sessions)}</h2>
+            <p class="muted">{tr(K::SessionsHelp)}</p>
+            <Suspense fallback=|| view! { <Spinner/> }>
+                {move || list.get().map(|r| match r {
+                    Err(e) => view! { <p class="error-text">{err_text(i, &e)}</p> }.into_any(),
+                    Ok(v) => view! {
+                        <ul class="session-list">
+                            {v.into_iter().map(|s| {
+                                let id = s.id.clone();
+                                view! {
+                                    <li>
+                                        <span class="row-icon"><I icon=Icon::Lock/></span>
+                                        <div>
+                                            <p class="strong">{if s.this_one { format!("{} · {}", i.t(K::ThisBrowser), super::agent::label(&s.label)) } else { super::agent::label(&s.label) }}</p>
+                                            <p class="muted small">{i.f(K::LastActive, &[&when(i.lang.get(), s.last_seen)])}</p>
+                                        </div>
+                                        {(!s.this_one).then(|| view! {
+                                            <button class="secondary small" on:click=move |_| end.with_value(|f| f(id.clone()))>{tr(K::SignOutThere)}</button>
+                                        })}
+                                    </li>
+                                }
+                            }).collect_view()}
+                        </ul>
+                    }.into_any(),
+                })}
+            </Suspense>
+        </section>
+    }
+}
+
+#[component]
+fn PasswordCard() -> impl IntoView {
+    let app = use_app();
+    let me = app.account.get_untracked().map(|a| a.username).unwrap_or_default();
+    let i = use_i18n();
+    let toasts = expect_context::<Toasts>();
+    let old = RwSignal::new(String::new());
+    let new = RwSignal::new(String::new());
+    let repeat = RwSignal::new(String::new());
+    let old_err = RwSignal::new(None::<String>);
+    let new_err = RwSignal::new(None::<String>);
+    let busy = RwSignal::new(false);
+    let submit = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        old_err.set(None);
+        new_err.set(password_problem(i, &new.get_untracked(), &repeat.get_untracked()));
+        if new_err.get_untracked().is_some() || busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        let app = app.clone();
+        leptos::task::spawn_local(async move {
+            match app.client().change_password(&old.get_untracked(), &new.get_untracked()).await {
+                Ok(()) => {
+                    for s in [old, new, repeat] {
+                        s.set(String::new());
+                    }
+                    toasts.push(i.t(K::PasswordChanged).into(), false);
+                }
+                Err(e) => old_err.set(Some(err_text(i, &e))),
+            }
+            busy.set(false);
+        });
+    };
+    view! {
+        <section class="card">
+            <h2>{tr(K::ChangePassword)}</h2>
+            <p class="muted">{tr(K::ChangePasswordHelp)}</p>
+            <form on:submit=submit class="narrow">
+                <Field label=K::CurrentPassword value=old kind="password" autocomplete="current-password" id="pw-old"
+                    error=Signal::derive(move || old_err.get())/>
+                <Field label=K::NewPassword value=new kind="password" hint=K::PasswordHint autocomplete="new-password" id="pw-new"/>
+                <super::auth::Strength password=new username=Signal::derive(move || me.clone())/>
+                <Field label=K::RepeatPassword value=repeat kind="password" autocomplete="new-password" id="pw-repeat"
+                    error=Signal::derive(move || new_err.get())/>
+                <button class="secondary" type="submit" disabled=move || busy.get()>{tr(K::ChangePassword)}</button>
+            </form>
+        </section>
+    }
+}
+
+#[component]
+fn RecoveryCard() -> impl IntoView {
+    let app = use_app();
+    let i = use_i18n();
+    let open = RwSignal::new(false);
+    let password = RwSignal::new(String::new());
+    let error = RwSignal::new(None::<String>);
+    let code = RwSignal::new(None::<String>);
+    let saved = RwSignal::new(false);
+    let busy = RwSignal::new(false);
+    Effect::new(move |_| {
+        if !open.get() {
+            password.set(String::new());
+            error.set(None);
+            code.set(None);
+            saved.set(false);
+            busy.set(false);
+        }
+    });
+    let username = app.account.get_untracked().map(|a| a.username).unwrap_or_default();
+    let submit = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        if busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        let app = app.clone();
+        leptos::task::spawn_local(async move {
+            match app.client().new_recovery_code(&password.get_untracked()).await {
+                Ok(c) => code.set(Some(c)),
+                Err(e) => error.set(Some(err_text(i, &e))),
+            }
+            busy.set(false);
+        });
+    };
+    view! {
+        <section class="card">
+            <h2>{tr(K::Recovery)}</h2>
+            <p class="muted">{tr(K::RecoveryHelp)}</p>
+            <button class="secondary" on:click=move |_| open.set(true)><I icon=Icon::Key/>{tr(K::MakeNewCode)}</button>
+            <Modal open=open title=Signal::derive(move || i.t(K::MakeNewCode).to_string())>
+                {
+                    let username = username.clone();
+                    let submit = submit.clone();
+                    move || match code.get() {
+                        None => view! {
+                            <form on:submit=submit.clone()>
+                                <p class="muted">{tr(K::ConfirmWithPassword)}</p>
+                                <Field label=K::Password value=password kind="password" autocomplete="current-password" id="rc-pw"
+                                    error=Signal::derive(move || error.get())/>
+                                <div class="actions">
+                                    <button type="button" class="secondary" on:click=move |_| open.set(false)>{tr(K::Cancel)}</button>
+                                    <button type="submit" class="primary" disabled=move || busy.get() || password.get().is_empty()>{tr(K::Continue)}</button>
+                                </div>
+                            </form>
+                        }.into_any(),
+                        Some(c) => view! {
+                            <RecoveryCodePanel code=c username=username.clone() saved=saved/>
+                            <div class="actions">
+                                <button class="primary" disabled=move || !saved.get() on:click=move |_| open.set(false)>{tr(K::Done)}</button>
+                            </div>
+                        }.into_any(),
+                    }
+                }
+            </Modal>
+        </section>
+    }
+}

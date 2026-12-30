@@ -1,0 +1,194 @@
+//! The page's side of the key-holding worker: sends commands, waits for
+//! answers. Holds no keys itself.
+
+use super::*;
+use futures_channel::oneshot;
+use js_sys::{Array, Object, Reflect, Uint8Array};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use wasm_bindgen::JsCast;
+use wasm_bindgen::prelude::*;
+
+type Answer = (Result<Reply>, Option<JsValue>);
+
+struct Pending {
+    tx: oneshot::Sender<Answer>,
+    progress: Option<Rc<dyn Fn(f64)>>,
+}
+
+pub struct WorkerClient {
+    worker: web_sys::Worker,
+    pending: Rc<RefCell<HashMap<u32, Pending>>>,
+    next: Cell<u32>,
+    _onmessage: Closure<dyn FnMut(web_sys::MessageEvent)>,
+}
+
+impl WorkerClient {
+    pub fn new(url: &str) -> std::result::Result<Self, JsValue> {
+        let worker = web_sys::Worker::new(url)?;
+        let pending: Rc<RefCell<HashMap<u32, Pending>>> = Rc::default();
+        let p2 = pending.clone();
+        let onmessage = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |e: web_sys::MessageEvent| {
+            let data = e.data();
+            let Some(bytes) = Reflect::get(&data, &"m".into()).ok().and_then(|m| m.dyn_into::<Uint8Array>().ok()) else {
+                return;
+            };
+            let Some(ev) = decode::<Event>(&bytes.to_vec()) else { return };
+            match ev {
+                Event::Progress { id, done } => {
+                    if let Some(f) = p2.borrow().get(&id).and_then(|p| p.progress.clone()) {
+                        f(done);
+                    }
+                }
+                Event::Answer { id, result } => {
+                    let extra = Reflect::get(&data, &"b".into()).ok().filter(|v| !v.is_undefined());
+                    if let Some(p) = p2.borrow_mut().remove(&id) {
+                        let _ = p.tx.send((result, extra));
+                    }
+                }
+            }
+        });
+        worker.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
+        Ok(Self { worker, pending, next: Cell::new(1), _onmessage: onmessage })
+    }
+
+    async fn send_with(&self, cmd: Cmd, file: Option<&web_sys::File>, progress: Option<Rc<dyn Fn(f64)>>) -> Answer {
+        let id = self.next.get();
+        self.next.set(id.wrapping_add(1));
+        let (tx, rx) = oneshot::channel();
+        self.pending.borrow_mut().insert(id, Pending { tx, progress });
+        let msg = Object::new();
+        let bytes = Uint8Array::from(encode(&Request { id, cmd }).as_slice());
+        let _ = Reflect::set(&msg, &"m".into(), &bytes);
+        if let Some(f) = file {
+            let _ = Reflect::set(&msg, &"f".into(), f);
+        }
+        let transfer = Array::of1(&bytes.buffer());
+        if self.worker.post_message_with_transfer(&msg, &transfer).is_err() {
+            self.pending.borrow_mut().remove(&id);
+            return (Err(ClientError::Other("worker".into())), None);
+        }
+        rx.await.unwrap_or((Err(ClientError::Other("worker stopped".into())), None))
+    }
+
+    async fn send(&self, cmd: Cmd) -> Result<Reply> {
+        self.send_with(cmd, None, None).await.0
+    }
+}
+
+fn unexpected<T>() -> Result<T> {
+    Err(ClientError::Other("unexpected answer".into()))
+}
+
+macro_rules! expect {
+    ($e:expr, $p:pat => $v:expr) => {
+        match $e? {
+            $p => Ok($v),
+            _ => unexpected(),
+        }
+    };
+}
+
+#[async_trait(?Send)]
+impl DriveClient for WorkerClient {
+    async fn current(&self) -> Option<Account> {
+        match self.send(Cmd::Current).await {
+            Ok(Reply::Account(a)) => a,
+            _ => None,
+        }
+    }
+    async fn create_account(&self, username: &str, password: &str) -> Result<(Account, String)> {
+        expect!(self.send(Cmd::Signup { username: username.into(), password: password.into() }).await, Reply::AccountAndCode(a, c) => (a, c))
+    }
+    async fn sign_in(&self, username: &str, password: &str) -> Result<Account> {
+        expect!(self.send(Cmd::Login { username: username.into(), password: password.into() }).await, Reply::Account(Some(a)) => a)
+    }
+    async fn recover(&self, username: &str, code: &str, new_password: &str) -> Result<(Account, String)> {
+        expect!(self.send(Cmd::Recover { username: username.into(), code: code.into(), new_password: new_password.into() }).await,
+            Reply::AccountAndCode(a, c) => (a, c))
+    }
+    async fn sign_out(&self) {
+        let _ = self.send(Cmd::Logout).await;
+    }
+    async fn sessions(&self) -> Result<Vec<Session>> {
+        expect!(self.send(Cmd::Sessions).await, Reply::Sessions(v) => v)
+    }
+    async fn end_session(&self, id: &str) -> Result<()> {
+        expect!(self.send(Cmd::EndSession { id: id.into() }).await, Reply::Done => ())
+    }
+    async fn new_recovery_code(&self, password: &str) -> Result<String> {
+        expect!(self.send(Cmd::NewRecoveryCode { password: password.into() }).await, Reply::Code(c) => c)
+    }
+    async fn change_password(&self, old: &str, new: &str) -> Result<()> {
+        expect!(self.send(Cmd::ChangePassword { old: old.into(), new: new.into() }).await, Reply::Done => ())
+    }
+    async fn password_strength(&self, password: &str, username: &str) -> (u8, bool) {
+        match self.send(Cmd::CheckPassword { password: password.into(), username: username.into() }).await {
+            Ok(Reply::Strength { score, ok }) => (score, ok),
+            _ => (0, false),
+        }
+    }
+    async fn find_person(&self, username: &str) -> Result<Person> {
+        expect!(self.send(Cmd::FindPerson { username: username.into() }).await, Reply::Person(p) => p)
+    }
+    async fn spaces(&self) -> Result<Vec<Space>> {
+        expect!(self.send(Cmd::Spaces).await, Reply::Spaces(v) => v)
+    }
+    async fn create_space(&self, name: &str) -> Result<Space> {
+        expect!(self.send(Cmd::CreateSpace { name: name.into() }).await, Reply::Space(s) => s)
+    }
+    async fn list(&self, space: &str, folder: Option<&str>) -> Result<Vec<Item>> {
+        expect!(self.send(Cmd::List { space: space.into(), folder: folder.map(Into::into) }).await, Reply::Items(v) => v)
+    }
+    async fn path(&self, space: &str, folder: Option<&str>) -> Result<Vec<Crumb>> {
+        expect!(self.send(Cmd::Path { space: space.into(), folder: folder.map(Into::into) }).await, Reply::Path(v) => v)
+    }
+    async fn create_folder(&self, space: &str, parent: Option<&str>, name: &str) -> Result<Item> {
+        expect!(self.send(Cmd::NewFolder { space: space.into(), parent: parent.map(Into::into), name: name.into() }).await, Reply::Item(i) => i)
+    }
+    async fn upload(&self, _: &str, _: Option<&str>, _: &str, _: &str, _: Vec<u8>, _: Rc<dyn Fn(f64)>) -> Result<Item> {
+        // The page hands the worker the File itself (see upload_file).
+        unexpected()
+    }
+    async fn upload_file(&self, space: &str, parent: Option<&str>, file: web_sys::File, progress: Rc<dyn Fn(f64)>) -> Result<Item> {
+        let cmd = Cmd::Upload {
+            space: space.into(),
+            parent: parent.map(Into::into),
+            name: file.name(),
+            mime: crate::pages::guess_mime(&file.name(), &file.type_()),
+            modified: (file.last_modified() / 1000.0) as u64,
+        };
+        let (r, _) = self.send_with(cmd, Some(&file), Some(progress)).await;
+        expect!(r, Reply::Item(i) => i)
+    }
+    async fn download(&self, item: &Item) -> Result<Vec<u8>> {
+        let (r, extra) = self.send_with(Cmd::Download { space: item.space.clone(), node: item.id.clone() }, None, None).await;
+        r?;
+        let buf = extra.ok_or(ClientError::Other("no data".into()))?;
+        Ok(Uint8Array::new(&buf).to_vec())
+    }
+    async fn rename(&self, item: &Item, name: &str) -> Result<()> {
+        expect!(self.send(Cmd::Rename { space: item.space.clone(), node: item.id.clone(), name: name.into() }).await, Reply::Done => ())
+    }
+    async fn move_to(&self, item: &Item, folder: Option<&str>) -> Result<()> {
+        expect!(self.send(Cmd::Move { space: item.space.clone(), node: item.id.clone(), folder: folder.map(Into::into) }).await, Reply::Done => ())
+    }
+    async fn delete(&self, item: &Item) -> Result<()> {
+        expect!(self.send(Cmd::Trash { space: item.space.clone(), node: item.id.clone() }).await, Reply::Done => ())
+    }
+    async fn integrity(&self, space: &str) -> Result<Integrity> {
+        expect!(self.send(Cmd::Integrity { space: space.into() }).await, Reply::Integrity(i) => i)
+    }
+    async fn members(&self, space: &str) -> Result<Vec<Member>> {
+        expect!(self.send(Cmd::Members { space: space.into() }).await, Reply::Members(v) => v)
+    }
+    async fn add_member(&self, space: &str, username: &str, role: Role) -> Result<()> {
+        expect!(self.send(Cmd::AddMember { space: space.into(), username: username.into(), role }).await, Reply::Done => ())
+    }
+    async fn change_role(&self, space: &str, username: &str, role: Role) -> Result<()> {
+        expect!(self.send(Cmd::ChangeRole { space: space.into(), username: username.into(), role }).await, Reply::Done => ())
+    }
+    async fn remove_member(&self, space: &str, username: &str) -> Result<()> {
+        expect!(self.send(Cmd::RemoveMember { space: space.into(), username: username.into() }).await, Reply::Done => ())
+    }
+}
