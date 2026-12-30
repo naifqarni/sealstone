@@ -232,6 +232,11 @@ strings! {
     InviteCode => "Invite code", "رمز الدعوة";
     InviteHint => "This server only lets people with an invite create accounts.", "يسمح هذا الخادم بإنشاء الحسابات لمن لديهم دعوة فقط.";
     ErrInviteNeeded => "Enter a valid invite code from your administrator.", "أدخل رمز دعوة صالحًا من المسؤول.";
+    ErrSignupClosed => "This server isn't taking new accounts. Ask its administrator.", "لا يقبل هذا الخادم حسابات جديدة. تواصل مع المسؤول عنه.";
+    ErrUnavailable => "The server is waiting for its witnesses. Try again in a minute.", "الخادم بانتظار الشهود. حاول مرة أخرى بعد دقيقة.";
+    ErrTooLarge => "That's too large for this server.", "هذا أكبر مما يقبله هذا الخادم.";
+    ErrTooManyDevices => "This account has the most devices it can have. Remove one first.", "وصل هذا الحساب إلى أقصى عدد من الأجهزة. أزل جهازًا أولًا.";
+    ErrCrossSite => "This page and the server don't match. Open the site again from its own address.", "هذه الصفحة لا تطابق الخادم. افتح الموقع مرة أخرى من عنوانه.";
     ErrTrustConflict => "The server's history contradicts what this browser saw before.", "يتعارض سجل الخادم مع ما رآه هذا المتصفح سابقًا.";
     ConfirmTitle => "Check you kept it", "تأكد من أنك حفظته";
     ConfirmBody => "Type group {} of your recovery code, from where you stored it.", "اكتب المجموعة رقم {} من رمز الاسترداد، من المكان الذي حفظته فيه.";
@@ -394,6 +399,11 @@ fn code_key(code: &str) -> K {
         "username_taken" => K::ErrUsernameTaken,
         "device_code_mismatch" => K::ErrDeviceCode,
         "device_request_expired" => K::ErrDeviceExpired,
+        "signup_closed" => K::ErrSignupClosed,
+        "unavailable" => K::ErrUnavailable,
+        "too_large" => K::ErrTooLarge,
+        "too_many_devices" => K::ErrTooManyDevices,
+        "cross_site" => K::ErrCrossSite,
         _ => K::ErrMessage,
     }
 }
