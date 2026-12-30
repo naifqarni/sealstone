@@ -72,7 +72,12 @@ impl SignedEntry {
         entry_hash(&self.encode())
     }
     pub fn verify_signature(&self) -> Result<(), Error> {
-        crypto::verify(&self.header.author, ENTRY_SIG_LABEL, &fixed::encode(&self.header), &self.sig)
+        crypto::verify(
+            &self.header.author,
+            ENTRY_SIG_LABEL,
+            &fixed::encode(&self.header),
+            &self.sig,
+        )
     }
 }
 
@@ -93,7 +98,11 @@ pub struct SpaceHead {
 /// Server-side checks before accepting an entry. The server cannot read the
 /// body, so this is format, signature and position only; devices enforce
 /// the rules.
-pub fn check_append(head: &SpaceHead, entry_bytes: &[u8], author_pk: &[u8; 32]) -> Result<(SignedEntry, Hash), Error> {
+pub fn check_append(
+    head: &SpaceHead,
+    entry_bytes: &[u8],
+    author_pk: &[u8; 32],
+) -> Result<(SignedEntry, Hash), Error> {
     let e = SignedEntry::decode(entry_bytes)?;
     let h = &e.header;
     if h.version != ENTRY_VERSION {
@@ -128,12 +137,32 @@ const fn policy_max_members() -> usize {
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub enum Op {
-    Create { name: String, owner: IdentityRecord, personal: bool },
-    AddMember { member: IdentityRecord, role: Role, log_index: u64 },
-    SetRole { #[serde(with = "fixed")] member: [u8; 32], role: Role },
-    RemoveMember { #[serde(with = "fixed")] member: [u8; 32], recipients: Vec<Recipient> },
-    Rekey { recipients: Vec<Recipient> },
-    Rename { name: String },
+    Create {
+        name: String,
+        owner: IdentityRecord,
+        personal: bool,
+    },
+    AddMember {
+        member: IdentityRecord,
+        role: Role,
+        log_index: u64,
+    },
+    SetRole {
+        #[serde(with = "fixed")]
+        member: [u8; 32],
+        role: Role,
+    },
+    RemoveMember {
+        #[serde(with = "fixed")]
+        member: [u8; 32],
+        recipients: Vec<Recipient>,
+    },
+    Rekey {
+        recipients: Vec<Recipient>,
+    },
+    Rename {
+        name: String,
+    },
     Content(ContentOp),
 }
 
@@ -142,15 +171,43 @@ pub struct Recipient(#[serde(with = "fixed")] pub [u8; 32]);
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub enum ContentOp {
-    NewFolder { #[serde(with = "fixed")] id: NodeId, parent: Option<Parent>, name: String },
+    NewFolder {
+        #[serde(with = "fixed")]
+        id: NodeId,
+        parent: Option<Parent>,
+        name: String,
+    },
     /// A new file, or a new version of `id` if it exists.
-    PutFile { #[serde(with = "fixed")] id: NodeId, parent: Option<Parent>, name: String, version: FileVersion },
-    Rename { #[serde(with = "fixed")] id: NodeId, name: String },
-    Move { #[serde(with = "fixed")] id: NodeId, parent: Option<Parent> },
-    Trash { #[serde(with = "fixed")] id: NodeId },
-    Restore { #[serde(with = "fixed")] id: NodeId },
+    PutFile {
+        #[serde(with = "fixed")]
+        id: NodeId,
+        parent: Option<Parent>,
+        name: String,
+        version: FileVersion,
+    },
+    Rename {
+        #[serde(with = "fixed")]
+        id: NodeId,
+        name: String,
+    },
+    Move {
+        #[serde(with = "fixed")]
+        id: NodeId,
+        parent: Option<Parent>,
+    },
+    Trash {
+        #[serde(with = "fixed")]
+        id: NodeId,
+    },
+    Restore {
+        #[serde(with = "fixed")]
+        id: NodeId,
+    },
     /// Permanently remove a trashed node (and its subtree).
-    Purge { #[serde(with = "fixed")] id: NodeId },
+    Purge {
+        #[serde(with = "fixed")]
+        id: NodeId,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord, Hash)]
@@ -207,7 +264,9 @@ impl Keyring {
         self.0.len() as u64
     }
     fn key(&self, epoch: u64) -> Option<SecretKey> {
-        self.0.get(usize::try_from(epoch).ok()?).map(|k| SecretKey::from_bytes(k.0))
+        self.0
+            .get(usize::try_from(epoch).ok()?)
+            .map(|k| SecretKey::from_bytes(k.0))
     }
     fn push(&mut self, k: &SecretKey) {
         self.0.push(KeyBytes(*k.as_bytes()));
@@ -222,16 +281,37 @@ fn body_aad(h: &EntryHeader) -> Hash {
     let wraps = fixed::encode(&h.wraps);
     crypto::sha256_parts(
         "sealstone/v1/entry-aad",
-        &[&[h.version], &h.space, &h.seq.to_be_bytes(), &h.prev, &h.author, &h.epoch.to_be_bytes(), &h.key_commit, &crypto::sha256(&wraps)],
+        &[
+            &[h.version],
+            &h.space,
+            &h.seq.to_be_bytes(),
+            &h.prev,
+            &h.author,
+            &h.epoch.to_be_bytes(),
+            &h.key_commit,
+            &crypto::sha256(&wraps),
+        ],
     )
 }
 
 fn key_commit(space: &SpaceId, epoch: u64, key: &SecretKey) -> Hash {
-    crypto::sha256_parts("sealstone/v1/key-commit", &[space, &epoch.to_be_bytes(), key.as_bytes()])
+    crypto::sha256_parts(
+        "sealstone/v1/key-commit",
+        &[space, &epoch.to_be_bytes(), key.as_bytes()],
+    )
 }
 
-fn wrap_context(space: &SpaceId, seq: u64, prev: &Hash, author: &[u8; 32], recipient: &[u8; 32]) -> Hash {
-    crypto::sha256_parts("sealstone/v1/wrap", &[space, &seq.to_be_bytes(), prev, author, recipient])
+fn wrap_context(
+    space: &SpaceId,
+    seq: u64,
+    prev: &Hash,
+    author: &[u8; 32],
+    recipient: &[u8; 32],
+) -> Hash {
+    crypto::sha256_parts(
+        "sealstone/v1/wrap",
+        &[space, &seq.to_be_bytes(), prev, author, recipient],
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -265,41 +345,107 @@ fn build(
         let ctx = wrap_context(&space, seq, &prev, &author, &r.sign_pk);
         wraps.push(Wrap(crypto::kem_seal(&r.kem_pk, &ring_bytes, &ctx)?));
     }
-    let key = keyring.key(epoch).ok_or(Error::Invalid("no key for this epoch"))?;
+    let key = keyring
+        .key(epoch)
+        .ok_or(Error::Invalid("no key for this epoch"))?;
     let key_commit = key_commit(&space, epoch, &key);
-    let mut header = EntryHeader { version: ENTRY_VERSION, space, seq, prev, author, epoch, key_commit, wraps, body: Vec::new() };
-    header.body = crypto::seal(&body_key(&key, &space), &fixed::encode(op), &body_aad(&header));
-    let sig = account.signing.sign(ENTRY_SIG_LABEL, &fixed::encode(&header));
+    let mut header = EntryHeader {
+        version: ENTRY_VERSION,
+        space,
+        seq,
+        prev,
+        author,
+        epoch,
+        key_commit,
+        wraps,
+        body: Vec::new(),
+    };
+    header.body = crypto::seal(
+        &body_key(&key, &space),
+        &fixed::encode(op),
+        &body_aad(&header),
+    );
+    let sig = account
+        .signing
+        .sign(ENTRY_SIG_LABEL, &fixed::encode(&header));
     Ok(SignedEntry { header, sig })
 }
 
 /// Creates a new space. Returns its first entry and the space's keyring.
-pub fn create_space(account: &Account, name: &str, personal: bool) -> Result<(SignedEntry, Keyring), Error> {
+pub fn create_space(
+    account: &Account,
+    name: &str,
+    personal: bool,
+) -> Result<(SignedEntry, Keyring), Error> {
     check_name(name)?;
     let space: SpaceId = crypto::random();
     let mut ring = Keyring::default();
     ring.push(&SecretKey::generate());
-    let op = Op::Create { name: name.to_string(), owner: account.record.clone(), personal };
-    let e = build(account, space, 0, [0; 32], 0, &ring, &[account.identity()], &op)?;
+    let op = Op::Create {
+        name: name.to_string(),
+        owner: account.record.clone(),
+        personal,
+    };
+    let e = build(
+        account,
+        space,
+        0,
+        [0; 32],
+        0,
+        &ring,
+        &[account.identity()],
+        &op,
+    )?;
     Ok((e, ring))
 }
 
 impl Writer<'_> {
     /// Content and rename entries: no wraps, current epoch.
     pub fn op(&self, op: &Op) -> Result<SignedEntry, Error> {
-        build(self.account, self.space, self.next_seq, self.head, self.epoch, self.keyring, &[], op)
+        build(
+            self.account,
+            self.space,
+            self.next_seq,
+            self.head,
+            self.epoch,
+            self.keyring,
+            &[],
+            op,
+        )
     }
 
     /// Adds a member: wraps the current keyring to them.
-    pub fn add_member(&self, member: &IdentityRecord, role: Role, log_index: u64) -> Result<SignedEntry, Error> {
+    pub fn add_member(
+        &self,
+        member: &IdentityRecord,
+        role: Role,
+        log_index: u64,
+    ) -> Result<SignedEntry, Error> {
         member.verify()?;
-        let op = Op::AddMember { member: member.clone(), role, log_index };
-        build(self.account, self.space, self.next_seq, self.head, self.epoch, self.keyring, &[&member.identity], &op)
+        let op = Op::AddMember {
+            member: member.clone(),
+            role,
+            log_index,
+        };
+        build(
+            self.account,
+            self.space,
+            self.next_seq,
+            self.head,
+            self.epoch,
+            self.keyring,
+            &[&member.identity],
+            &op,
+        )
     }
 
     /// Removes a member and moves everyone else to a fresh key. `remaining`
     /// must be every other member (the rules reject anything else).
-    pub fn remove_member(&self, member: &[u8; 32], remaining: &[&PublicIdentity]) -> Result<(SignedEntry, Keyring), Error> {
+    pub fn remove_member(
+        &self,
+        member: &[u8; 32],
+        remaining: &[&PublicIdentity],
+    ) -> Result<(SignedEntry, Keyring), Error> {
         self.rotate(Some(*member), remaining)
     }
 
@@ -307,7 +453,11 @@ impl Writer<'_> {
         self.rotate(None, members)
     }
 
-    fn rotate(&self, removed: Option<[u8; 32]>, to: &[&PublicIdentity]) -> Result<(SignedEntry, Keyring), Error> {
+    fn rotate(
+        &self,
+        removed: Option<[u8; 32]>,
+        to: &[&PublicIdentity],
+    ) -> Result<(SignedEntry, Keyring), Error> {
         let mut ring = self.keyring.clone();
         if ring.epochs() != self.epoch + 1 {
             return Err(Error::Invalid("keyring does not match the current epoch"));
@@ -318,7 +468,16 @@ impl Writer<'_> {
             Some(member) => Op::RemoveMember { member, recipients },
             None => Op::Rekey { recipients },
         };
-        let e = build(self.account, self.space, self.next_seq, self.head, self.epoch + 1, &ring, to, &op)?;
+        let e = build(
+            self.account,
+            self.space,
+            self.next_seq,
+            self.head,
+            self.epoch + 1,
+            &ring,
+            to,
+            &op,
+        )?;
         Ok((e, ring))
     }
 }
@@ -328,7 +487,7 @@ impl Writer<'_> {
 pub fn is_format_char(c: char) -> bool {
     matches!(c as u32,
         0x00AD | 0x034F | 0x061C | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180B..=0x180F
-        | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0x3164 | 0xFE00..=0xFE0F
+        | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x206F | 0x3164 | 0xFE00..=0xFE0F
         | 0xFEFF | 0xFFA0 | 0xFFF0..=0xFFFB | 0x0600..=0x0605 | 0x06DD | 0x070F | 0x08E2
         | 0x110BD | 0x110CD | 0x13430..=0x1343F | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A
         | 0xE0000..=0xE0FFF)
@@ -338,11 +497,23 @@ pub fn check_name(name: &str) -> Result<(), Error> {
     if name.is_empty() || name.len() > MAX_NAME_BYTES {
         return Err(Error::Invalid("a name has 1 to 255 bytes"));
     }
-    if name == "." || name == ".." || name.contains('/') || name.contains('\\') || name.chars().any(|c| c.is_control() || is_format_char(c)) {
-        return Err(Error::Invalid("a name may not contain slashes, control or invisible characters"));
+    if name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.chars().any(|c| c.is_control() || is_format_char(c))
+    {
+        return Err(Error::Invalid(
+            "a name may not contain slashes, control or invisible characters",
+        ));
     }
     if name.trim() != name {
         return Err(Error::Invalid("a name may not start or end with spaces"));
+    }
+    // One spelling per name: "é" as one character or as "e" plus an accent
+    // would otherwise look the same and differ (SEAL-14).
+    if !unicode_normalization::is_nfc(name) {
+        return Err(Error::Invalid("a name must be in Unicode NFC form"));
     }
     Ok(())
 }
@@ -400,8 +571,10 @@ pub struct SpaceView {
     pub problems: Vec<Problem>,
     /// True if this account was removed: entries after that can't be read.
     pub access_ended_at: Option<u64>,
-    /// Entries already checked, with their hashes (for transparency checks).
+    /// Entries already checked, with their hashes and header epochs (for
+    /// transparency checks).
     pub entry_hashes: Vec<Hash>,
+    pub entry_epochs: Vec<u64>,
     /// Keys whose commitment matched a signed entry, by epoch.
     verified: BTreeMap<u64, KeyBytes>,
     /// Keys received in wraps but not yet matched to a commitment.
@@ -438,6 +611,7 @@ impl SpaceView {
             problems: Vec::new(),
             access_ended_at: None,
             entry_hashes: Vec::new(),
+            entry_epochs: Vec::new(),
             verified: BTreeMap::new(),
             candidates: BTreeMap::new(),
             policy: None,
@@ -456,7 +630,10 @@ impl SpaceView {
     }
 
     pub fn role_of(&self, key: &[u8; 32]) -> Option<Role> {
-        self.members.iter().find(|(p, _)| &p.sign_pk == key).map(|(_, r)| *r)
+        self.members
+            .iter()
+            .find(|(p, _)| &p.sign_pk == key)
+            .map(|(_, r)| *r)
     }
 
     pub fn identity(&self, key: &[u8; 32]) -> Option<&IdentityRecord> {
@@ -465,7 +642,14 @@ impl SpaceView {
 
     /// A writer for the next entry, if this account may still write.
     pub fn writer<'a>(&self, account: &'a Account, keyring: &'a Keyring) -> Writer<'a> {
-        Writer { account, space: self.id, next_seq: self.next_seq, head: self.head, epoch: self.epoch, keyring }
+        Writer {
+            account,
+            space: self.id,
+            next_seq: self.next_seq,
+            head: self.head,
+            epoch: self.epoch,
+            keyring,
+        }
     }
 
     /// Children of a folder (None = the space's top level), trashed or not.
@@ -478,7 +662,9 @@ impl SpaceView {
         let mut cur = Some(*id);
         let mut steps = 0;
         while let Some(c) = cur {
-            let Some(n) = self.nodes.get(&c) else { return true };
+            let Some(n) = self.nodes.get(&c) else {
+                return true;
+            };
             if n.trashed {
                 return true;
             }
@@ -516,8 +702,12 @@ impl SpaceView {
         let me = account.sign_pk();
         let ctx = wrap_context(&h.space, h.seq, &h.prev, &h.author, &me);
         for w in &h.wraps {
-            let Ok(bytes) = crypto::kem_open(&account.kem, &w.0, &ctx) else { continue };
-            let Ok(ring) = fixed::decode::<Keyring>(&bytes) else { continue };
+            let Ok(bytes) = crypto::kem_open(&account.kem, &w.0, &ctx) else {
+                continue;
+            };
+            let Ok(ring) = fixed::decode::<Keyring>(&bytes) else {
+                continue;
+            };
             for (epoch, k) in ring.0.iter().enumerate() {
                 let list = self.candidates.entry(epoch as u64).or_default();
                 // No cap: junk keys can't match a commitment, and a cap would
@@ -531,14 +721,25 @@ impl SpaceView {
 
     /// A received key for `epoch` matching `commit`, if any.
     fn candidate(&self, space: &SpaceId, epoch: u64, commit: &Hash) -> Option<KeyBytes> {
-        self.candidates.get(&epoch)?.iter().find(|c| key_commit(space, epoch, &SecretKey::from_bytes(c.0)) == *commit).cloned()
+        self.candidates
+            .get(&epoch)?
+            .iter()
+            .find(|c| key_commit(space, epoch, &SecretKey::from_bytes(c.0)) == *commit)
+            .cloned()
     }
 
     fn apply_one(&mut self, account: &Account, raw: &[u8]) -> Result<(), Error> {
-        let e = SignedEntry::decode(raw).map_err(|_| Error::Proof("the server sent a malformed entry"))?;
+        let e = SignedEntry::decode(raw)
+            .map_err(|_| Error::Proof("the server sent a malformed entry"))?;
         let h = &e.header;
-        if h.space != self.id || h.seq != self.next_seq || h.prev != self.head || h.version != ENTRY_VERSION {
-            return Err(Error::Proof("the space's history does not chain: entries are missing, reordered or changed"));
+        if h.space != self.id
+            || h.seq != self.next_seq
+            || h.prev != self.head
+            || h.version != ENTRY_VERSION
+        {
+            return Err(Error::Proof(
+                "the space's history does not chain: entries are missing, reordered or changed",
+            ));
         }
         if h.seq == 0 && h.prev != [0; 32] {
             return Err(Error::Proof("bad first entry"));
@@ -550,6 +751,7 @@ impl SpaceView {
         self.next_seq = seq + 1;
         self.head = hash;
         self.entry_hashes.push(hash);
+        self.entry_epochs.push(h.epoch);
         if self.access_ended_at.is_some() {
             return Ok(());
         }
@@ -560,12 +762,19 @@ impl SpaceView {
             }
             Err(Skip::Bad(reason)) => {
                 if seq == 0 {
-                    return Err(Error::Policy(format!("the space's first entry is invalid: {reason}")));
+                    return Err(Error::Policy(format!(
+                        "the space's first entry is invalid: {reason}"
+                    )));
                 }
-                self.problems.push(Problem { seq, author, reason });
+                self.problems.push(Problem {
+                    seq,
+                    author,
+                    reason,
+                });
                 // The proven skip step: the number is used up, nothing else changes.
                 if let Some(p) = &self.policy {
-                    self.policy = Some(policy::skip(p).map_err(|_| Error::Invalid("space is full"))?);
+                    self.policy =
+                        Some(policy::skip(p).map_err(|_| Error::Invalid("space is full"))?);
                 }
             }
         }
@@ -575,11 +784,15 @@ impl SpaceView {
     fn check_and_apply(&mut self, account: &Account, e: &SignedEntry) -> Result<(), Skip> {
         let h = &e.header;
         // 1. Who wrote it.
-        e.verify_signature().map_err(|_| Skip::Bad("signature does not verify".into()))?;
+        e.verify_signature()
+            .map_err(|_| Skip::Bad("signature does not verify".into()))?;
         let author_id = self.ids.id(&h.author);
         // 2. What they may do, from the state before this entry, so nobody
         //    without the right role can affect keys or access.
-        let author_role = self.policy.as_ref().map(|p| p.members.iter().find(|m| m.id == author_id).map(|m| m.role));
+        let author_role = self
+            .policy
+            .as_ref()
+            .map(|p| p.members.iter().find(|m| m.id == author_id).map(|m| m.role));
         // 3. Which key: only the current epoch's (already verified), or, for
         //    an owner's rotation, a received key matching the commitment.
         let key = match (&self.policy, author_role) {
@@ -587,20 +800,24 @@ impl SpaceView {
                 if h.epoch != 0 {
                     return Err(Skip::Bad("the first entry must use epoch 0".into()));
                 }
-                self.candidate(&h.space, 0, &h.key_commit).ok_or(Skip::NoKey)?
+                self.candidate(&h.space, 0, &h.key_commit)
+                    .ok_or(Skip::NoKey)?
             }
             (Some(_), Some(None)) => return Err(Skip::Bad("the author is not a member".into())),
             (Some(p), Some(Some(role))) => {
                 if h.epoch == p.epoch {
                     let k = self.verified.get(&h.epoch).ok_or(Skip::NoKey)?.clone();
                     if key_commit(&h.space, h.epoch, &SecretKey::from_bytes(k.0)) != h.key_commit {
-                        return Err(Skip::Bad("the entry claims a different key for this epoch".into()));
+                        return Err(Skip::Bad(
+                            "the entry claims a different key for this epoch".into(),
+                        ));
                     }
                     k
                 } else if p.epoch.checked_add(1) == Some(h.epoch) && role == Role::Owner {
                     // Our own wrap in this entry first, then keys received earlier.
                     self.try_take_keyring(account, e);
-                    self.candidate(&h.space, h.epoch, &h.key_commit).ok_or(Skip::NoKey)?
+                    self.candidate(&h.space, h.epoch, &h.key_commit)
+                        .ok_or(Skip::NoKey)?
                 } else {
                     return Err(Skip::Bad("wrong key epoch".into()));
                 }
@@ -608,10 +825,15 @@ impl SpaceView {
             (Some(_), None) => unreachable!("author_role is Some when policy is"),
         };
         let skey = SecretKey::from_bytes(key.0);
-        let plain = crypto::open(&body_key(&skey, &h.space), &h.body, &body_aad(h)).map_err(|_| Skip::Bad("cannot decrypt".into()))?;
+        let plain = crypto::open(&body_key(&skey, &h.space), &h.body, &body_aad(h))
+            .map_err(|_| Skip::Bad("cannot decrypt".into()))?;
         let op: Op = fixed::decode(&plain).map_err(|_| Skip::Bad("malformed operation".into()))?;
         let action = self.to_action(h, &op)?;
-        let step = policy::Step { seq: h.seq, author: author_id, action };
+        let step = policy::Step {
+            seq: h.seq,
+            author: author_id,
+            action,
+        };
         let next = match &self.policy {
             None => policy::genesis(&step),
             Some(s) => policy::apply(s, &step),
@@ -638,35 +860,55 @@ impl SpaceView {
         let cur = self.epoch;
         match op {
             Op::Create { owner, .. } => {
-                owner.verify().map_err(|_| bad("owner identity does not verify"))?;
+                owner
+                    .verify()
+                    .map_err(|_| bad("owner identity does not verify"))?;
                 if owner.identity.sign_pk != h.author || h.epoch != 0 || h.wraps.len() != 1 {
                     return Err(bad("bad first entry"));
                 }
                 Ok(policy::Action::Create)
             }
             Op::AddMember { member, role, .. } => {
-                member.verify().map_err(|_| bad("member identity does not verify"))?;
+                member
+                    .verify()
+                    .map_err(|_| bad("member identity does not verify"))?;
                 if h.epoch != cur || h.wraps.len() != 1 {
-                    return Err(bad("adding a member must wrap the current keys to them alone"));
+                    return Err(bad(
+                        "adding a member must wrap the current keys to them alone",
+                    ));
                 }
                 let id = self.ids.id(&member.identity.sign_pk);
-                Ok(policy::Action::AddMember { member: id, role: *role, recipients: vec![id] })
+                Ok(policy::Action::AddMember {
+                    member: id,
+                    role: *role,
+                    recipients: vec![id],
+                })
             }
             Op::SetRole { member, role } => {
                 if h.epoch != cur || !h.wraps.is_empty() {
                     return Err(bad("unexpected keys in a role change"));
                 }
-                Ok(policy::Action::SetRole { member: self.ids.id(member), role: *role })
+                Ok(policy::Action::SetRole {
+                    member: self.ids.id(member),
+                    role: *role,
+                })
             }
             Op::RemoveMember { member, recipients } => {
                 self.check_wraps(h, recipients)?;
                 let ids = recipients.iter().map(|r| self.ids.id(&r.0)).collect();
-                Ok(policy::Action::RemoveMember { member: self.ids.id(member), new_epoch: h.epoch, recipients: ids })
+                Ok(policy::Action::RemoveMember {
+                    member: self.ids.id(member),
+                    new_epoch: h.epoch,
+                    recipients: ids,
+                })
             }
             Op::Rekey { recipients } => {
                 self.check_wraps(h, recipients)?;
                 let ids = recipients.iter().map(|r| self.ids.id(&r.0)).collect();
-                Ok(policy::Action::Rekey { new_epoch: h.epoch, recipients: ids })
+                Ok(policy::Action::Rekey {
+                    new_epoch: h.epoch,
+                    recipients: ids,
+                })
             }
             Op::Rename { .. } => {
                 if !h.wraps.is_empty() {
@@ -695,45 +937,71 @@ impl SpaceView {
         let parent_ok = |p: &Option<Parent>| -> bool {
             match p {
                 None => true,
-                Some(Parent(pid)) => matches!(self.nodes.get(pid), Some(n) if n.kind == NodeKind::Folder && !self.is_hidden(pid)),
+                Some(Parent(pid)) => {
+                    matches!(self.nodes.get(pid), Some(n) if n.kind == NodeKind::Folder && !self.is_hidden(pid))
+                }
             }
         };
         let name_free = |parent: Option<NodeId>, name: &str, except: Option<NodeId>| -> bool {
-            !self.children(parent).any(|n| Some(n.id) != except && !n.trashed && n.name.to_lowercase() == name.to_lowercase())
+            !self.children(parent).any(|n| {
+                Some(n.id) != except && !n.trashed && n.name.to_lowercase() == name.to_lowercase()
+            })
         };
         match c {
             ContentOp::NewFolder { id, parent, name } => {
                 if self.nodes.contains_key(id) {
                     return bad("node id already used");
                 }
-                if check_name(name).is_err() || !parent_ok(parent) || !name_free(parent.map(|p| p.0), name, None) {
+                if check_name(name).is_err()
+                    || !parent_ok(parent)
+                    || !name_free(parent.map(|p| p.0), name, None)
+                {
                     return bad("bad folder name or place");
                 }
             }
-            ContentOp::PutFile { id, parent, name, version } => {
+            ContentOp::PutFile {
+                id,
+                parent,
+                name,
+                version,
+            } => {
                 check_version(version).map_err(|e| Skip::Bad(e.to_string()))?;
                 match self.nodes.get(id) {
                     Some(n) => {
-                        if !matches!(n.kind, NodeKind::File(_)) || n.trashed || n.parent != parent.map(|p| p.0) || &n.name != name {
+                        if !matches!(n.kind, NodeKind::File(_))
+                            || n.trashed
+                            || n.parent != parent.map(|p| p.0)
+                            || &n.name != name
+                        {
                             return bad("a new version must keep the file's place and name");
                         }
                     }
                     None => {
-                        if check_name(name).is_err() || !parent_ok(parent) || !name_free(parent.map(|p| p.0), name, None) {
+                        if check_name(name).is_err()
+                            || !parent_ok(parent)
+                            || !name_free(parent.map(|p| p.0), name, None)
+                        {
                             return bad("bad file name or place");
                         }
                     }
                 }
             }
             ContentOp::Rename { id, name } => {
-                let Some(n) = self.nodes.get(id) else { return bad("no such item") };
+                let Some(n) = self.nodes.get(id) else {
+                    return bad("no such item");
+                };
                 if n.trashed || check_name(name).is_err() || !name_free(n.parent, name, Some(*id)) {
                     return bad("bad name");
                 }
             }
             ContentOp::Move { id, parent } => {
-                let Some(n) = self.nodes.get(id) else { return bad("no such item") };
-                if n.trashed || !parent_ok(parent) || !name_free(parent.map(|p| p.0), &n.name, Some(*id)) {
+                let Some(n) = self.nodes.get(id) else {
+                    return bad("no such item");
+                };
+                if n.trashed
+                    || !parent_ok(parent)
+                    || !name_free(parent.map(|p| p.0), &n.name, Some(*id))
+                {
                     return bad("cannot move there");
                 }
                 // No folder may move into itself or below itself.
@@ -751,7 +1019,9 @@ impl SpaceView {
                 }
             }
             ContentOp::Restore { id } => {
-                let Some(n) = self.nodes.get(id) else { return bad("no such item") };
+                let Some(n) = self.nodes.get(id) else {
+                    return bad("no such item");
+                };
                 if !n.trashed || !name_free(n.parent, &n.name, Some(*id)) {
                     return bad("cannot restore");
                 }
@@ -769,14 +1039,20 @@ impl SpaceView {
     fn commit(&mut self, account: &Account, h: &EntryHeader, op: Op) {
         let (seq, author) = (h.seq, h.author);
         match op {
-            Op::Create { name, owner, personal } => {
+            Op::Create {
+                name,
+                owner,
+                personal,
+            } => {
                 self.name = name;
                 self.personal = personal;
-                self.identities.insert(owner.identity.sign_pk, owner.clone());
+                self.identities
+                    .insert(owner.identity.sign_pk, owner.clone());
                 self.members = vec![(owner.identity, Role::Owner)];
             }
             Op::AddMember { member, role, .. } => {
-                self.identities.insert(member.identity.sign_pk, member.clone());
+                self.identities
+                    .insert(member.identity.sign_pk, member.clone());
                 self.members.push((member.identity, role));
             }
             Op::SetRole { member, role } => {
@@ -812,10 +1088,20 @@ impl SpaceView {
         };
         match c {
             ContentOp::NewFolder { id, parent, name } => {
-                self.nodes.insert(id, mk(id, parent, name, NodeKind::Folder));
+                self.nodes
+                    .insert(id, mk(id, parent, name, NodeKind::Folder));
             }
-            ContentOp::PutFile { id, parent, name, version } => {
-                let v = VersionInfo { version, author: by, seq };
+            ContentOp::PutFile {
+                id,
+                parent,
+                name,
+                version,
+            } => {
+                let v = VersionInfo {
+                    version,
+                    author: by,
+                    seq,
+                };
                 if let Some(n) = self.nodes.get_mut(&id) {
                     if let NodeKind::File(vs) = &mut n.kind {
                         vs.push(v);
@@ -823,14 +1109,22 @@ impl SpaceView {
                     n.changed_by = by;
                     n.changed_seq = seq;
                 } else {
-                    self.nodes.insert(id, mk(id, parent, name, NodeKind::File(vec![v])));
+                    self.nodes
+                        .insert(id, mk(id, parent, name, NodeKind::File(vec![v])));
                 }
             }
             ContentOp::Rename { id, name } => self.touch(&id, seq, by, |n| n.name = name),
-            ContentOp::Move { id, parent } => self.touch(&id, seq, by, |n| n.parent = parent.map(|p| p.0)),
+            ContentOp::Move { id, parent } => {
+                self.touch(&id, seq, by, |n| n.parent = parent.map(|p| p.0))
+            }
             ContentOp::Trash { id } => self.touch(&id, seq, by, |n| n.trashed = true),
             ContentOp::Restore { id } => {
-                let parent_hidden = self.nodes.get(&id).and_then(|n| n.parent).map(|p| self.is_hidden(&p)).unwrap_or(false);
+                let parent_hidden = self
+                    .nodes
+                    .get(&id)
+                    .and_then(|n| n.parent)
+                    .map(|p| self.is_hidden(&p))
+                    .unwrap_or(false);
                 self.touch(&id, seq, by, |n| {
                     n.trashed = false;
                     if parent_hidden {
@@ -843,7 +1137,12 @@ impl SpaceView {
                 let mut i = 0;
                 while i < doomed.len() {
                     let d = doomed[i];
-                    doomed.extend(self.nodes.values().filter(|n| n.parent == Some(d)).map(|n| n.id));
+                    doomed.extend(
+                        self.nodes
+                            .values()
+                            .filter(|n| n.parent == Some(d))
+                            .map(|n| n.id),
+                    );
                     i += 1;
                 }
                 for d in doomed {
@@ -888,7 +1187,10 @@ pub fn check_version(v: &FileVersion) -> Result<(), Error> {
     if total != v.size {
         return Err(Error::Invalid("chunk sizes do not add up to the file size"));
     }
-    if v.chunks.iter().any(|c| c.size as usize > crate::content::CHUNK_SIZE || c.size == 0) {
+    if v.chunks
+        .iter()
+        .any(|c| c.size as usize > crate::content::CHUNK_SIZE || c.size == 0)
+    {
         return Err(Error::Invalid("bad chunk size"));
     }
     if v.mime.len() > 255 || !v.mime.bytes().all(|b| b.is_ascii_graphic()) {
