@@ -259,10 +259,7 @@ fn with_cookie(state: &AppState, token: &[u8; 32], info: api::SessionInfo) -> Re
 // Sign-in
 // ---------------------------------------------------------------------------
 
-pub async fn login_start(State(state): State<AppState>, ip: ClientIp, Pc(req): Pc<api::LoginStart>) -> ApiResult<Pc<api::LoginStartResponse>> {
-    check(&state.limits.auth_per_ip, &rate_key(ip.0))?;
-    // Reject malformed names without touching the per-user bucket table.
-    identity::check_username(&req.username).map_err(|_| ApiError::BadRequest("username"))?;
+async fn opaque_login_start(state: &AppState, req: &api::LoginStart, purpose: &str, session: Option<Uuid>) -> ApiResult<api::LoginStartResponse> {
     check(&state.limits.auth_per_user, &req.username)?;
     state.limits.failures.check(&req.username)?;
     let row: Option<(i64, Vec<u8>)> = sqlx::query_as("SELECT id, opaque_file FROM accounts WHERE username = $1 AND NOT disabled")
@@ -275,46 +272,86 @@ pub async fn login_start(State(state): State<AppState>, ip: ClientIp, Pc(req): P
         None => (None, None),
     };
     let msg = CredentialRequest::<Suite>::deserialize(&req.credential_request).map_err(opaque_err)?;
-    let params = ServerLoginParameters { context: Some(cauth::CONTEXT), identifiers: cauth::identifiers(&req.username, server_id(&state)) };
+    let params = ServerLoginParameters { context: Some(cauth::CONTEXT), identifiers: cauth::identifiers(&req.username, server_id(state)) };
     let r = ServerLogin::start(&mut cauth::rng(), &state.keys.opaque, file, msg, req.username.as_bytes(), params).map_err(opaque_err)?;
     let login_id = crypto::random::<16>();
     let expires = OffsetDateTime::now_utc() + time::Duration::seconds(limits::LOGIN_ATTEMPT_TTL_SECS);
-    sqlx::query("INSERT INTO login_attempts (id, username, account_id, state, expires_at) VALUES ($1,$2,$3,$4,$5)")
+    sqlx::query("INSERT INTO login_attempts (id, username, account_id, state, purpose, session_id, expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7)")
         .bind(&login_id[..])
         .bind(&req.username)
         .bind(account_id)
         .bind(r.state.serialize().to_vec())
+        .bind(purpose)
+        .bind(session)
         .bind(expires)
         .execute(&state.db)
         .await?;
-    Ok(Pc(api::LoginStartResponse { login_id, credential_response: r.message.serialize().to_vec() }))
+    Ok(api::LoginStartResponse { login_id, credential_response: r.message.serialize().to_vec() })
+}
+
+/// Finishes an OPAQUE login. Returns the account id if the password was right.
+/// The attempt is deleted whatever happens (single use).
+async fn opaque_login_finish(state: &AppState, ip: &ClientIp, req: &api::LoginFinish, purpose: &str, session: Option<Uuid>) -> ApiResult<i64> {
+    let row: Option<(String, Option<i64>, Vec<u8>, String, Option<Uuid>)> = sqlx::query_as(
+        "DELETE FROM login_attempts WHERE id = $1 AND expires_at > now() RETURNING username, account_id, state, purpose, session_id",
+    )
+    .bind(&req.login_id[..])
+    .fetch_optional(&state.db)
+    .await?;
+    let Some((username, account_id, st, p, sess)) = row else { return Err(ApiError::Unauthorized) };
+    if p != purpose || sess != session {
+        return Err(ApiError::Unauthorized);
+    }
+    let server_login = ServerLogin::<Suite>::deserialize(&st).map_err(|e| ApiError::Internal(anyhow::anyhow!("login state: {e:?}")))?;
+    let fin = CredentialFinalization::<Suite>::deserialize(&req.credential_finalization).map_err(|_| ApiError::Unauthorized)?;
+    let params = ServerLoginParameters { context: Some(cauth::CONTEXT), identifiers: cauth::identifiers(&username, server_id(state)) };
+    let ok = server_login.finish(fin, params).is_ok();
+    let Some(account_id) = account_id.filter(|_| ok) else {
+        state.limits.failures.failed(&username);
+        audit(&state.db, account_id, if purpose == "reauth" { "reauth_failed" } else { "login_failed" }, ip, "").await;
+        return Err(ApiError::Unauthorized);
+    };
+    state.limits.failures.succeeded(&username);
+    Ok(account_id)
+}
+
+pub async fn login_start(State(state): State<AppState>, ip: ClientIp, Pc(req): Pc<api::LoginStart>) -> ApiResult<Pc<api::LoginStartResponse>> {
+    check(&state.limits.auth_per_ip, &rate_key(ip.0))?;
+    // Reject malformed names without touching the per-user bucket table.
+    identity::check_username(&req.username).map_err(|_| ApiError::BadRequest("username"))?;
+    Ok(Pc(opaque_login_start(&state, &req, "login", None).await?))
 }
 
 pub async fn login_finish(State(state): State<AppState>, ip: ClientIp, headers: HeaderMap, Pc(req): Pc<api::LoginFinish>) -> ApiResult<Response> {
     check(&state.limits.auth_per_ip, &rate_key(ip.0))?;
-    // Single use: the attempt is deleted whatever happens next.
-    let row: Option<(String, Option<i64>, Vec<u8>)> =
-        sqlx::query_as("DELETE FROM login_attempts WHERE id = $1 AND expires_at > now() RETURNING username, account_id, state")
-            .bind(&req.login_id[..])
-            .fetch_optional(&state.db)
-            .await?;
-    let Some((username, account_id, st)) = row else { return Err(ApiError::Unauthorized) };
-    let server_login = ServerLogin::<Suite>::deserialize(&st).map_err(|e| ApiError::Internal(anyhow::anyhow!("login state: {e:?}")))?;
-    let fin = CredentialFinalization::<Suite>::deserialize(&req.credential_finalization).map_err(|_| ApiError::Unauthorized)?;
-    let params = ServerLoginParameters { context: Some(cauth::CONTEXT), identifiers: cauth::identifiers(&username, server_id(&state)) };
-    let ok = server_login.finish(fin, params).is_ok();
-    let Some(account_id) = account_id.filter(|_| ok) else {
-        state.limits.failures.failed(&username);
-        audit(&state.db, account_id, "login_failed", &ip, "").await;
-        return Err(ApiError::Unauthorized);
-    };
-    state.limits.failures.succeeded(&username);
+    let account_id = opaque_login_finish(&state, &ip, &req, "login", None).await?;
     let mut tx = state.db.begin().await?;
     let ns = session::create(&state, &mut tx, account_id, &user_agent(&headers), &ip.0.to_string()).await?;
     audit(&mut *tx, Some(account_id), "login", &ip, "").await;
     let info = session_info(&mut tx, &state, account_id, ns.id, ns.unlock_secret).await?;
     tx.commit().await?;
     Ok(with_cookie(&state, &ns.token, info))
+}
+
+/// POST /reauth/start: the signed-in person types their password again
+/// (before a password change), so a stolen cookie alone isn't enough.
+pub async fn reauth_start(State(state): State<AppState>, s: Session, ip: ClientIp, Pc(req): Pc<api::LoginStart>) -> ApiResult<Pc<api::LoginStartResponse>> {
+    check(&state.limits.auth_per_ip, &rate_key(ip.0))?;
+    if req.username != s.username {
+        return Err(ApiError::Forbidden);
+    }
+    Ok(Pc(opaque_login_start(&state, &req, "reauth", Some(s.id)).await?))
+}
+
+/// POST /reauth/finish: on the right password, a single-use challenge for
+/// /password/start and /password/finish, bound to this session.
+pub async fn reauth_finish(State(state): State<AppState>, s: Session, ip: ClientIp, Pc(req): Pc<api::LoginFinish>) -> ApiResult<Pc<api::Challenge>> {
+    check(&state.limits.auth_per_ip, &rate_key(ip.0))?;
+    let account_id = opaque_login_finish(&state, &ip, &req, "reauth", Some(s.id)).await?;
+    if account_id != s.account_id {
+        return Err(ApiError::Forbidden);
+    }
+    Ok(Pc(api::Challenge { challenge: new_challenge(&state, "password", s.account_id, Some(s.id)).await? }))
 }
 
 async fn session_info(
@@ -430,11 +467,6 @@ async fn find_challenge(db: impl sqlx::PgExecutor<'_>, c: &[u8; 32], purpose: &s
     };
     let row: Option<(Option<Uuid>,)> = sqlx::query_as(sql).bind(&c[..]).bind(purpose).bind(account_id).fetch_optional(db).await?;
     row.map(|(s,)| s).ok_or(ApiError::Forbidden)
-}
-
-pub async fn password_challenge(State(state): State<AppState>, s: Session) -> ApiResult<Pc<api::Challenge>> {
-    check(&state.limits.auth_per_user, &s.username)?;
-    Ok(Pc(api::Challenge { challenge: new_challenge(&state, "password", s.account_id, Some(s.id)).await? }))
 }
 
 pub async fn password_start(State(state): State<AppState>, s: Session, Pc(req): Pc<api::PasswordStart>) -> ApiResult<Pc<api::OpaqueResponse>> {

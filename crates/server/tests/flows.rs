@@ -7,7 +7,9 @@ use common::{TestServer, now};
 use sealstone_core::client::{ClientError, Session};
 use sealstone_core::space::Role;
 
-const PW: &str = "a long enough password";
+const PW: &str = "copper lantern quietly orbits 77";
+const PW2: &str = "violet harbor dances under 9 moons";
+const PW3: &str = "seven pebbles whisper to the glacier";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn full_flow_two_people() {
@@ -53,7 +55,7 @@ async fn full_flow_two_people() {
     assert!(sara.space(&fin).unwrap().nodes.contains_key(&folder));
 
     // An editor can't add members.
-    assert!(matches!(ali.share(&ali_dev, &fin, "sara", Role::Viewer).await, Err(ClientError::NotAllowed(_))));
+    assert!(matches!(ali.share(&ali_dev, &fin, "sara", Role::Viewer).await, Err(ClientError::NotAllowed { .. })));
 
     sara.remove_member(&sara_dev, &fin, "ali").await.unwrap();
     let after = sara.upload(&sara_dev, &fin, None, "after.txt", "text/plain", 1, b"secret").await.unwrap();
@@ -83,15 +85,17 @@ async fn reload_password_change_and_recovery() {
     assert!(matches!(Session::login(&srv.device(), cfg.clone(), "nobody", PW).await, Err(ClientError::WrongPassword)));
 
     let mut s = s;
-    s.change_password(&d, "a different long password", false).await.unwrap();
+    assert!(matches!(s.change_password(&d, PW, "password123456", false).await, Err(ClientError::NotAllowed { code: "password_weak", .. })));
+    assert!(matches!(s.change_password(&d, "wrong current password", PW2, false).await, Err(ClientError::WrongPassword)));
+    s.change_password(&d, PW, PW2, false).await.unwrap();
     assert!(Session::login(&srv.device(), cfg.clone(), "sara", PW).await.is_err());
-    Session::login(&srv.device(), cfg.clone(), "sara", "a different long password").await.unwrap();
+    Session::login(&srv.device(), cfg.clone(), "sara", PW2).await.unwrap();
     // The other session (d2) was signed out by the change.
     assert!(Session::resume(&d2, cfg.clone(), &_other.local_unlock()).await.is_err());
 
     let d3 = srv.device();
-    let r = Session::recover(&d3, cfg.clone(), "sara", &code, "recovered password 123").await.unwrap();
+    let r = Session::recover(&d3, cfg.clone(), "sara", &code, PW3).await.unwrap();
     assert_ne!(r.recovery_code.display(), code);
-    Session::login(&srv.device(), cfg.clone(), "sara", "recovered password 123").await.unwrap();
-    assert!(Session::recover(&srv.device(), cfg.clone(), "sara", &code, "another password 1234").await.is_err());
+    Session::login(&srv.device(), cfg.clone(), "sara", PW3).await.unwrap();
+    assert!(Session::recover(&srv.device(), cfg.clone(), "sara", &code, PW2).await.is_err());
 }

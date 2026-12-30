@@ -39,6 +39,9 @@ CREATE TABLE login_attempts (
     -- NULL when the username is unknown (the server still answers, with a fake record).
     account_id  BIGINT REFERENCES accounts(id) ON DELETE CASCADE,
     state       BYTEA NOT NULL,
+    -- 'reauth': a signed-in user re-entering the password (before a password change).
+    purpose     TEXT NOT NULL CHECK (purpose IN ('login', 'reauth')),
+    session_id  UUID,
     expires_at  TIMESTAMPTZ NOT NULL
 );
 CREATE INDEX login_attempts_expires ON login_attempts (expires_at);
