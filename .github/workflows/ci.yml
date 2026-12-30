@@ -125,7 +125,12 @@ jobs:
           curl -sSL "https://codeload.github.com/verus-lang/verus/tar.gz/${{ steps.rev.outputs.rev }}" | tar xz --strip-components=1
           git init -q && git add -A >/dev/null && git -c user.name=ci -c user.email=ci@localhost commit -qm snapshot
           pip install z3-solver==4.16.0.0
-          cp "$(python -c 'import z3,os;print(os.path.join(os.path.dirname(z3.__file__),"bin","z3"))')" source/z3
+          # The wheel puts the z3 binary in the environment's scripts dir
+          # (older wheels: inside the package). Take whichever exists.
+          Z3=$(command -v z3 || python -c 'import z3,os;print(os.path.join(os.path.dirname(z3.__file__),"bin","z3"))')
+          test -x "$Z3"
+          cp "$Z3" source/z3
+          source/z3 --version
           cd source
           cargo install cargo-make --locked
           cargo make build
