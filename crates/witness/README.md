@@ -1,0 +1,122 @@
+# sealstone-witness
+
+A small, standalone **transparency log witness**. It lets someone other than
+the Sealstone server operator (a customer, an auditor, a university, another
+company) vouch that the server shows everyone the same history.
+
+It implements the open [C2SP tlog-witness] protocol, so it can witness any
+C2SP log, and any C2SP witness (for example [litewitness]) can witness a
+Sealstone server.
+
+[C2SP tlog-witness]: https://c2sp.org/tlog-witness
+[litewitness]: https://github.com/FiloSottile/torchwood/tree/main/cmd/litewitness
+
+## What it promises
+
+For each log it follows, the witness remembers the last checkpoint (tree
+size and root hash) it cosigned. It cosigns a new checkpoint only if the log
+proves, with an RFC 9162 consistency proof, that the new tree contains the
+old one unchanged. So an honest witness **never cosigns two different
+histories of the same log**.
+
+Devices accept a history only with cosignatures from a quorum of witnesses
+(for example 3 of 5). To show two people different histories, the server
+would need a quorum for each, so at least one witness would have to cosign
+both. That's what this program refuses to do.
+
+How sure that is:
+
+* The decision rule (`crates/witness-rules`) is **machine-checked with
+  Verus**: for every possible stored state and request, it follows the
+  tlog-witness rules, timestamps never go back, and the cosigned trees always
+  form one chain of prefixes. Run `scripts/verify-witness-proofs.sh`
+  (17 verified; 6 planted bugs must each be caught).
+* It assumes the consistency proof check is sound, which holds unless
+  someone breaks SHA-256 (the same assumption Certificate Transparency
+  makes). That check is tested against RFC vectors and Go's reference code.
+* It is tested against Go's reference implementations in both directions
+  (`interop/run.sh`), fuzzed, and covered by one test per protocol rule.
+* Cosignatures are Ed25519 and, if you configure it (recommended), also
+  **ML-DSA-44** (post-quantum, FIPS 204).
+
+What it does *not* do: it can't stop the server from refusing or delaying
+service, and it can't help if a quorum of witnesses collude with the server.
+Choose witnesses that are unlikely to cheat together.
+
+## Running one
+
+Build (Linux):
+
+```sh
+cargo build --release -p sealstone-witness
+# or: docker build -f crates/witness/deploy/Dockerfile -t sealstone-witness .
+```
+
+1. **Make keys.** Pick a name you control, like
+   `witness.example.org/sealstone`.
+
+   ```sh
+   sealstone-witness keygen --name witness.example.org/sealstone \
+     --key /var/lib/sealstone-witness/ed25519.key \
+     --mldsa-key /var/lib/sealstone-witness/mldsa44.key
+   ```
+
+   It prints two verifier keys (vkeys). Send both, and your HTTPS URL, to the
+   log operator. They are public. The key files are secret (mode 0600) and
+   belong with this machine's state database: if either is lost, start over
+   with new keys (see below).
+
+2. **Configure.** Copy `deploy/witness.example.toml` to
+   `/etc/sealstone-witness/witness.toml`. Add one `[[log]]` block per log,
+   with the origin and log key **you got from the operator over a channel you
+   trust**.
+
+3. **Create the state database, once:**
+
+   ```sh
+   sealstone-witness init --config /etc/sealstone-witness/witness.toml
+   ```
+
+4. **Run it** with `deploy/sealstone-witness.service` (systemd, sandboxed)
+   or the container, and put a TLS reverse proxy (Caddy, nginx) in front of
+   `127.0.0.1:7380`.
+
+`GET /` shows the witness's keys and logs.
+
+## The one rule: never roll the state back
+
+The database `state.db` is what makes the witness honest. If it went back
+in time (a restored backup or VM snapshot), the witness could cosign a fork
+without knowing it. So:
+
+* Don't restore `state.db` from a backup, and don't snapshot-and-revert the
+  machine.
+* The program refuses to start if the database is missing, and refuses
+  `init` over an existing one. Database triggers block shrinking or
+  deleting state.
+* If you lose `state.db`: **generate new keys**, start a fresh database,
+  and tell the log operators to replace your old keys. Never reuse the old
+  keys with a new database.
+
+Removing a log from the config doesn't forget it: if you add it back, the
+witness continues from where it was.
+
+## For auditors and monitors
+
+* `GET <prefix>/<hex SHA-256 of the origin>/checkpoint` serves the latest
+  checkpoint this witness cosigned, with the log's signature and ours
+  (c2sp.org/tlog-witness monitoring endpoint). Comparing these across
+  witnesses catches a split view.
+* `sealstone-witness history --config ... --origin ...` lists every
+  cosignature ever made for a log (it's append-only).
+* Validly signed but inconsistent checkpoints are kept in the `evidence`
+  table of `state.db` (up to 10,000). One of those is proof that the log
+  misbehaved: keep it and tell the operator and its customers.
+
+## For the log operator
+
+Put each witness in the devices' trust policy with all of its keys (one
+Ed25519 key, plus an ML-DSA-44 key if it has one; devices then need both).
+Suggested starting point: 5 witnesses, quorum 3, and at least 3 of the 5 run
+by parties independent of you (the customer, an auditor, a public witness).
+If you run all of the witnesses yourself, they prove little.

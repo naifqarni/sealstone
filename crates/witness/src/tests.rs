@@ -444,3 +444,52 @@ fn concurrent_requests_never_roll_back() {
         assert!(pair[1].0 >= pair[0].0, "history went back: {:?}", h);
     }
 }
+
+mod fuzz {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 400, .. ProptestConfig::default() })]
+
+        /// Random byte edits to an honest request: the witness never panics,
+        /// and whenever it cosigns, what it stored is the honest tree (a
+        /// mutation can't make it cosign anything else).
+        #[test]
+        fn mutated_requests_never_cosign_anything_dishonest(
+            edits in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>(), 0u8..3), 1..6),
+            old in 0usize..6, new in 6usize..30,
+        ) {
+            let t = setup();
+            let l = leaves(40);
+            if old > 0 {
+                prop_assert_eq!(t.w.add_checkpoint(&req(0, old, &l, &note(&t.log, old, &l)), 1).status, 200);
+            }
+            let mut body = req(old, new, &l, &note(&t.log, new, &l));
+            for (idx, byte, op) in edits {
+                let i = idx.index(body.len());
+                match op {
+                    0 => body[i] = byte,
+                    1 => { body.insert(i, byte); }
+                    _ => { body.remove(i); }
+                }
+            }
+            let r = t.w.add_checkpoint(&body, 2);
+            prop_assert!([200, 400, 403, 404, 409, 413, 422].contains(&r.status), "status {}", r.status);
+            if r.status == 200 {
+                let h = hex::encode(sha256(ORIGIN.as_bytes()));
+                let stored = t.w.get_checkpoint(&h);
+                let n = SignedNote::parse(std::str::from_utf8(&stored.body).unwrap()).unwrap();
+                let cp = Checkpoint::parse_body(&n.text).unwrap();
+                prop_assert_eq!(cp.root, root(&l[..cp.size as usize]), "cosigned a tree that isn't the honest one");
+            }
+        }
+
+        /// Arbitrary bytes never panic or cosign.
+        #[test]
+        fn garbage_never_cosigns(body in proptest::collection::vec(any::<u8>(), 0..600)) {
+            let t = setup();
+            prop_assert_ne!(t.w.add_checkpoint(&body, 1).status, 200);
+        }
+    }
+}
