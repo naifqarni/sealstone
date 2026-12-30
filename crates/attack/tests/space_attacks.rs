@@ -122,7 +122,6 @@ fn assert_space_still_works(owner: &Account, others: &[&Account], log: &mut Log)
 /// commitment. Every device treats it as "I no longer have the key", ends
 /// its own access to the space, and ignores every later entry.
 #[test]
-#[ignore = "open finding SEAL-13: any member can end every member's access to a space"]
 fn viewer_bad_key_commit_ends_everyones_access() {
     let (owner, bob, vera, mut log) = setup();
     let epoch = log.view(&owner).epoch;
@@ -132,7 +131,6 @@ fn viewer_bad_key_commit_ends_everyones_access() {
 
 /// Same, with a fake next epoch: no device has a key for epoch + 1.
 #[test]
-#[ignore = "open finding SEAL-13: any member can end every member's access to a space"]
 fn viewer_fake_next_epoch_ends_everyones_access() {
     let (owner, bob, vera, mut log) = setup();
     let epoch = log.view(&owner).epoch;
@@ -145,7 +143,6 @@ fn viewer_fake_next_epoch_ends_everyones_access() {
 /// but devices have already stored the editor's key as the verified key for
 /// epoch + 1, so the owner's real rotation later looks like "no key".
 #[test]
-#[ignore = "open finding SEAL-13: any member can end every member's access to a space"]
 fn editor_poisons_next_epoch_key() {
     let (owner, bob, vera, mut log) = setup();
     let v = log.view(&owner);
@@ -218,7 +215,7 @@ fn viewer_content_is_skipped_not_fatal() {
 
 /// Names that look like something else in the file list.
 #[test]
-#[ignore = "open finding SEAL-14: names may contain bidi controls and invisible characters"]
+#[ignore = "open finding SEAL-14: line/paragraph separators and non-NFC names still accepted"]
 fn file_names_reject_bidi_and_invisible_characters() {
     for name in [
         "invoice\u{202E}fdp.exe",

@@ -180,7 +180,6 @@ proptest! {
 /// `skip(s) -> s'` that advances `next_seq`, or the design must say a
 /// rejected entry stops the space.
 #[test]
-#[ignore = "open finding SEAL-02: no proven skip transition; one rejected entry blocks every later one"]
 fn rejected_entry_is_skipped_and_later_entries_apply() {
     let s0 = genesis(&Step {
         seq: 0,
@@ -213,9 +212,20 @@ fn rejected_entry_is_skipped_and_later_entries_apply() {
         ),
         Err(Reject::NotWriter)
     );
+    let (s2, why) = sealstone_policy::apply_or_skip(
+        &s1,
+        &Step {
+            seq: 2,
+            author: 2,
+            action: Action::Content { epoch: 0 },
+        },
+    )
+    .unwrap();
+    assert_eq!(why, Some(Reject::NotWriter));
+    assert_eq!((&s2.members, s2.epoch), (&s1.members, s1.epoch));
     // seq 3: the owner writes content. Under "skip" semantics this applies.
     let r = apply(
-        &s1,
+        &s2,
         &Step {
             seq: 3,
             author: 1,

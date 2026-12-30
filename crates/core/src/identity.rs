@@ -60,6 +60,7 @@ impl IdentityRecord {
         if self.identity.kem_pk.len() != KEM_PK_LEN {
             return Err(Error::BadKey);
         }
+        crypto::check_sign_pk(&self.identity.sign_pk)?;
         crypto::verify(&self.identity.sign_pk, ID_SIG_LABEL, &fixed::encode(&self.identity), &self.sig)
     }
 

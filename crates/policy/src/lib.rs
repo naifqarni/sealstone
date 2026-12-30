@@ -367,14 +367,16 @@ pub fn apply(s: &SpaceState, step: &Step) -> (r: Result<SpaceState, Reject>)
                         &&& t.epoch == s.epoch
                     },
                     Action::SetRole { member, role } => {
-                        &&& has_id(s.members@, member)
-                        &&& role_of(t.members@, member, role)
-                        &&& t.members@.len() == s.members@.len()
+                        // Exactly that member's role changes; everyone else is untouched.
+                        &&& exists|i: int| 0 <= i < s.members@.len() && s.members@[i].id == member
+                            && t.members@ == s.members@.update(i, Member { id: member, role })
                         &&& t.epoch == s.epoch
                     },
                     Action::RemoveMember { member, new_epoch, recipients } => {
                         &&& member != step.author
-                        &&& has_id(s.members@, member)
+                        // Exactly that member leaves; everyone else is untouched.
+                        &&& exists|i: int| 0 <= i < s.members@.len() && s.members@[i].id == member
+                            && t.members@ == s.members@.remove(i)
                         &&& !has_id(t.members@, member)
                         &&& t.members@.len() + 1 == s.members@.len()
                         &&& (forall|id: u64| id != member ==> (has_id(t.members@, id) <==> has_id(s.members@, id)))
@@ -486,6 +488,7 @@ pub fn apply(s: &SpaceState, step: &Step) -> (r: Result<SpaceState, Reject>)
                 let old = s.members@;
                 let new = t.members@;
                 assert(new == old.update(m as int, Member { id: *member, role: *role }));
+                assert(old[m as int].id == *member);
                 assert(unique_ids(new)) by {
                     assert forall|i: int, j: int| 0 <= i < new.len() && 0 <= j < new.len() && i != j implies new[i].id != new[j].id by {
                         assert(new[i].id == old[i].id);
@@ -531,6 +534,7 @@ pub fn apply(s: &SpaceState, step: &Step) -> (r: Result<SpaceState, Reject>)
                 let old = s.members@;
                 let new = members@;
                 assert(new =~= old.remove(m as int));
+                assert(old[m as int].id == *member);
                 assert(unique_ids(new)) by {
                     assert forall|i: int, j: int| 0 <= i < new.len() && 0 <= j < new.len() && i != j implies new[i].id != new[j].id by {
                         let oi = if i < m { i } else { i + 1 };
@@ -611,6 +615,45 @@ pub fn apply(s: &SpaceState, step: &Step) -> (r: Result<SpaceState, Reject>)
             }
             let members = clone_members(&s.members);
             Ok(SpaceState { members, epoch: s.epoch, next_seq })
+        },
+    }
+}
+
+/// What happens to an entry the rules refuse: its number is used up and
+/// nothing else changes. Every device does the same, so all agree.
+pub fn skip(s: &SpaceState) -> (r: Result<SpaceState, Reject>)
+    requires
+        wf(*s),
+    ensures
+        match r {
+            Ok(t) => wf(t) && t.members@ == s.members@ && t.epoch == s.epoch && t.next_seq == s.next_seq + 1,
+            Err(_) => true,
+        },
+{
+    if s.next_seq == u64::MAX {
+        return Err(Reject::Overflow);
+    }
+    let members = clone_members(&s.members);
+    Ok(SpaceState { members, epoch: s.epoch, next_seq: s.next_seq + 1 })
+}
+
+/// Applies an entry, or skips it if the rules refuse it. Never fails on a
+/// member's bad entry; only on running out of sequence numbers.
+pub fn apply_or_skip(s: &SpaceState, step: &Step) -> (r: Result<(SpaceState, Option<Reject>), Reject>)
+    requires
+        wf(*s),
+    ensures
+        match r {
+            Ok((t, None)) => wf(t) && t.next_seq == s.next_seq + 1,
+            Ok((t, Some(_))) => wf(t) && t.members@ == s.members@ && t.epoch == s.epoch && t.next_seq == s.next_seq + 1,
+            Err(_) => true,
+        },
+{
+    match apply(s, step) {
+        Ok(t) => Ok((t, None)),
+        Err(e) => match skip(s) {
+            Ok(t) => Ok((t, Some(e))),
+            Err(o) => Err(o),
         },
     }
 }

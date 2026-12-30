@@ -36,7 +36,6 @@ fn ed25519_rejects_malleated_s() {
 /// every message under a lax verifier. A server could publish such a key
 /// for an account and "sign" anything.
 #[test]
-#[ignore = "open finding SEAL-06: small-order Ed25519 public keys are accepted"]
 fn ed25519_rejects_small_order_key_universal_forgery() {
     let mut pk = [0u8; 32];
     pk[0] = 1; // encoding of the neutral element
@@ -58,7 +57,6 @@ fn ed25519_rejects_small_order_key_universal_forgery() {
 /// whose signing key is the neutral element "verifies", and so does every
 /// entry anyone writes in its name.
 #[test]
-#[ignore = "open finding SEAL-06: small-order Ed25519 public keys are accepted"]
 fn identity_record_with_small_order_key_is_rejected() {
     use sealstone_core::identity::{IdentityRecord, PublicIdentity};
     let mut pk = [0u8; 32];

@@ -43,23 +43,23 @@ impl opaque_ke::ksf::Ksf for HardenedArgon2 {
 }
 
 /// Fast KSF for tests only (never compiled into a release build of the client).
-#[cfg(any(test, feature = "test-fast-ksf"))]
+#[cfg(any(test, feature = "insecure-test-fast-ksf"))]
 pub struct TestSuite;
-#[cfg(any(test, feature = "test-fast-ksf"))]
+#[cfg(any(test, feature = "insecure-test-fast-ksf"))]
 impl CipherSuite for TestSuite {
     type OprfCs = opaque_ke::Ristretto255;
     type KeyExchange = opaque_ke::TripleDh<opaque_ke::Ristretto255, sha2_010::Sha512>;
     type Ksf = opaque_ke::ksf::Identity;
 }
 
-/// The suite clients and servers actually run. With the `test-fast-ksf`
+/// The suite clients and servers actually run. With the `insecure-test-fast-ksf`
 /// feature (tests only) Argon2 is skipped; release builds refuse that.
-#[cfg(not(feature = "test-fast-ksf"))]
+#[cfg(not(feature = "insecure-test-fast-ksf"))]
 pub type ActiveSuite = Suite;
-#[cfg(feature = "test-fast-ksf")]
+#[cfg(feature = "insecure-test-fast-ksf")]
 pub type ActiveSuite = TestSuite;
-#[cfg(all(feature = "test-fast-ksf", not(debug_assertions)))]
-compile_error!("the test-fast-ksf feature disables password hardening and must never be used in a release build");
+#[cfg(all(feature = "insecure-test-fast-ksf", not(debug_assertions)))]
+compile_error!("the insecure-test-fast-ksf feature disables password hardening and must never be used in a release build");
 
 /// The OPAQUE context string; binds sign-ins to this product and version.
 pub const CONTEXT: &[u8] = b"sealstone/v1/opaque";

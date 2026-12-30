@@ -15,19 +15,19 @@ Review 2: core at `b31d840` (space logs, content, accounts, API types, Verus bui
 | ID | Severity | Owner | Status | Title |
 |---|---|---|---|---|
 | SEAL-01 | High | core | open | No proof of a space's latest head or of a username's only identity (global log has no verifiable map) |
-| SEAL-02 | High | core | partly fixed in `908568c` | "Skip a rejected entry" is not in the proven policy; decryption-dependent skips let devices disagree |
-| SEAL-03 | Medium | core | open | Verus `ensures` for SetRole and RemoveMember don't pin the other members |
+| SEAL-02 | High | core | fixed in `52477c6` (proven `skip`/`apply_or_skip`) | "Skip a rejected entry" is not in the proven policy; decryption-dependent skips let devices disagree |
+| SEAL-03 | Medium | core | fixed in `52477c6`; re-check with mutation pending | Verus `ensures` for SetRole and RemoveMember don't pin the other members |
 | SEAL-04 | Medium | core | fixed in `ceb4bda` | `witnessed_at` takes one witness's timestamp: one colluding witness hides a freeze |
-| SEAL-05 | High | core | open | One account key, unlocked only by a password the server can attack offline; no rotation or device revocation |
-| SEAL-06 | Medium | core | open | Small-order Ed25519 public keys accepted (anyone can sign as such a key) |
+| SEAL-05 | High | core | partly: password strength in `52477c6`; passkey/device keys/rotation is an open design item | One account key, unlocked only by a password the server can attack offline; no rotation or device revocation |
+| SEAL-06 | Medium | core | fixed in `52477c6` | Small-order Ed25519 public keys accepted (anyone can sign as such a key) |
 | SEAL-07 | Medium | server | open | Server ACL changes come from client claims; any member could make the server re-admit a removed member |
 | SEAL-08 | Medium | core | fixed in `908568c` (key_commit, wrap context) | Proofs cover recipient ids, not the wraps: members can be given different epoch keys |
 | SEAL-09 | Low | core | fixed in `908568c` (body_aad) | Entry body AAD not specified |
 | SEAL-10 | High (known) | web + core | open | The web bundle is served by the untrusted server |
-| SEAL-11 | Low | core | open | `test-fast-ksf` feature makes a no-cost password suite available outside tests |
+| SEAL-11 | Low | core | fixed in `52477c6` (renamed, compile_error in release) | `test-fast-ksf` feature makes a no-cost password suite available outside tests |
 | SEAL-12 | Low | web | open | Session unlock key kept in `sessionStorage` |
-| SEAL-13 | High | core | open | Any member, even a viewer, can end every member's access to a space (and poison the next epoch key) |
-| SEAL-14 | Low | core | open | File and space names may contain bidi controls and invisible characters |
+| SEAL-13 | High | core | fixed in `52477c6` (all three variants pass) | Any member, even a viewer, can end every member's access to a space (and poison the next epoch key) |
+| SEAL-14 | Low | core | partly fixed in `52477c6`: U+2028/2029 and non-NFC names still accepted | File and space names may contain bidi controls and invisible characters |
 | SEAL-16 | Low | core | open | One future-dated cosignature (from a single witness) rejects the whole checkpoint |
 | SEAL-15 | Medium | web | open | `AddMember.log_index` is not checked by the core; the app must check the identity's inclusion (and, with SEAL-01, that it is the only one) |
 
