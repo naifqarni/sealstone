@@ -20,8 +20,11 @@ pub struct Limiters {
     pub per_ip: DefaultKeyedRateLimiter<IpAddr>,
     /// Sign-up, sign-in and recovery starts, by client address.
     pub auth_per_ip: DefaultKeyedRateLimiter<IpAddr>,
-    /// Sign-in and recovery attempts, by username (slows guessing one account from many addresses).
+    /// Sign-in and recovery starts, by username (stops floods at one account).
     pub auth_per_user: DefaultKeyedRateLimiter<String>,
+    /// Failed sign-ins by username: slows guessing one account from many
+    /// addresses without letting strangers lock its owner out for long.
+    pub failures: FailureCounter,
     /// Writes (entries, blobs), by account.
     pub writes_per_account: DefaultKeyedRateLimiter<i64>,
     trusted_proxies: Vec<IpNet>,
@@ -32,11 +35,15 @@ fn q(per_minute: u32, burst: u32) -> Quota {
 }
 
 impl Limiters {
-    pub fn new(trusted_proxies: Vec<IpNet>) -> Self {
+    /// `auth_per_ip_per_min`: sign-up/sign-in/recovery requests per address
+    /// per minute. Each sign-in is two requests; offices share one address.
+    pub fn new(trusted_proxies: Vec<IpNet>, auth_per_ip_per_min: u32) -> Self {
+        let a = auth_per_ip_per_min.max(2);
         Limiters {
             per_ip: RateLimiter::keyed(q(1200, 300)),
-            auth_per_ip: RateLimiter::keyed(q(20, 10)),
-            auth_per_user: RateLimiter::keyed(q(6, 6)),
+            auth_per_ip: RateLimiter::keyed(q(a, a / 2)),
+            auth_per_user: RateLimiter::keyed(q(30, 20)),
+            failures: FailureCounter::default(),
             writes_per_account: RateLimiter::keyed(q(3000, 600)),
             trusted_proxies,
         }
@@ -44,6 +51,7 @@ impl Limiters {
 
     /// Drops idle buckets; call periodically so memory stays bounded.
     pub fn shrink(&self) {
+        self.failures.sweep();
         self.per_ip.retain_recent();
         self.auth_per_ip.retain_recent();
         self.auth_per_user.retain_recent();
@@ -86,6 +94,44 @@ fn canonical(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
         v4 => v4,
+    }
+}
+
+/// Counts failed sign-ins per username in a sliding window. After
+/// `MAX_FAILURES` within `WINDOW`, new attempts wait until the window ends
+/// (OWASP: throttle rather than lock out permanently).
+#[derive(Default)]
+pub struct FailureCounter(dashmap::DashMap<String, (u32, std::time::Instant)>);
+
+impl FailureCounter {
+    pub const MAX_FAILURES: u32 = 10;
+    pub const WINDOW: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+    pub fn check(&self, user: &str) -> Result<(), ApiError> {
+        if let Some(e) = self.0.get(user) {
+            let (n, since) = *e;
+            let left = Self::WINDOW.saturating_sub(since.elapsed());
+            if n >= Self::MAX_FAILURES && !left.is_zero() {
+                return Err(ApiError::RateLimited { retry_after_secs: left.as_secs() + 1 });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn failed(&self, user: &str) {
+        let mut e = self.0.entry(user.to_string()).or_insert((0, std::time::Instant::now()));
+        if e.1.elapsed() >= Self::WINDOW {
+            *e = (0, std::time::Instant::now());
+        }
+        e.0 += 1;
+    }
+
+    pub fn succeeded(&self, user: &str) {
+        self.0.remove(user);
+    }
+
+    fn sweep(&self) {
+        self.0.retain(|_, (_, since)| since.elapsed() < Self::WINDOW);
     }
 }
 
@@ -146,14 +192,14 @@ mod tests {
 
     #[test]
     fn untrusted_peer_ignores_forwarded_for() {
-        let l = Limiters::new(vec![]);
+        let l = Limiters::new(vec![], 60);
         let peer: IpAddr = "203.0.113.9".parse().unwrap();
         assert_eq!(l.client_ip(peer, Some("1.2.3.4")), peer);
     }
 
     #[test]
     fn trusted_proxy_uses_rightmost_untrusted() {
-        let l = Limiters::new(vec!["10.0.0.0/8".parse().unwrap()]);
+        let l = Limiters::new(vec!["10.0.0.0/8".parse().unwrap()], 60);
         let peer: IpAddr = "10.0.0.2".parse().unwrap();
         // Client-supplied spoof on the left must be ignored.
         assert_eq!(l.client_ip(peer, Some("6.6.6.6, 198.51.100.7, 10.0.0.3")), "198.51.100.7".parse::<IpAddr>().unwrap());
@@ -170,11 +216,24 @@ mod tests {
 
     #[test]
     fn auth_limit_trips() {
-        let l = Limiters::new(vec![]);
+        let l = Limiters::new(vec![], 60);
         let k = "alice".to_string();
-        for _ in 0..6 {
+        for _ in 0..20 {
             check(&l.auth_per_user, &k).unwrap();
         }
         assert!(matches!(check(&l.auth_per_user, &k), Err(ApiError::RateLimited { .. })));
+    }
+
+    #[test]
+    fn failures_throttle_then_reset() {
+        let f = FailureCounter::default();
+        for _ in 0..FailureCounter::MAX_FAILURES {
+            f.check("bob").unwrap();
+            f.failed("bob");
+        }
+        assert!(f.check("bob").is_err());
+        assert!(f.check("carol").is_ok());
+        f.succeeded("bob");
+        assert!(f.check("bob").is_ok());
     }
 }

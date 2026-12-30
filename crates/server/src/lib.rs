@@ -37,7 +37,7 @@ pub async fn build_state(cfg: config::Config) -> anyhow::Result<state::AppState>
     MIGRATOR.run(&db).await?;
     let keys = keys::ServerKeys::load_or_create(&cfg.key_dir, &cfg.log_origin)?;
     let blobs = storage::BlobStore::from_config(&cfg.storage)?;
-    let limits = Arc::new(limits::Limiters::new(cfg.trusted_proxy_nets()?));
+    let limits = Arc::new(limits::Limiters::new(cfg.trusted_proxy_nets()?, cfg.auth_rate_per_min));
     let (events, _) = tokio::sync::broadcast::channel(4096);
     Ok(state::AppState(Arc::new(state::Inner {
         cfg,

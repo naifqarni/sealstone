@@ -34,7 +34,7 @@ async fn fresh_database() -> (String, String) {
     let admin = admin_url();
     let mut c = sqlx::PgConnection::connect(&admin).await.expect("test Postgres (set SEALSTONE_TEST_DATABASE_URL)");
     let name = format!("sealstone_t_{}", hex::encode(sealstone_core::crypto::random::<6>()));
-    sqlx::query(&format!("CREATE DATABASE {name}")).execute(&mut c).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&mut c).await.unwrap();
     let url = match admin.rsplit_once('/') {
         Some((base, _)) => format!("{base}/{name}"),
         None => panic!("bad admin url"),
@@ -62,11 +62,12 @@ pub struct Opts {
     pub quota_mib: u64,
     pub witnesses: usize,
     pub quorum: usize,
+    pub auth_rate: u32,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { signup: SignupMode::Open, quota_mib: 1024, witnesses: 2, quorum: 2 }
+        Opts { signup: SignupMode::Open, quota_mib: 1024, witnesses: 2, quorum: 2, auth_rate: 10_000 }
     }
 }
 
@@ -115,6 +116,7 @@ impl TestServer {
             default_quota_mib: o.quota_mib,
             session_idle_min: 30,
             session_max_hours: 12,
+            auth_rate_per_min: o.auth_rate,
             trusted_proxies: vec![],
             web_dir: None,
             insecure_dev: true,

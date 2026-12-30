@@ -264,6 +264,7 @@ pub async fn login_start(State(state): State<AppState>, ip: ClientIp, Pc(req): P
     // Reject malformed names without touching the per-user bucket table.
     identity::check_username(&req.username).map_err(|_| ApiError::BadRequest("username"))?;
     check(&state.limits.auth_per_user, &req.username)?;
+    state.limits.failures.check(&req.username)?;
     let row: Option<(i64, Vec<u8>)> = sqlx::query_as("SELECT id, opaque_file FROM accounts WHERE username = $1 AND NOT disabled")
         .bind(&req.username)
         .fetch_optional(&state.db)
@@ -303,9 +304,11 @@ pub async fn login_finish(State(state): State<AppState>, ip: ClientIp, headers: 
     let params = ServerLoginParameters { context: Some(cauth::CONTEXT), identifiers: cauth::identifiers(&username, server_id(&state)) };
     let ok = server_login.finish(fin, params).is_ok();
     let Some(account_id) = account_id.filter(|_| ok) else {
+        state.limits.failures.failed(&username);
         audit(&state.db, account_id, "login_failed", &ip, "").await;
         return Err(ApiError::Unauthorized);
     };
+    state.limits.failures.succeeded(&username);
     let mut tx = state.db.begin().await?;
     let ns = session::create(&state, &mut tx, account_id, &user_agent(&headers), &ip.0.to_string()).await?;
     audit(&mut *tx, Some(account_id), "login", &ip, "").await;

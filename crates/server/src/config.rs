@@ -81,6 +81,12 @@ pub struct Config {
     #[arg(long, env = "SEALSTONE_SESSION_MAX_HOURS", default_value_t = 12)]
     pub session_max_hours: u64,
 
+    /// Sign-up, sign-in and recovery requests allowed per client address per
+    /// minute (a sign-in is two). Each username also gets at most 6 sign-in
+    /// starts a minute, whatever the address.
+    #[arg(long, env = "SEALSTONE_AUTH_RATE_PER_MIN", default_value_t = 120)]
+    pub auth_rate_per_min: u32,
+
     /// Reverse proxies whose X-Forwarded-For is believed (CIDRs, comma separated).
     /// Empty: the TCP peer address is the client address.
     #[arg(long, env = "SEALSTONE_TRUSTED_PROXIES", default_value = "", value_delimiter = ',')]
