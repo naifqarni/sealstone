@@ -254,6 +254,15 @@ fn put(s: Session) {
 async fn with_session<R>(f: impl AsyncFnOnce(&mut Session) -> Result<R, p::ClientError>) -> Result<R, p::ClientError> {
     let mut s = take()?;
     let r = f(&mut s).await;
+    let r = match r {
+        Err(p::ClientError::KeyChanged(u)) if u == s.username() => Err(p::ClientError::Impersonation),
+        r => r,
+    };
+    if matches!(r, Err(p::ClientError::Impersonation | p::ClientError::TrustConflict)) {
+        // Stop here: no more requests with this session.
+        let _ = store::delete("reload").await;
+        return r;
+    }
     if matches!(r, Err(p::ClientError::SignedOut)) {
         let _ = store::delete("reload").await;
         return r;
@@ -293,6 +302,17 @@ async fn opened(mut s: Session, fresh_device: bool) -> Result<p::Account, p::Cli
             s.import_trust(&state).map_err(|_| p::ClientError::TrustConflict)?;
         }
     }
+    // Check the log, and that the server still shows this account's own
+    // keys, before any file is shown (SEAL-29).
+    match s.sync_all(&Fetch::new()).await {
+        Ok(_) => {}
+        Err(core::ClientError::KeyChanged { username }) if username == user => return Err(p::ClientError::Impersonation),
+        Err(core::ClientError::Network(_)) => return Err(p::ClientError::Offline),
+        // A single space that fails its check is shown as such in the drive.
+        Err(core::ClientError::Check(_)) => {}
+        Err(e) => return Err(map_err(e)),
+    }
+    let _ = store::put(&format!("trust/{user}"), &s.export_trust().encode()).await;
     let mut rec = user.as_bytes().to_vec();
     rec.push(0);
     rec.extend_from_slice(&s.reload_key());

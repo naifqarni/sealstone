@@ -139,6 +139,10 @@ pub enum ClientError {
     /// server shows now: a rollback or a swapped key. Never retried.
     #[error("the server's history contradicts what this browser saw before")]
     TrustConflict,
+    /// The server published different keys for the signed-in person: it may
+    /// be impersonating them.
+    #[error("the server showed other keys for this account")]
+    Impersonation,
     /// Refused by the core's rules or the server, with a stable code. The
     /// message is the core's own compiled-in English text, or empty when
     /// the refusal came from the server (whose words are never shown).

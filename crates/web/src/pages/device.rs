@@ -89,10 +89,7 @@ pub fn NewDevice() -> impl IntoView {
                         return;
                     }
                     Ok(None) => {}
-                    Err(crate::client::ClientError::TrustConflict) => {
-                        app.alarm.set(true);
-                        return;
-                    }
+                    Err(crate::client::ClientError::TrustConflict | crate::client::ClientError::Impersonation) => return,
                     Err(crate::client::ClientError::Offline) => {}
                     Err(e) => {
                         code.try_set(None);
@@ -308,13 +305,17 @@ fn RequestList(list: Vec<DeviceRequest>, picked: RwSignal<Option<String>>) -> im
 
 /// Shown when this browser's memory of the server contradicts the server.
 #[component]
-pub fn Alarm() -> impl IntoView {
+pub fn Alarm(kind: crate::client::Alarm) -> impl IntoView {
+    let body = match kind {
+        crate::client::Alarm::History => K::AlarmBody,
+        crate::client::Alarm::Identity => K::AlarmIdentity,
+    };
     view! {
-        <div class="center-page alarm">
+        <div class="center-page alarm" role="alert">
             <main class="device-card">
                 <div class="recovery-icon bad"><I icon=Icon::Alert/></div>
                 <h1>{tr(K::AlarmTitle)}</h1>
-                <p>{tr(K::AlarmBody)}</p>
+                <p>{tr(body)}</p>
                 <p class="muted">{tr(K::AlarmWhat)}</p>
             </main>
         </div>

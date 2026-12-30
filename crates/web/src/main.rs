@@ -3,6 +3,9 @@ use std::rc::Rc;
 
 fn main() {
     console_error_panic_hook::set_once();
+    if sealstone_web::trusted::install().is_err() {
+        web_sys::console::error_1(&"Trusted Types policy could not be installed".into());
+    }
     let client: client::Client = match option_env!("SEALSTONE_FAKE") {
         // Development only: an in-memory stand-in with no cryptography.
         Some("1") => Rc::new(client::fake::FakeClient::new()),

@@ -397,6 +397,35 @@ details summary:hover { color: var(--ink); }
 
 .notfound { min-block-size: 100vh; display: grid; place-content: center; justify-items: center; gap: 1.5rem; text-align: center; padding: 2rem; }
 
+/* New device, approve, alarm */
+.center-page { min-block-size: 100vh; display: grid; grid-template-rows: auto 1fr; padding: 1.25rem clamp(1rem, 4vw, 2.5rem) 2.5rem; }
+.auth-top.wide { justify-content: space-between; }
+.device-card { align-self: center; justify-self: center; inline-size: min(100%, 46rem); background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-l); box-shadow: var(--shadow-1); padding: clamp(1.5rem, 4vw, 2.5rem); }
+.device-card h1 { margin: 0 0 0.4rem; font-size: 1.5rem; letter-spacing: -0.015em; }
+.device-code { display: grid; grid-template-columns: 13rem minmax(0, 1fr); gap: 2rem; align-items: center; margin-block: 1.75rem 1.25rem; }
+.qr { inline-size: 100%; block-size: auto; aspect-ratio: 1; border-radius: var(--radius); border: 1px solid var(--line); }
+.qr-bg { fill: #ffffff; }
+.qr-fg { fill: #1f1b17; }
+.steps { margin: 0 0 1.1rem; padding-inline-start: 1.2rem; display: grid; gap: 0.45rem; color: var(--ink-2); }
+.steps li::marker { color: var(--accent); font-weight: 600; }
+.bigcode { font-family: var(--mono); font-size: 1.15rem; letter-spacing: 0.06em; padding: 0.8rem 1rem; border-radius: var(--radius); background: var(--accent-soft); border: 1px dashed var(--accent-line); color: var(--ink); word-break: break-all; user-select: all; text-align: center; }
+.waiting { display: flex; align-items: center; gap: 0.5rem; margin-block-start: 0.8rem; }
+.caution { display: flex; gap: 0.6rem; align-items: flex-start; padding: 0.75rem 0.9rem; border-radius: var(--radius-s); background: var(--warn-soft); color: var(--warn); font-weight: 500; margin: 0 0 1rem; }
+.caution svg { flex: none; margin-block-start: 0.15rem; }
+.requests .pick { display: flex; align-items: center; gap: 0.8rem; inline-size: 100%; cursor: pointer; }
+.requests .pick input { accent-color: var(--accent); }
+.requests li { padding-inline: 0.6rem; border-radius: var(--radius-s); }
+.requests li.on { background: var(--accent-soft); }
+.recovery-icon.ok { background: var(--ok-soft); color: var(--ok); }
+.recovery-icon.bad { background: var(--bad-soft); color: var(--bad); }
+.alarm .device-card { border-color: color-mix(in srgb, var(--bad) 35%, var(--line)); inline-size: min(100%, 34rem); }
+.codebox span.hl { background: var(--accent); color: var(--accent-ink); }
+.menu-wrap.up .menu { inset-block-start: auto; inset-block-end: calc(100% + 0.3rem); inset-inline-start: 0; inset-inline-end: auto; }
+@media (max-width: 640px) {
+  .device-code { grid-template-columns: 1fr; justify-items: center; gap: 1.25rem; }
+  .qr { inline-size: min(100%, 14rem); }
+}
+
 /* Narrow screens */
 @media (max-width: 1100px) {
   .list-head, .row-main { grid-template-columns: minmax(0, 1fr) 9rem; }

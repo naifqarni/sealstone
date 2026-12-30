@@ -36,7 +36,7 @@ pub struct AppState {
     /// Signed in with the password, waiting for another device's approval.
     pub waiting: RwSignal<Option<String>>,
     /// This browser caught the server contradicting what it saw before.
-    pub alarm: RwSignal<bool>,
+    pub alarm: RwSignal<Option<crate::client::Alarm>>,
 }
 
 impl AppState {
@@ -91,7 +91,7 @@ pub fn App(client: Client) -> impl IntoView {
         changes: RwSignal::new(0),
         pending_code: RwSignal::new(None),
         waiting: RwSignal::new(None),
-        alarm: RwSignal::new(false),
+        alarm: RwSignal::new(None),
     };
     provide_context(state.clone());
     provide_context(Toasts::new());
@@ -117,6 +117,9 @@ pub fn App(client: Client) -> impl IntoView {
     // Restore a session that is still unlocked (the core keeps it).
     let ready = RwSignal::new(false);
     let alarm = state.alarm;
+    crate::client::on_alarm(std::rc::Rc::new(move |k| {
+        let _ = alarm.try_set(Some(k));
+    }));
     {
         let state = state.clone();
         leptos::task::spawn_local(async move {
@@ -128,7 +131,7 @@ pub fn App(client: Client) -> impl IntoView {
 
     view! {
         <Router>
-            <Show when=move || !alarm.get() fallback=|| view! { <pages::device::Alarm/> }>
+            <Show when=move || alarm.get().is_none() fallback=move || view! { <pages::device::Alarm kind=alarm.get().unwrap_or(crate::client::Alarm::History)/> }>
             <Show when=move || ready.get() fallback=|| view! { <div class="boot"><crate::ui::Spinner/></div> }>
                 <Routes fallback=|| view! { <NotFound/> }>
                     <Route path=path!("/") view=|| view! { <Home/> }/>

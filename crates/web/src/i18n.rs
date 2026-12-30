@@ -245,6 +245,7 @@ strings! {
     ApprovedBody => "It is opening your files now. You can remove it any time under Devices.", "إنه يفتح ملفاتك الآن. يمكنك إزالته في أي وقت من قسم الأجهزة.";
     AlarmTitle => "Sealstone stopped to protect you", "توقف Sealstone لحمايتك";
     AlarmBody => "The server is showing this browser an older or different history than it saw before. That can mean the server was tampered with.", "يعرض الخادم على هذا المتصفح سجلًا أقدم أو مختلفًا عمّا رآه سابقًا. قد يعني ذلك أن الخادم تعرّض للعبث.";
+    AlarmIdentity => "The server is showing different security keys for your own account than the ones your devices made. The server may be pretending to be you.", "يعرض الخادم مفاتيح أمان لحسابك تختلف عن المفاتيح التي أنشأتها أجهزتك. قد يكون الخادم ينتحل هويتك.";
     AlarmWhat => "Nothing was changed. Don't sign in again from this browser; tell your administrator, and include the time this happened.", "لم يتغير شيء. لا تسجّل الدخول مجددًا من هذا المتصفح؛ أبلغ المسؤول واذكر وقت حدوث ذلك.";
     Devices => "Devices", "الأجهزة";
     DevicesHelp => "Browsers that hold your keys. Remove any you don't recognise. A device stolen while it was unlocked keeps the keys it already has.", "المتصفحات التي تحمل مفاتيحك. أزل أي جهاز لا تعرفه. الجهاز المسروق وهو مفتوح يحتفظ بالمفاتيح التي لديه.";
@@ -314,6 +315,7 @@ pub fn err_key(e: &crate::client::ClientError) -> K {
         SignedOut => K::ErrSignedOut,
         InviteNeeded => K::ErrInviteNeeded,
         TrustConflict => K::ErrTrustConflict,
+        Impersonation => K::AlarmIdentity,
         Refused { code, .. } => code_key(code),
         Other(_) => K::ErrOther,
     }

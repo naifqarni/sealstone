@@ -108,7 +108,7 @@ pub fn SignIn() -> impl IntoView {
                     app.waiting.set(Some(username));
                     navigate("/new-device", Default::default());
                 }
-                Err(crate::client::ClientError::TrustConflict) => app.alarm.set(true),
+                Err(crate::client::ClientError::TrustConflict | crate::client::ClientError::Impersonation) => {}
                 Err(e) => {
                     error.try_set(Some(friendly(i, &e)));
                     busy.try_set(false);

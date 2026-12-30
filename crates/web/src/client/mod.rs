@@ -15,6 +15,35 @@ use std::rc::Rc;
 
 pub use crate::protocol::*;
 
+/// Why Sealstone stopped: the server contradicted this browser's memory of
+/// the log, or it showed other keys for the signed-in person.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Alarm {
+    History,
+    Identity,
+}
+
+thread_local! {
+    static ALARM: std::cell::RefCell<Option<Rc<dyn Fn(Alarm)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Called by the app once; every reply that means "stop" goes through it,
+/// whichever screen asked.
+pub fn on_alarm(f: Rc<dyn Fn(Alarm)>) {
+    ALARM.with(|a| *a.borrow_mut() = Some(f));
+}
+
+pub(crate) fn raise(e: &ClientError) {
+    let kind = match e {
+        ClientError::TrustConflict => Alarm::History,
+        ClientError::Impersonation => Alarm::Identity,
+        _ => return,
+    };
+    if let Some(f) = ALARM.with(|a| a.borrow().clone()) {
+        f(kind);
+    }
+}
+
 #[async_trait(?Send)]
 pub trait DriveClient {
     // Account

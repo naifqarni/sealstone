@@ -28,7 +28,7 @@ pub struct WorkerClient {
 
 impl WorkerClient {
     pub fn new(url: &str) -> std::result::Result<Self, JsValue> {
-        let worker = web_sys::Worker::new(url)?;
+        let worker = new_worker(url)?;
         let pending: Rc<RefCell<HashMap<u32, Pending>>> = Rc::default();
         let p2 = pending.clone();
         let ready = Rc::new(Cell::new(false));
@@ -54,6 +54,9 @@ impl WorkerClient {
                 }
                 Event::Answer { id, result } => {
                     let extra = Reflect::get(&data, &"b".into()).ok().filter(|v| !v.is_undefined());
+                    if let Err(e) = &result {
+                        super::raise(e);
+                    }
                     if let Some(p) = p2.borrow_mut().remove(&id) {
                         let _ = p.tx.send((result, extra));
                     }
@@ -230,4 +233,40 @@ impl DriveClient for WorkerClient {
     async fn remove_member(&self, space: &str, username: &str) -> Result<()> {
         expect!(self.send(Cmd::RemoveMember { space: space.into(), username: username.into() }).await, Reply::Done => ())
     }
+}
+
+/// Starts the worker under Trusted Types (SEAL-33). The server's CSP allows
+/// one policy, "sealstone", and the policy made here turns exactly one URL,
+/// the worker loader on this origin, into a script URL; anything else
+/// throws. Browsers without Trusted Types get the plain URL.
+fn new_worker(url: &str) -> std::result::Result<web_sys::Worker, JsValue> {
+    let window = web_sys::window().ok_or_else(|| JsValue::from_str("no window"))?;
+    let origin = window.location().origin()?;
+    let allowed = web_sys::Url::new_with_base(url, &origin)?;
+    if allowed.origin() != origin {
+        return Err(JsValue::from_str("worker must be on this origin"));
+    }
+    let allowed = allowed.href();
+    let tt = Reflect::get(&window, &"trustedTypes".into())?;
+    let script_url: JsValue = if tt.is_undefined() || tt.is_null() {
+        allowed.clone().into()
+    } else {
+        let check = Closure::<dyn Fn(String) -> std::result::Result<String, JsValue>>::new({
+            let allowed = allowed.clone();
+            let origin = origin.clone();
+            move |u: String| {
+                let abs = web_sys::Url::new_with_base(&u, &origin).map(|x| x.href()).unwrap_or_default();
+                if abs == allowed { Ok(abs) } else { Err(js_sys::TypeError::new("script URL not allowed").into()) }
+            }
+        });
+        let rules = Object::new();
+        Reflect::set(&rules, &"createScriptURL".into(), check.as_ref())?;
+        check.forget(); // the policy keeps it for the page's lifetime
+        let create: js_sys::Function = Reflect::get(&tt, &"createPolicy".into())?.dyn_into()?;
+        let policy = create.call2(&tt, &"sealstone".into(), &rules)?;
+        let make: js_sys::Function = Reflect::get(&policy, &"createScriptURL".into())?.dyn_into()?;
+        make.call1(&policy, &allowed.into())?
+    };
+    let ctor: js_sys::Function = Reflect::get(&window, &"Worker".into())?.dyn_into()?;
+    Reflect::construct(&ctor, &Array::of1(&script_url))?.dyn_into()
 }

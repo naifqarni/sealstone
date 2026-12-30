@@ -10,5 +10,6 @@ pub mod client;
 pub mod i18n;
 pub mod pages;
 pub mod protocol;
+pub mod trusted;
 pub mod ui;
 pub mod worker;
