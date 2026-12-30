@@ -1,0 +1,417 @@
+//! Checkpoints and witness cosignatures in the open C2SP formats
+//! (c2sp.org/signed-note, c2sp.org/tlog-checkpoint, c2sp.org/tlog-cosignature,
+//! c2sp.org/tlog-witness), so that existing witness software and outside
+//! parties can witness a Sealstone log.
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
+
+use crate::Error;
+use crate::crypto::{Hash, SIG_LEN, SIGN_PK_LEN, SigningKey, sha256, verify_raw};
+
+const SIG_TYPE_ED25519: u8 = 0x01;
+const SIG_TYPE_COSIGNATURE_V1: u8 = 0x04;
+const EM_DASH_PREFIX: &str = "\u{2014} ";
+
+/// A public key that may sign notes or cosignatures, with its name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteVerifier {
+    pub name: String,
+    pub key: [u8; SIGN_PK_LEN],
+    pub kind: VerifierKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerifierKind {
+    /// A log's own Ed25519 note signature.
+    Ed25519,
+    /// A witness's timestamped cosignature (cosignature/v1).
+    Cosignature,
+}
+
+impl NoteVerifier {
+    pub fn new(name: &str, key: [u8; SIGN_PK_LEN], kind: VerifierKind) -> Result<Self, Error> {
+        check_key_name(name)?;
+        Ok(NoteVerifier { name: name.to_string(), key, kind })
+    }
+
+    fn sig_type(&self) -> u8 {
+        match self.kind {
+            VerifierKind::Ed25519 => SIG_TYPE_ED25519,
+            VerifierKind::Cosignature => SIG_TYPE_COSIGNATURE_V1,
+        }
+    }
+
+    pub fn key_id(&self) -> [u8; 4] {
+        key_id(&self.name, self.sig_type(), &self.key)
+    }
+
+    /// The `name+hash+base64` vkey string used by C2SP tools.
+    pub fn to_vkey(&self) -> String {
+        let mut k = vec![self.sig_type()];
+        k.extend_from_slice(&self.key);
+        format!("{}+{}+{}", self.name, hex::encode(self.key_id()), B64.encode(k))
+    }
+
+    pub fn from_vkey(vkey: &str) -> Result<Self, Error> {
+        let mut parts = vkey.splitn(3, '+');
+        let (Some(name), Some(id), Some(k)) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(Error::Malformed("verifier key"));
+        };
+        let k = B64.decode(k).map_err(|_| Error::Malformed("verifier key base64"))?;
+        if k.len() != 1 + SIGN_PK_LEN {
+            return Err(Error::Malformed("verifier key length"));
+        }
+        let kind = match k[0] {
+            SIG_TYPE_ED25519 => VerifierKind::Ed25519,
+            SIG_TYPE_COSIGNATURE_V1 => VerifierKind::Cosignature,
+            _ => return Err(Error::Malformed("verifier key type")),
+        };
+        let v = NoteVerifier::new(name, k[1..].try_into().expect("length checked"), kind)?;
+        if hex::encode(v.key_id()) != id {
+            return Err(Error::Malformed("verifier key hash"));
+        }
+        Ok(v)
+    }
+}
+
+fn key_id(name: &str, sig_type: u8, key: &[u8]) -> [u8; 4] {
+    let mut b = Vec::with_capacity(name.len() + 2 + key.len());
+    b.extend_from_slice(name.as_bytes());
+    b.push(b'\n');
+    b.push(sig_type);
+    b.extend_from_slice(key);
+    sha256(&b)[..4].try_into().expect("4 bytes")
+}
+
+fn check_key_name(name: &str) -> Result<(), Error> {
+    if name.is_empty() || name.contains('+') || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(Error::Malformed("note key name"));
+    }
+    Ok(())
+}
+
+/// The body of a checkpoint: which log, how many entries, and their root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Checkpoint {
+    pub origin: String,
+    pub size: u64,
+    pub root: Hash,
+}
+
+impl Checkpoint {
+    pub fn body(&self) -> String {
+        format!("{}\n{}\n{}\n", self.origin, self.size, B64.encode(self.root))
+    }
+
+    pub fn parse_body(text: &str) -> Result<Self, Error> {
+        let mut lines = text.split('\n');
+        let origin = lines.next().ok_or(Error::Malformed("checkpoint origin"))?;
+        let size = lines.next().ok_or(Error::Malformed("checkpoint size"))?;
+        let root = lines.next().ok_or(Error::Malformed("checkpoint root"))?;
+        if origin.is_empty() || origin.chars().any(|c| c.is_control()) {
+            return Err(Error::Malformed("checkpoint origin"));
+        }
+        // Decimal without sign or leading zeros (except "0").
+        if size.is_empty() || !size.bytes().all(|b| b.is_ascii_digit()) || (size.len() > 1 && size.starts_with('0')) {
+            return Err(Error::Malformed("checkpoint size"));
+        }
+        let size: u64 = size.parse().map_err(|_| Error::Malformed("checkpoint size"))?;
+        let root = B64.decode(root).map_err(|_| Error::Malformed("checkpoint root"))?;
+        let root: Hash = root.try_into().map_err(|_| Error::Malformed("checkpoint root length"))?;
+        if !text.ends_with('\n') {
+            return Err(Error::Malformed("checkpoint must end with a newline"));
+        }
+        Ok(Checkpoint { origin: origin.to_string(), size, root })
+    }
+}
+
+/// One signature line of a note.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteSig {
+    pub name: String,
+    pub key_id: [u8; 4],
+    pub sig: Vec<u8>,
+}
+
+impl NoteSig {
+    pub fn line(&self) -> String {
+        let mut b = self.key_id.to_vec();
+        b.extend_from_slice(&self.sig);
+        format!("{EM_DASH_PREFIX}{} {}\n", self.name, B64.encode(b))
+    }
+
+    pub fn parse_line(line: &str) -> Result<Self, Error> {
+        let rest = line.strip_prefix(EM_DASH_PREFIX).ok_or(Error::Malformed("note signature line"))?;
+        let (name, b64) = rest.split_once(' ').ok_or(Error::Malformed("note signature line"))?;
+        check_key_name(name)?;
+        let b = B64.decode(b64.trim_end_matches('\n')).map_err(|_| Error::Malformed("note signature base64"))?;
+        if b.len() < 5 {
+            return Err(Error::Malformed("note signature too short"));
+        }
+        Ok(NoteSig { name: name.to_string(), key_id: b[..4].try_into().expect("4 bytes"), sig: b[4..].to_vec() })
+    }
+}
+
+/// A note: text plus signatures, as serialized by c2sp.org/signed-note.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedNote {
+    pub text: String,
+    pub sigs: Vec<NoteSig>,
+}
+
+const MAX_NOTE_LEN: usize = 1 << 20;
+const MAX_NOTE_SIGS: usize = 100;
+
+impl SignedNote {
+    pub fn to_string(&self) -> String {
+        let mut s = self.text.clone();
+        s.push('\n');
+        for sig in &self.sigs {
+            s.push_str(&sig.line());
+        }
+        s
+    }
+
+    pub fn parse(s: &str) -> Result<Self, Error> {
+        if s.len() > MAX_NOTE_LEN {
+            return Err(Error::Malformed("note too large"));
+        }
+        let split = s.rfind("\n\n").ok_or(Error::Malformed("note has no signature block"))?;
+        let text = &s[..split + 1];
+        let sigblock = &s[split + 2..];
+        if text.chars().any(|c| c.is_control() && c != '\n') {
+            return Err(Error::Malformed("note text has control characters"));
+        }
+        if !sigblock.ends_with('\n') {
+            return Err(Error::Malformed("note must end with a newline"));
+        }
+        let mut sigs = Vec::new();
+        for line in sigblock[..sigblock.len() - 1].split('\n') {
+            sigs.push(NoteSig::parse_line(line)?);
+            if sigs.len() > MAX_NOTE_SIGS {
+                return Err(Error::Malformed("too many note signatures"));
+            }
+        }
+        if sigs.is_empty() {
+            return Err(Error::Malformed("note has no signatures"));
+        }
+        Ok(SignedNote { text: text.to_string(), sigs })
+    }
+}
+
+/// Signs a checkpoint as the log (Ed25519 note signature).
+pub fn sign_checkpoint(cp: &Checkpoint, log_name: &str, key: &SigningKey) -> Result<SignedNote, Error> {
+    check_key_name(log_name)?;
+    let text = cp.body();
+    let sig = key.sign_raw(text.as_bytes());
+    Ok(SignedNote {
+        text,
+        sigs: vec![NoteSig { name: log_name.to_string(), key_id: key_id(log_name, SIG_TYPE_ED25519, &key.public()), sig: sig.to_vec() }],
+    })
+}
+
+fn cosignature_message(text: &str, timestamp: u64) -> String {
+    format!("cosignature/v1\ntime {timestamp}\n{text}")
+}
+
+/// Makes a witness cosignature line over a checkpoint text.
+pub fn cosign(text: &str, witness_name: &str, key: &SigningKey, timestamp: u64) -> Result<NoteSig, Error> {
+    check_key_name(witness_name)?;
+    let sig = key.sign_raw(cosignature_message(text, timestamp).as_bytes());
+    let mut body = timestamp.to_be_bytes().to_vec();
+    body.extend_from_slice(&sig);
+    Ok(NoteSig { name: witness_name.to_string(), key_id: key_id(witness_name, SIG_TYPE_COSIGNATURE_V1, &key.public()), sig: body })
+}
+
+/// Verifies one signature line against one verifier. Returns the cosignature
+/// timestamp for witnesses, 0 for the log's own signature.
+pub fn verify_sig(text: &str, sig: &NoteSig, v: &NoteVerifier) -> Result<u64, Error> {
+    if sig.name != v.name || sig.key_id != v.key_id() {
+        return Err(Error::BadSignature);
+    }
+    match v.kind {
+        VerifierKind::Ed25519 => {
+            let s: [u8; SIG_LEN] = sig.sig.as_slice().try_into().map_err(|_| Error::BadSignature)?;
+            verify_raw(&v.key, text.as_bytes(), &s)?;
+            Ok(0)
+        }
+        VerifierKind::Cosignature => {
+            if sig.sig.len() != 8 + SIG_LEN {
+                return Err(Error::BadSignature);
+            }
+            let ts = u64::from_be_bytes(sig.sig[..8].try_into().expect("8 bytes"));
+            let s: [u8; SIG_LEN] = sig.sig[8..].try_into().expect("64 bytes");
+            verify_raw(&v.key, cosignature_message(text, ts).as_bytes(), &s)?;
+            Ok(ts)
+        }
+    }
+}
+
+/// Which log a device trusts and which witnesses it needs. This is built
+/// into the client, never fetched from the server.
+#[derive(Clone, Debug)]
+pub struct TrustPolicy {
+    pub origin: String,
+    pub log: NoteVerifier,
+    pub witnesses: Vec<NoteVerifier>,
+    /// How many distinct witnesses must cosign.
+    pub quorum: usize,
+}
+
+/// A checkpoint that passed the trust policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedCheckpoint {
+    pub checkpoint: Checkpoint,
+    /// The newest witness timestamp among the counted cosignatures.
+    pub witnessed_at: u64,
+    /// Names of the witnesses whose cosignatures verified.
+    pub witnesses: Vec<String>,
+}
+
+impl TrustPolicy {
+    pub fn verify(&self, note: &str) -> Result<VerifiedCheckpoint, Error> {
+        let n = SignedNote::parse(note)?;
+        let cp = Checkpoint::parse_body(&n.text)?;
+        if cp.origin != self.origin {
+            return Err(Error::Proof("checkpoint is for a different log"));
+        }
+        if self.quorum == 0 || self.quorum > self.witnesses.len() {
+            return Err(Error::Invalid("witness quorum is not satisfiable"));
+        }
+        let log_ok = n.sigs.iter().any(|s| verify_sig(&n.text, s, &self.log).is_ok());
+        if !log_ok {
+            return Err(Error::Proof("checkpoint is not signed by the log"));
+        }
+        let mut names = Vec::new();
+        let mut newest = 0u64;
+        for w in &self.witnesses {
+            // Count each witness once, however many lines it has.
+            if let Some(ts) = n.sigs.iter().find_map(|s| verify_sig(&n.text, s, w).ok()) {
+                names.push(w.name.clone());
+                newest = newest.max(ts);
+            }
+        }
+        if names.len() < self.quorum {
+            return Err(Error::Proof("not enough witnesses cosigned the checkpoint"));
+        }
+        Ok(VerifiedCheckpoint { checkpoint: cp, witnessed_at: newest, witnesses: names })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// tlog-witness add-checkpoint request body
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AddCheckpoint {
+    pub old_size: u64,
+    pub proof: Vec<Hash>,
+    pub checkpoint: String,
+}
+
+impl AddCheckpoint {
+    pub fn to_body(&self) -> String {
+        let mut s = format!("old {}\n", self.old_size);
+        for h in &self.proof {
+            s.push_str(&B64.encode(h));
+            s.push('\n');
+        }
+        s.push('\n');
+        s.push_str(&self.checkpoint);
+        s
+    }
+
+    pub fn parse(body: &str) -> Result<Self, Error> {
+        if body.len() > MAX_NOTE_LEN {
+            return Err(Error::Malformed("request too large"));
+        }
+        let (head, checkpoint) = body.split_once("\n\n").ok_or(Error::Malformed("add-checkpoint body"))?;
+        let mut lines = head.split('\n');
+        let old = lines.next().and_then(|l| l.strip_prefix("old ")).ok_or(Error::Malformed("add-checkpoint old size"))?;
+        if old.is_empty() || !old.bytes().all(|b| b.is_ascii_digit()) || (old.len() > 1 && old.starts_with('0')) {
+            return Err(Error::Malformed("add-checkpoint old size"));
+        }
+        let old_size = old.parse().map_err(|_| Error::Malformed("add-checkpoint old size"))?;
+        let mut proof = Vec::new();
+        for l in lines {
+            let h = B64.decode(l).map_err(|_| Error::Malformed("proof hash"))?;
+            proof.push(h.try_into().map_err(|_| Error::Malformed("proof hash length"))?);
+            if proof.len() > 63 {
+                return Err(Error::Malformed("proof too long"));
+            }
+        }
+        Ok(AddCheckpoint { old_size, proof, checkpoint: checkpoint.to_string() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup() -> (SigningKey, Vec<SigningKey>, TrustPolicy) {
+        let log = SigningKey::from_seed([1; 32]);
+        let ws: Vec<SigningKey> = (0..3).map(|i| SigningKey::from_seed([10 + i; 32])).collect();
+        let policy = TrustPolicy {
+            origin: "example.com/log".into(),
+            log: NoteVerifier::new("example.com/log", log.public(), VerifierKind::Ed25519).unwrap(),
+            witnesses: ws
+                .iter()
+                .enumerate()
+                .map(|(i, w)| NoteVerifier::new(&format!("w{i}.example"), w.public(), VerifierKind::Cosignature).unwrap())
+                .collect(),
+            quorum: 2,
+        };
+        (log, ws, policy)
+    }
+
+    #[test]
+    fn quorum_rules() {
+        let (log, ws, policy) = setup();
+        let cp = Checkpoint { origin: "example.com/log".into(), size: 7, root: [3; 32] };
+        let mut n = sign_checkpoint(&cp, "example.com/log", &log).unwrap();
+        assert!(policy.verify(&n.to_string()).is_err());
+        n.sigs.push(cosign(&n.text, "w0.example", &ws[0], 100).unwrap());
+        // The same witness twice still counts once.
+        n.sigs.push(cosign(&n.text, "w0.example", &ws[0], 101).unwrap());
+        assert!(policy.verify(&n.to_string()).is_err());
+        n.sigs.push(cosign(&n.text, "w2.example", &ws[2], 200).unwrap());
+        let v = policy.verify(&n.to_string()).unwrap();
+        assert_eq!(v.checkpoint, cp);
+        assert_eq!(v.witnessed_at, 200);
+        // A witness signing under another witness's name is not counted.
+        let mut forged = sign_checkpoint(&cp, "example.com/log", &log).unwrap();
+        forged.sigs.push(cosign(&forged.text, "w0.example", &ws[0], 1).unwrap());
+        forged.sigs.push(cosign(&forged.text, "w1.example", &ws[0], 1).unwrap());
+        assert!(policy.verify(&forged.to_string()).is_err());
+    }
+
+    #[test]
+    fn tampered_checkpoint_rejected() {
+        let (log, ws, policy) = setup();
+        let cp = Checkpoint { origin: "example.com/log".into(), size: 7, root: [3; 32] };
+        let mut n = sign_checkpoint(&cp, "example.com/log", &log).unwrap();
+        n.sigs.push(cosign(&n.text, "w0.example", &ws[0], 1).unwrap());
+        n.sigs.push(cosign(&n.text, "w1.example", &ws[1], 1).unwrap());
+        let s = n.to_string().replacen("\n7\n", "\n8\n", 1);
+        assert!(policy.verify(&s).is_err());
+        let other = Checkpoint { origin: "evil.com/log".into(), ..cp };
+        let n2 = sign_checkpoint(&other, "example.com/log", &log).unwrap();
+        assert!(policy.verify(&n2.to_string()).is_err());
+    }
+
+    #[test]
+    fn formats_roundtrip() {
+        let (log, ws, _) = setup();
+        let cp = Checkpoint { origin: "example.com/log".into(), size: 0, root: [0; 32] };
+        let mut n = sign_checkpoint(&cp, "example.com/log", &log).unwrap();
+        n.sigs.push(cosign(&n.text, "w0.example", &ws[0], 5).unwrap());
+        assert_eq!(SignedNote::parse(&n.to_string()).unwrap(), n);
+        let v = NoteVerifier::new("w0.example", ws[0].public(), VerifierKind::Cosignature).unwrap();
+        assert_eq!(NoteVerifier::from_vkey(&v.to_vkey()).unwrap(), v);
+        let req = AddCheckpoint { old_size: 3, proof: vec![[1; 32], [2; 32]], checkpoint: n.to_string() };
+        assert_eq!(AddCheckpoint::parse(&req.to_body()).unwrap(), req);
+        assert!(Checkpoint::parse_body("o\n01\nAAAA\n").is_err());
+        assert!(Checkpoint::parse_body("o\n-1\nAAAA\n").is_err());
+    }
+}

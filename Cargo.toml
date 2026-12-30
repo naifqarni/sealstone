@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = ["crates/policy", "crates/core"]
+
+[workspace.package]
+edition = "2024"
+license = "AGPL-3.0-only"
+version = "0.1.0"
+rust-version = "1.90"
+
+[workspace.dependencies]
+sealstone-policy = { path = "crates/policy" }
+sealstone-core = { path = "crates/core" }
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["alloc"] }
+thiserror = "2"
+zeroize = { version = "1", features = ["derive"] }
+base64 = "0.23"
+hex = "0.4"
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3
+panic = "abort"
