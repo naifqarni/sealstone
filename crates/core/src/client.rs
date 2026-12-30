@@ -163,6 +163,8 @@ pub struct Session {
     new_devices: Vec<api::DeviceId>,
     /// Recovered members waiting for an owner here.
     held: Vec<HeldReplacement>,
+    /// (space, removed member) pairs already checked by `find_suspended`.
+    suspend_checked: std::collections::BTreeSet<(SpaceId, [u8; 32])>,
     /// Leaf hashes already proven to be in the log, by index.
     proven: BTreeMap<u64, Hash>,
     /// Reuse a checkpoint this many seconds old instead of fetching again.
@@ -402,6 +404,7 @@ impl Session {
             key_changes: Vec::new(),
             new_devices: Vec::new(),
             held: Vec::new(),
+            suspend_checked: Default::default(),
             proven: BTreeMap::new(),
             checkpoint_reuse_secs: 0,
         })
@@ -809,6 +812,9 @@ impl Session {
                 return Err(Error::Invalid("the server returned a broken version history").into());
             }
             leaves.push((l.log_index, LogLeaf::Identity(l.record.clone()).leaf_hash()));
+        }
+        if h.records.is_empty() && cur.identity.version == from {
+            return Ok(Vec::new());
         }
         if h.records.last().map(|l| (&l.record, l.log_index)) != Some((&cur, cur_idx)) {
             return Err(Error::Proof("the version history does not end at the current keys").into());
@@ -1262,6 +1268,7 @@ impl Session {
         // interrupted) and, as an owner, swap in members' new keys.
         self.move_spaces_to_new_keys(t).await?;
         self.replace_stale_members(t).await?;
+        self.find_suspended(t).await?;
         Ok(ids)
     }
 
@@ -1285,14 +1292,21 @@ impl Session {
             if self.held.iter().any(|h| h.space == id && h.old_sign_pk == old) {
                 continue;
             }
-            match self.replace_member_in(t, &id, old, false).await? {
+            // One member's broken history must not stop the owner's sync
+            // (SEAL-47): leave them stale and try again next time.
+            let Ok(r) = self.replace_member_in(t, &id, old, false).await else {
+                continue;
+            };
+            match r {
                 Some(new_safety_number) => {
                     // Suspend: the old keys came with the recovery bundle, so
                     // whoever used the code holds them too. Take them out
                     // (new epoch to everyone else) until an owner lets the
                     // person back in (SEAL-44).
                     let role = self.spaces[&id].view.role_of(&old).unwrap_or(Role::Viewer);
-                    self.suspend(t, &id, old, &user).await?;
+                    if self.suspend(t, &id, old, &user).await.is_err() {
+                        continue;
+                    }
                     self.held.push(HeldReplacement { space: id, username: user, old_sign_pk: old, new_safety_number, role });
                 }
                 None => {
@@ -1300,6 +1314,50 @@ impl Session {
                         s.stale.retain(|(pk, _)| *pk != old);
                     }
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Rebuilds the held list after a reload: a member removed from a space
+    /// we own after their account was recovered (a recovery-signed version
+    /// logged before the removal) and not back since. Each removed member
+    /// is looked at once per session.
+    async fn find_suspended<T: Transport>(&mut self, t: &T) -> Result<()> {
+        let me = self.account.sign_pk();
+        let mut todo = Vec::new();
+        for (id, s) in &self.spaces {
+            if s.view.access_ended_at.is_some() || s.view.role_of(&me) != Some(Role::Owner) {
+                continue;
+            }
+            for (p, role, seq) in &s.view.removed_members {
+                let back = s.view.members.iter().any(|(m, _)| m.username == p.username);
+                let known = self.held.iter().any(|h| h.space == *id && h.old_sign_pk == p.sign_pk);
+                if !back && !known && !self.suspend_checked.contains(&(*id, p.sign_pk)) && p.username != self.account.username {
+                    todo.push((*id, p.clone(), *role, s.log_indices.get(*seq as usize).copied().unwrap_or(u64::MAX)));
+                }
+            }
+        }
+        for (id, p, role, removed_at) in todo {
+            self.suspend_checked.insert((id, p.sign_pk));
+            // One member's history failing must not stop the sync; try
+            // again next time.
+            let chain = match self.identity_chain(t, &p.username, p.version).await {
+                Ok(c) => c,
+                Err(_) => {
+                    self.suspend_checked.remove(&(id, p.sign_pk));
+                    continue;
+                }
+            };
+            let recovered_before = chain.iter().any(|(r, i)| matches!(r.authority, Authority::Recovery(_)) && *i < removed_at);
+            if let (true, Some((last, _))) = (recovered_before, chain.last()) {
+                self.held.push(HeldReplacement {
+                    space: id,
+                    username: p.username.clone(),
+                    old_sign_pk: p.sign_pk,
+                    new_safety_number: last.safety_number(),
+                    role,
+                });
             }
         }
         Ok(())

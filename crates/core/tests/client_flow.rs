@@ -787,6 +787,8 @@ fn full_flow_two_people() {
         sara.remove_member(&sara_dev, &fin, "ali").await.unwrap();
         let after = sara.upload(&sara_dev, &fin, None, "after.txt", "text/plain", 1, b"secret").await.unwrap();
         assert!(ali.sync_space(&ali_dev, &fin).await.is_err() || !ali.space(&fin).unwrap().nodes.contains_key(&after));
+        sara.sync_all(&sara_dev).await.expect("owner sync after removing a member");
+        assert!(sara.held_replacements().is_empty());
     });
 }
 
@@ -987,7 +989,7 @@ fn rotation_moves_spaces_and_others_follow() {
     run(async {
         let (srv, cfg) = new_server();
         let (sd, ad, cd) = (device(&srv), device(&srv), device(&srv));
-        let (mut sara, _) = signup(&sd, &cfg, "sara").await;
+        let (mut sara, sara_dev) = signup(&sd, &cfg, "sara").await;
         let (mut ali, _) = signup(&ad, &cfg, "ali").await;
         let (mut cem, cem_dev) = signup(&cd, &cfg, "cem").await;
         let fin = sara.create_space(&sd, "Finance").await.unwrap();
@@ -1071,6 +1073,14 @@ fn rotation_moves_spaces_and_others_follow() {
         let secret = sara.upload(&sd, &fin, None, "while-held.txt", "text/plain", 1, b"s").await.unwrap();
         let _ = dana.sync_all(&d2).await;
         assert!(dana.space(&fin).is_none_or(|v| !v.nodes.contains_key(&secret)), "the recovered session must not read new files while held");
+        // After a reload (a new session) the card comes back.
+        let saved = sara.export_trust();
+        let sd2 = device(&srv);
+        let mut sara = ready(Session::login(&sd2, cfg.clone(), "sara", PW, Some(&sara_dev)).await);
+        sara.import_trust(&saved).unwrap();
+        sara.sync_all(&sd2).await.unwrap();
+        assert_eq!(sara.held_replacements(), &held[..]);
+        let sd = sd2;
         sara.let_back_in(&sd, &fin, &held[0].old_sign_pk).await.unwrap();
         assert!(sara.held_replacements().is_empty());
         dana.sync_all(&d2).await.unwrap();
