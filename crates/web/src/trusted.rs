@@ -70,13 +70,17 @@ pub fn template_ok(html: &str) -> bool {
                 continue;
             }
             if let Some(body) = rest.strip_prefix("!--") {
-                match body.find("-->") {
-                    Some(e) => {
-                        i += 3 + e + 3;
-                        continue;
-                    }
-                    None => return false,
+                // A browser ends a comment at "<!-->", "<!--->", "-->" or
+                // "--!>", so only accept a body with no ">" at all, not
+                // empty and not "-" (SEAL-37). Leptos uses "<!>" and plain
+                // marker comments.
+                let Some(e) = body.find("-->") else { return false };
+                let inner = &body[..e];
+                if inner.is_empty() || inner == "-" || inner.contains('>') || inner.ends_with('-') {
+                    return false;
                 }
+                i += 3 + e + 3;
+                continue;
             }
             return false; // doctype, CDATA, bogus comments
         }
@@ -230,6 +234,10 @@ mod tests {
             "<![CDATA[x]]>",
             "<div class=\"a\"",
             "<img src=\"data:image/svg+xml,<svg onload=x()>\">",
+            // SEAL-37: comments that end sooner than "-->".
+            "<!--><img src=x onerror=alert(1)>-->",
+            "<!---><img src=x onerror=alert(1)>-->",
+            "<!-- --!><img src=x onerror=alert(1)>-->",
         ] {
             assert!(!template_ok(bad), "{bad:?}");
         }
