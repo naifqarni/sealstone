@@ -617,9 +617,17 @@ async fn signed_in_traffic_is_limited_by_account_and_forged_cookies_buy_nothing(
         }
     }
     assert!(limited >= 50, "forged cookies were limited only {limited} times");
+    // The bucket refills slowly while this runs, so count: every refused
+    // start must have stored nothing, every served one exactly one attempt.
     let before = attempts().await;
-    let start = fixed::encode(&api::LoginStart { username: "sara".into(), credential_request: vec![0; 96] });
-    for _ in 0..20 {
+    let start = {
+        use sealstone_core::auth::{self, ActiveSuite as S};
+        let c = opaque_ke::ClientLogin::<S>::start(&mut auth::rng(), PW.as_bytes()).unwrap();
+        fixed::encode(&api::LoginStart { username: "sara".into(), credential_request: c.message.serialize().to_vec() })
+    };
+    let mut refused = 0;
+    let mut served = 0;
+    for _ in 0..40 {
         let r = forged
             .post(d.url("/login/start"))
             .header("cookie", &cookie)
@@ -629,9 +637,13 @@ async fn signed_in_traffic_is_limited_by_account_and_forged_cookies_buy_nothing(
             .send()
             .await
             .unwrap();
-        assert_eq!(r.status().as_u16(), 429);
+        match r.status().as_u16() {
+            429 => refused += 1,
+            _ => served += 1,
+        }
     }
-    assert_eq!(attempts().await, before, "refused requests did work");
+    assert!(refused >= 20, "only {refused} of 40 refused");
+    assert_eq!(attempts().await - before, served, "refused requests did work");
     // The account's own budget is separate from that address's.
     assert_eq!(status(d.get("/session").await), 200);
 }
