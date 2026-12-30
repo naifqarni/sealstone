@@ -1,0 +1,16 @@
+# HTTPS with automatic certificates. The server sets every security header
+# itself; Caddy only terminates TLS and forwards.
+{$SEALSTONE_DOMAIN} {
+	encode zstd gzip
+	request_body {
+		max_size 8MB
+	}
+	reverse_proxy server:8080 {
+		# Replace, never append to, whatever the client sent.
+		header_up X-Forwarded-For {remote_host}
+	}
+	log {
+		output stdout
+		format json
+	}
+}
