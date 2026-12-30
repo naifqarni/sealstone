@@ -9,7 +9,7 @@ use std::path::Path;
 
 use anyhow::Context;
 use opaque_ke::ServerSetup;
-use sealstone_core::auth::Suite;
+use sealstone_core::auth::ActiveSuite as Suite;
 use sealstone_core::crypto::{self, SigningKey};
 use sealstone_core::note::{NoteVerifier, VerifierKind};
 use zeroize::Zeroizing;

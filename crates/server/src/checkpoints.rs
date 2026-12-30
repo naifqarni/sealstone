@@ -38,6 +38,7 @@ pub fn trust_policy(state: &AppState, witnesses: &[WitnessConfig]) -> TrustPolic
         log: state.keys.log_verifier.clone(),
         witnesses: witnesses.iter().map(|w| w.verifier.clone()).collect(),
         quorum: state.cfg.witness_quorum,
+        max_age_secs: state.cfg.witness_max_age_secs,
     }
 }
 

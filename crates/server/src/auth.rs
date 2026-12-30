@@ -15,7 +15,7 @@ use opaque_ke::{
 };
 use sealstone_core::account::SealedBundle;
 use sealstone_core::api::{self, LogLeaf};
-use sealstone_core::auth::{self as cauth, Suite};
+use sealstone_core::auth::{self as cauth, ActiveSuite as Suite};
 use sealstone_core::crypto;
 use sealstone_core::fixed;
 use sealstone_core::identity::{self, IdentityRecord};

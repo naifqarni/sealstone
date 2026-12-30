@@ -1,0 +1,198 @@
+//! Test harness: a real server on a real Postgres database, two real C2SP
+//! witnesses, and the core's client talking HTTP to it.
+
+#![allow(dead_code)]
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use sealstone_core::api;
+use sealstone_core::client::{ClientConfig, ClientError, Result, Transport};
+use sealstone_core::crypto::SigningKey;
+use sealstone_core::note::{NoteVerifier, TrustPolicy, VerifierKind};
+use sealstone_server::config::{Config, SignupMode};
+use sealstone_server::state::AppState;
+
+pub const ORIGIN_LOG: &str = "test.sealstone.local/log";
+
+pub fn admin_url() -> String {
+    std::env::var("SEALSTONE_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://postgres@127.0.0.1:5432/postgres".into())
+}
+
+pub struct TestServer {
+    pub state: AppState,
+    pub base: String,
+    pub cfg: ClientConfig,
+    pub db_name: String,
+    _dirs: Vec<tempfile::TempDir>,
+    witnesses: Vec<tokio::task::JoinHandle<()>>,
+}
+
+async fn fresh_database() -> (String, String) {
+    use sqlx::Connection;
+    let admin = admin_url();
+    let mut c = sqlx::PgConnection::connect(&admin).await.expect("test Postgres (set SEALSTONE_TEST_DATABASE_URL)");
+    let name = format!("sealstone_t_{}", hex::encode(sealstone_core::crypto::random::<6>()));
+    sqlx::query(&format!("CREATE DATABASE {name}")).execute(&mut c).await.unwrap();
+    let url = match admin.rsplit_once('/') {
+        Some((base, _)) => format!("{base}/{name}"),
+        None => panic!("bad admin url"),
+    };
+    (name, url)
+}
+
+async fn start_witness(name: &str, log_key: &NoteVerifier, dir: &std::path::Path) -> (NoteVerifier, String, tokio::task::JoinHandle<()>) {
+    use sealstone_witness::{LogConfig, Witness, server, store::SqliteStore};
+    let key = SigningKey::generate();
+    let store = SqliteStore::create(&dir.join(format!("{name}.db"))).unwrap();
+    let w = Arc::new(Witness::new(name, key, vec![LogConfig { origin: ORIGIN_LOG.into(), keys: vec![log_key.clone()] }], store).unwrap());
+    let v = w.verifier();
+    let app = server::router(w, "");
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let h = tokio::spawn(async move {
+        axum::serve(l, app).await.unwrap();
+    });
+    (v, url, h)
+}
+
+pub struct Opts {
+    pub signup: SignupMode,
+    pub quota_mib: u64,
+    pub witnesses: usize,
+    pub quorum: usize,
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        Opts { signup: SignupMode::Open, quota_mib: 1024, witnesses: 2, quorum: 2 }
+    }
+}
+
+pub fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+}
+
+impl TestServer {
+    pub async fn start() -> TestServer {
+        Self::start_with(Opts::default()).await
+    }
+
+    pub async fn start_with(o: Opts) -> TestServer {
+        let (db_name, db_url) = fresh_database().await;
+        let keys = tempfile::tempdir().unwrap();
+        let blobs = tempfile::tempdir().unwrap();
+        let wdir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+
+        // The log key is made on first load; load once to learn it for the witnesses.
+        let log_key = sealstone_server::keys::ServerKeys::load_or_create(keys.path(), ORIGIN_LOG).unwrap().log_verifier;
+        let mut wspecs = Vec::new();
+        let mut wverifiers = Vec::new();
+        let mut handles = Vec::new();
+        for i in 0..o.witnesses {
+            let (v, url, h) = start_witness(&format!("w{i}.test"), &log_key, wdir.path()).await;
+            wspecs.push(format!("{}={}", v.to_vkey(), url));
+            wverifiers.push(v);
+            handles.push(h);
+        }
+
+        let cfg = Config {
+            database_url: db_url,
+            listen: addr,
+            public_origin: base.clone(),
+            key_dir: keys.path().to_path_buf(),
+            storage: blobs.path().to_string_lossy().into_owned(),
+            log_origin: ORIGIN_LOG.into(),
+            witnesses: wspecs,
+            witness_quorum: o.quorum,
+            witness_max_age_secs: 3600,
+            checkpoint_interval_ms: 200,
+            signup: o.signup,
+            default_quota_mib: o.quota_mib,
+            session_idle_min: 30,
+            session_max_hours: 12,
+            trusted_proxies: vec![],
+            web_dir: None,
+            insecure_dev: true,
+        };
+        let state = sealstone_server::build_state(cfg).await.unwrap();
+        sealstone_server::spawn_background(&state);
+        let app = sealstone_server::app::router(state.clone());
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+        });
+        let quorum = o.quorum.max(1).min(wverifiers.len().max(1));
+        let trust = TrustPolicy::new(ORIGIN_LOG, log_key, wverifiers, quorum, 3600)
+            .unwrap_or_else(|_| TrustPolicy { origin: ORIGIN_LOG.into(), log: state.keys.log_verifier.clone(), witnesses: vec![], quorum: 1, max_age_secs: 3600 });
+        TestServer { state, base, cfg: ClientConfig { trust, now }, db_name, _dirs: vec![keys, blobs, wdir], witnesses: handles }
+    }
+
+    pub fn device(&self) -> Device {
+        Device::new(&self.base)
+    }
+
+    /// Waits until a witnessed checkpoint covers the whole log.
+    pub async fn wait_witnessed(&self) {
+        for _ in 0..100 {
+            let (size,): (i64,) = sqlx::query_as("SELECT size FROM tlog_head").fetch_one(&self.state.db).await.unwrap();
+            let (cp,): (Option<i64>,) = sqlx::query_as("SELECT max(size) FROM tlog_checkpoints").fetch_one(&self.state.db).await.unwrap();
+            if cp == Some(size) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("log was not witnessed in time");
+    }
+}
+
+/// One browser: its own cookie jar, sends the CSRF header and its Origin.
+pub struct Device {
+    pub http: reqwest::Client,
+    pub base: String,
+}
+
+impl Device {
+    pub fn new(base: &str) -> Device {
+        let http = reqwest::Client::builder().cookie_store(true).build().unwrap();
+        Device { http, base: base.to_string() }
+    }
+
+    pub fn url(&self, path: &str) -> String {
+        format!("{}{}{}", self.base, api::API_PREFIX, path)
+    }
+
+    async fn send(&self, rb: reqwest::RequestBuilder, mutating: bool) -> Result<Vec<u8>> {
+        let rb = if mutating {
+            rb.header(api::CSRF_HEADER, api::CSRF_VALUE).header("origin", &self.base).header("content-type", api::CONTENT_TYPE)
+        } else {
+            rb
+        };
+        let r = rb.send().await.map_err(|e| ClientError::Network(e.to_string()))?;
+        let status = r.status().as_u16();
+        let body = r.bytes().await.map_err(|e| ClientError::Network(e.to_string()))?.to_vec();
+        if (200..300).contains(&status) {
+            return Ok(body);
+        }
+        let e: api::ApiError = sealstone_core::fixed::decode(&body).unwrap_or(api::ApiError { code: "unknown".into(), message: String::from_utf8_lossy(&body).into() });
+        Err(ClientError::Server { status, code: e.code, message: e.message })
+    }
+}
+
+impl Transport for Device {
+    async fn get(&self, path: &str) -> Result<Vec<u8>> {
+        self.send(self.http.get(self.url(path)), false).await
+    }
+    async fn post(&self, path: &str, body: Vec<u8>) -> Result<Vec<u8>> {
+        self.send(self.http.post(self.url(path)).body(body), true).await
+    }
+    async fn put(&self, path: &str, body: Vec<u8>) -> Result<Vec<u8>> {
+        self.send(self.http.put(self.url(path)).body(body), true).await
+    }
+    async fn delete(&self, path: &str) -> Result<Vec<u8>> {
+        self.send(self.http.delete(self.url(path)), true).await
+    }
+}

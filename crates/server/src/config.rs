@@ -57,6 +57,11 @@ pub struct Config {
     #[arg(long, env = "SEALSTONE_WITNESS_QUORUM", default_value_t = 1)]
     pub witness_quorum: usize,
 
+    /// Devices refuse checkpoints whose witness cosignatures are older than
+    /// this (must match the web app's trust policy).
+    #[arg(long, env = "SEALSTONE_WITNESS_MAX_AGE_SECS", default_value_t = 3600)]
+    pub witness_max_age_secs: u64,
+
     /// How often to sign a new checkpoint when the log grew.
     #[arg(long, env = "SEALSTONE_CHECKPOINT_INTERVAL_MS", default_value_t = 2000)]
     pub checkpoint_interval_ms: u64,
