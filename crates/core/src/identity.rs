@@ -24,8 +24,13 @@ pub fn check_username(u: &str) -> Result<(), Error> {
     if !b[0].is_ascii_lowercase() {
         return Err(Error::Invalid("a username starts with a lowercase letter"));
     }
-    if !b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-')) {
-        return Err(Error::Invalid("a username uses only a-z, 0-9, dot, dash and underscore"));
+    if !b
+        .iter()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-'))
+    {
+        return Err(Error::Invalid(
+            "a username uses only a-z, 0-9, dot, dash and underscore",
+        ));
     }
     if matches!(b[b.len() - 1], b'.' | b'_' | b'-') {
         return Err(Error::Invalid("a username ends with a letter or digit"));
@@ -61,7 +66,12 @@ impl IdentityRecord {
             return Err(Error::BadKey);
         }
         crypto::check_sign_pk(&self.identity.sign_pk)?;
-        crypto::verify(&self.identity.sign_pk, ID_SIG_LABEL, &fixed::encode(&self.identity), &self.sig)
+        crypto::verify(
+            &self.identity.sign_pk,
+            ID_SIG_LABEL,
+            &fixed::encode(&self.identity),
+            &self.sig,
+        )
     }
 
     pub fn hash(&self) -> Hash {
@@ -76,7 +86,10 @@ impl IdentityRecord {
 }
 
 pub fn safety_number(id: &PublicIdentity) -> String {
-    let h = crypto::sha256_parts("sealstone/v1/safety-number", &[id.username.as_bytes(), &id.sign_pk, &id.kem_pk]);
+    let h = crypto::sha256_parts(
+        "sealstone/v1/safety-number",
+        &[id.username.as_bytes(), &id.sign_pk, &id.kem_pk],
+    );
     let h2 = crypto::sha256_parts("sealstone/v1/safety-number-2", &[&h]);
     let bytes: Vec<u8> = h.iter().chain(h2.iter()).copied().collect();
     let mut groups = Vec::with_capacity(12);
@@ -108,10 +121,26 @@ impl core::fmt::Debug for AccountSecrets {
 
 impl AccountSecrets {
     pub fn generate() -> Self {
-        AccountSecrets { sign_seed: crypto::random(), kem_seed: crypto::random() }
+        AccountSecrets {
+            sign_seed: crypto::random(),
+            kem_seed: crypto::random(),
+        }
     }
     pub fn from_seeds(sign_seed: [u8; 32], kem_seed: [u8; 32]) -> Self {
-        AccountSecrets { sign_seed, kem_seed }
+        AccountSecrets {
+            sign_seed,
+            kem_seed,
+        }
+    }
+
+    /// The password half of every device key (see `account::DeviceState`).
+    pub fn password_key(&self) -> crypto::SecretKey {
+        crypto::hkdf(
+            &self.sign_seed,
+            &self.kem_seed,
+            "sealstone/v1/password-key",
+            &[],
+        )
     }
 }
 
@@ -150,7 +179,12 @@ impl Account {
         let sig = signing.sign(ID_SIG_LABEL, &fixed::encode(&identity));
         let record = IdentityRecord { identity, sig };
         record.verify()?;
-        Ok(Account { username: record.identity.username.clone(), signing, kem, record })
+        Ok(Account {
+            username: record.identity.username.clone(),
+            signing,
+            kem,
+            record,
+        })
     }
 
     pub fn identity(&self) -> &PublicIdentity {
@@ -171,7 +205,16 @@ mod tests {
         for ok in ["ali", "sara.k", "a1b", "user_name-2"] {
             check_username(ok).unwrap();
         }
-        for bad in ["al", "Ali", "1ab", "ab.", "sаra", "a b", "ab@c", &"a".repeat(33)] {
+        for bad in [
+            "al",
+            "Ali",
+            "1ab",
+            "ab.",
+            "sаra",
+            "a b",
+            "ab@c",
+            &"a".repeat(33),
+        ] {
             assert!(check_username(bad).is_err(), "{bad}");
         }
     }

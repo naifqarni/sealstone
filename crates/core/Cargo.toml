@@ -26,6 +26,7 @@ libcrux-sha2 = "=0.0.11"
 getrandom = "0.4"
 # Password strength estimate (Dropbox's zxcvbn).
 zxcvbn = "3"
+unicode-normalization = "0.1"
 # OPAQUE (RFC 9807) password authentication: the server never sees the password.
 opaque-ke = { version = "4.0.1", features = ["argon2", "ristretto255"] }
 argon2 = "0.5"

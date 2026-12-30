@@ -12,6 +12,7 @@ pub mod content;
 pub mod crypto;
 pub mod fixed;
 pub mod identity;
+pub mod map;
 pub mod merkle;
 pub mod note;
 pub mod space;
