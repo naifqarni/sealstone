@@ -484,7 +484,7 @@ details summary:hover { color: var(--ink); }
 }
 
 /* Contacts' key changes and the banner that points to them */
-.banner { display: flex; align-items: center; gap: .5rem; margin: 0 0 1rem; padding: .6rem .9rem; border-radius: var(--radius, 10px); text-decoration: none; font-size: .925rem; }
+.banner { display: flex; align-items: center; gap: .5rem; margin: .75rem 1rem 0; padding: .6rem .9rem; border-radius: var(--radius, 10px); text-decoration: none; font-size: .925rem; }
 .banner.warn { background: color-mix(in oklab, var(--warn, #b7791f) 12%, transparent); color: var(--text); border: 1px solid color-mix(in oklab, var(--warn, #b7791f) 35%, transparent); }
 .banner.warn:hover { background: color-mix(in oklab, var(--warn, #b7791f) 18%, transparent); }
 .notice-card h2 { display: flex; align-items: center; gap: .5rem; }
@@ -494,3 +494,4 @@ details summary:hover { color: var(--ink); }
 .warn-text { color: var(--warn, #b7791f); }
 .block { display: block; }
 .actions.center { justify-content: center; }
+.tag.warn { background: var(--warn-soft); color: var(--warn); }

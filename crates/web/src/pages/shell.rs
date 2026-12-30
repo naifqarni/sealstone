@@ -112,12 +112,27 @@ pub fn Shell(children: Children) -> impl IntoView {
                 <button class="ghost icon-only menu-button" on:click=move |_| nav_open.set(true) aria-label=move || i.t(K::Menu)>
                     <I icon=Icon::Menu/>
                 </button>
-                <Show when=move || { app_kc.key_changes.get() > 0 }>
-                    <A href="/settings#key-changes" attr:class="banner warn">
-                        <I icon=Icon::Alert/>
-                        <span>{move || i.f(K::KeyChangesBanner, &[&app_kc.key_changes.get().to_string()])}</span>
-                    </A>
-                </Show>
+                {move || {
+                    // The most pressing one only: one calm line, not a stack.
+                    let n = app_kc.notices.get();
+                    let num = |x: usize| crate::i18n::digits(i.lang.get(), &x.to_string());
+                    let (href, text) = if n.held == 1 {
+                        ("/settings#held", i.f(K::HeldBannerOne, &[n.first_held.as_deref().unwrap_or_default()]))
+                    } else if n.held > 0 {
+                        ("/settings#held", i.f(K::HeldBanner, &[&num(n.held)]))
+                    } else if n.new_devices > 0 {
+                        ("/settings#devices", i.t(K::NewDeviceBanner).to_string())
+                    } else if n.key_changes == 1 {
+                        ("/settings#key-changes", i.f(K::KeyChangesBannerOne, &[n.first_changed.as_deref().unwrap_or_default()]))
+                    } else if n.key_changes > 0 {
+                        ("/settings#key-changes", i.f(K::KeyChangesBanner, &[&num(n.key_changes)]))
+                    } else {
+                        return None;
+                    };
+                    Some(view! {
+                        <A href=href attr:class="banner warn"><I icon=Icon::Alert/><span>{text}</span></A>
+                    })
+                }}
                 {children()}
             </div>
             <NewSpaceDialog open=new_space/>
