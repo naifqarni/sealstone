@@ -20,7 +20,7 @@ Review 2: core at `b31d840` (space logs, content, accounts, API types, Verus bui
 | SEAL-04 | Medium | core | fixed in `ceb4bda` | `witnessed_at` takes one witness's timestamp: one colluding witness hides a freeze |
 | SEAL-05 | High | core | mostly fixed (`396f466`: device keys, approval codes); logged device list still open | One account key, unlocked only by a password the server can attack offline; no rotation or device revocation |
 | SEAL-06 | Medium | core | fixed in `52477c6` | Small-order Ed25519 public keys accepted (anyone can sign as such a key) |
-| SEAL-07 | Medium | server | open | Server ACL changes come from client claims; any member could make the server re-admit a removed member |
+| SEAL-07 | Medium | server | fixed (server checks the ACL change against the signed entry) | Server ACL changes come from client claims; any member could make the server re-admit a removed member |
 | SEAL-08 | Medium | core | fixed in `908568c` (key_commit, wrap context) | Proofs cover recipient ids, not the wraps: members can be given different epoch keys |
 | SEAL-09 | Low | core | fixed in `908568c` (body_aad) | Entry body AAD not specified |
 | SEAL-10 | High (known) | web + core | open | The web bundle is served by the untrusted server |
@@ -42,8 +42,9 @@ Review 2: core at `b31d840` (space logs, content, accounts, API types, Verus bui
 | SEAL-27 | Low | web | open | Server-supplied error text is shown verbatim inside the trusted UI |
 | SEAL-28 | Low | web | open | A release build without `SEALSTONE_TRUST` silently bakes in the dev trust file (fails closed at run time, should fail the build) |
 | SEAL-29 | High | core + witness | fixed (core `1785ad7`; needs the auditing witness and `audit_quorum >= 1` in production builds) | Nothing checks that the map matches the log: no witness audits, and `check_own_identity` is never called, so a server can publish a lying map with a second identity |
-| SEAL-30 | Medium | server (+ core design) | open | `/log/leaf` and `/log/leaves` are public, so anyone can download every username and public key (undoes SEAL-24) |
-| SEAL-31 | Low | server | open | A password-only session can list device names and fill the pending device-request slots |
+| SEAL-30 | Medium | server (+ core design) | fixed (server `340f801`, not merged yet) | `/log/leaf` and `/log/leaves` are public, so anyone can download every username and public key (undoes SEAL-24) |
+| SEAL-31 | Low | server | fixed (server `340f801`, not merged yet) | A password-only session can list device names and fill the pending device-request slots |
+| SEAL-32 | High | witness | fixed (witness PR 2 `c2ca14e`) | The auditing witness sent no credential, so with SEAL-30 every audit would fail and no checkpoint could verify |
 | SEAL-15 | Medium | web | fixed (`ed0f2ba`) | `AddMember.log_index` is not checked by the core; the app must check the identity's inclusion (and, with SEAL-01, that it is the only one) |
 
 ---
