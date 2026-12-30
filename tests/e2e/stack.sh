@@ -33,6 +33,6 @@ export SEALSTONE_KEY_DIR="$E/keys" SEALSTONE_LOG_ORIGIN=$ORIGIN SEALSTONE_WITNES
 (cd "$WEB" && SEALSTONE_TRUST="$E/trust.conf" trunk build --release)
 "$WIT" serve --config "$E/wit/config.toml" > "$E/wit.log" 2>&1 &
 SEALSTONE_PUBLIC_ORIGIN=http://127.0.0.1:8080 SEALSTONE_STORAGE="$E/blobs" SEALSTONE_AUDITOR_TOKENS="$TOKEN" \
-SEALSTONE_SIGNUP=open SEALSTONE_WEB_DIR="$WEB/dist" SEALSTONE_INSECURE_DEV=true \
+SEALSTONE_SIGNUP=${SIGNUP:-open} SEALSTONE_WEB_DIR="$WEB/dist" SEALSTONE_INSECURE_DEV=true \
   "$SRV" serve > "$E/srv.log" 2>&1 &
 echo "stack up: http://127.0.0.1:8080 (logs in $E)"
