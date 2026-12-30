@@ -112,17 +112,19 @@ pub async fn create_invite(state: &AppState, days: u32, note: &str) -> anyhow::R
 async fn invite_ok(state: &AppState, invite: &Option<String>) -> ApiResult<()> {
     match state.cfg.signup {
         SignupMode::Open => Ok(()),
-        SignupMode::Closed => Err(ApiError::Forbidden),
+        SignupMode::Closed => Err(ApiError::Denied("signup_closed")),
         SignupMode::Invite => {
-            let code = invite.as_deref().ok_or(ApiError::Forbidden)?;
+            // Distinct codes so the page can say what is wrong; neither says
+            // anything about other accounts.
+            let code = invite.as_deref().map(str::trim).filter(|c| !c.is_empty()).ok_or(ApiError::Denied("invite_required"))?;
             if code.len() > 64 {
-                return Err(ApiError::Forbidden);
+                return Err(ApiError::Denied("invite_invalid"));
             }
             let ok: Option<(i32,)> = sqlx::query_as("SELECT 1 FROM invites WHERE code_hash = $1 AND used_by IS NULL AND expires_at > now()")
                 .bind(&hash_invite(code)[..])
                 .fetch_optional(&state.db)
                 .await?;
-            ok.map(|_| ()).ok_or(ApiError::Forbidden)
+            ok.map(|_| ()).ok_or(ApiError::Denied("invite_invalid"))
         }
     }
 }
@@ -175,13 +177,14 @@ pub async fn signup_finish(State(state): State<AppState>, ip: ClientIp, headers:
     let mut tx = state.db.begin().await?;
     if state.cfg.signup == SignupMode::Invite {
         // Consumed below once the account id exists; lock it now so two sign-ups can't share it.
-        let code = req.invite.as_deref().unwrap_or_default();
+        let code = req.invite.as_deref().unwrap_or_default().trim();
         let locked: Option<(i32,)> = sqlx::query_as("SELECT 1 FROM invites WHERE code_hash = $1 AND used_by IS NULL AND expires_at > now() FOR UPDATE")
             .bind(&hash_invite(code)[..])
             .fetch_optional(&mut *tx)
             .await?;
         if locked.is_none() {
-            return Err(ApiError::Forbidden);
+            // Used by someone else a moment ago.
+            return Err(ApiError::Denied("invite_invalid"));
         }
     }
     let taken: Option<(i64,)> =
@@ -215,7 +218,7 @@ pub async fn signup_finish(State(state): State<AppState>, ip: ClientIp, headers:
     crate::identities::store_first(&mut tx, account_id, &req.identity, id_index).await?;
 
     if state.cfg.signup == SignupMode::Invite {
-        let code = req.invite.as_deref().unwrap_or_default();
+        let code = req.invite.as_deref().unwrap_or_default().trim();
         sqlx::query("UPDATE invites SET used_by = $2, used_at = now() WHERE code_hash = $1")
             .bind(&hash_invite(code)[..])
             .bind(account_id)

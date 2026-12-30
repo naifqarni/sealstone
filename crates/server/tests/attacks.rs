@@ -251,15 +251,21 @@ async fn blob_checks_and_quota() {
 async fn signup_modes_and_invites() {
     let srv = TestServer::start_with(Opts { signup: SignupMode::Invite, ..Default::default() }).await;
     let d = srv.device();
-    assert!(Session::signup(&d, srv.cfg.clone(), "sara", PW, None, "Laptop", now()).await.is_err());
-    assert!(Session::signup(&d, srv.cfg.clone(), "sara", PW, Some("0000-bad".into()), "Laptop", now()).await.is_err());
+    // The page shows the invite field on these codes, so they must be exact.
+    let code_of = |r: sealstone_core::client::Result<sealstone_core::client::Signup>| match r {
+        Err(ClientError::Server { status: 403, code, .. }) => code,
+        other => panic!("expected a 403, got {:?}", other.err()),
+    };
+    assert_eq!(code_of(Session::signup(&d, srv.cfg.clone(), "sara", PW, None, "Laptop", now()).await), "invite_required");
+    assert_eq!(code_of(Session::signup(&d, srv.cfg.clone(), "sara", PW, Some("0000-bad".into()), "Laptop", now()).await), "invite_invalid");
     let code = sealstone_server::auth::create_invite(&srv.state, 1, "test").await.unwrap();
-    Session::signup(&d, srv.cfg.clone(), "sara", PW, Some(code.clone()), "Laptop", now()).await.unwrap();
+    // Spaces around a pasted code don't matter.
+    Session::signup(&d, srv.cfg.clone(), "sara", PW, Some(format!(" {code} ")), "Laptop", now()).await.unwrap();
     // Single use.
-    assert!(Session::signup(&srv.device(), srv.cfg.clone(), "ali", PW, Some(code), "Laptop", now()).await.is_err());
+    assert_eq!(code_of(Session::signup(&srv.device(), srv.cfg.clone(), "ali", PW, Some(code), "Laptop", now()).await), "invite_invalid");
 
     let closed = TestServer::start_with(Opts { signup: SignupMode::Closed, ..Default::default() }).await;
-    assert!(Session::signup(&closed.device(), closed.cfg.clone(), "sara", PW, None, "Laptop", now()).await.is_err());
+    assert_eq!(code_of(Session::signup(&closed.device(), closed.cfg.clone(), "sara", PW, None, "Laptop", now()).await), "signup_closed");
 
     // Taken usernames.
     let open = TestServer::start().await;

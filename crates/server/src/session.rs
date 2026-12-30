@@ -5,7 +5,7 @@
 
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, header};
 use axum::response::{IntoResponse, Response};
 use sealstone_core::crypto;
 use sha2::{Digest, Sha256};
@@ -172,7 +172,16 @@ pub async fn csrf_layer(axum::extract::State(state): axum::extract::State<AppSta
             Some(v) => v.as_bytes() == b"same-origin" || v.as_bytes() == b"none",
         };
         if !(has_header && origin_ok && site_ok) {
-            return (StatusCode::FORBIDDEN, "cross-site request refused").into_response();
+            // Usually a proxy or SEALSTONE_PUBLIC_ORIGIN mismatch when it
+            // happens to everyone: say what was seen (docs/SERVER.md).
+            tracing::warn!(
+                origin = ?h.get(header::ORIGIN),
+                expected = %state.cfg.public_origin,
+                sec_fetch_site = ?h.get("sec-fetch-site"),
+                csrf_header = has_header,
+                "refused a state-changing request as cross-site"
+            );
+            return crate::error::ApiError::Denied("cross_site").into_response();
         }
     }
     next.run(req).await
