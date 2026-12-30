@@ -291,6 +291,9 @@ async fn with_session<R>(f: impl AsyncFnOnce(&mut Session) -> Result<R, p::Clien
         let _ = store::delete("reload").await;
         return r;
     }
+    // Keep contacts' key changes until the person dismisses them: the
+    // export below pins the new keys, so they won't be reported again.
+    save_changes(&mut s).await;
     // Remember what this device has now seen, so it can't be rolled back.
     let _ = store::put(&format!("trust/{}", s.username()), &s.export_trust().encode()).await;
     // New account keys come with a new password key, which reopens the
@@ -362,6 +365,7 @@ async fn opened(mut s: Session, fresh_device: bool) -> Result<p::Account, p::Cli
         Err(core::ClientError::Check(_)) => {}
         Err(e) => return Err(map_err(e)),
     }
+    save_changes(&mut s).await;
     let _ = store::put(&format!("trust/{user}"), &s.export_trust().encode()).await;
     save_reload(&s).await;
     let a = account(&s);
@@ -515,6 +519,7 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
                     // device does with the password (Settings, Devices).
                     let _ = store::delete(&format!("device/{user}")).await;
                     let _ = store::delete(&format!("trust/{user}")).await;
+                    let _ = store::delete(&format!("changes/{user}")).await;
                 }
                 let _ = s.logout(t).await;
             }
@@ -566,20 +571,8 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
             .await
         }
         Cmd::KeyChanges => {
-            with_session(async |s| {
-                Ok(Reply::KeyChanges(
-                    s.key_changes()
-                        .iter()
-                        .map(|k| p::KeyChange {
-                            username: k.username.clone(),
-                            old_safety_number: k.old_safety_number.clone(),
-                            new_safety_number: k.new_safety_number.clone(),
-                            by_recovery: k.by_recovery,
-                        })
-                        .collect(),
-                ))
-            })
-            .await
+            let user = session_user()?;
+            Ok(Reply::KeyChanges(load_changes(&user).await))
         }
         Cmd::Held => {
             with_session(async |s| {
@@ -606,12 +599,13 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
             .await
         }
         Cmd::Notices => {
+            let changes = load_changes(&session_user()?).await;
             with_session(async |s| {
                 Ok(Reply::Notices(p::Notices {
-                    key_changes: s.key_changes().len(),
+                    key_changes: changes.len(),
                     held: s.held_replacements().len(),
                     new_devices: s.new_devices().len(),
-                    first_changed: s.key_changes().first().map(|k| k.username.clone()),
+                    first_changed: changes.first().map(|k| k.username.clone()),
                     first_held: s.held_replacements().first().map(|h| h.username.clone()),
                 }))
             })
@@ -620,6 +614,7 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
         Cmd::ClearKeyChanges => {
             with_session(async |s| {
                 s.clear_key_changes();
+                let _ = store::delete(&format!("changes/{}", s.username())).await;
                 Ok(Reply::Done)
             })
             .await
@@ -1001,5 +996,46 @@ mod tests {
     fn trust_config_rejects_unknown_keys() {
         assert!(super::parse_trust("origin a\nfoo b\n").is_err());
         assert!(super::parse_trust("").is_err());
+    }
+}
+
+fn session_user() -> Result<String, p::ClientError> {
+    STATE.with(|st| st.borrow().session.as_ref().map(|s| s.username().to_string())).ok_or(p::ClientError::SignedOut)
+}
+
+/// Contacts' key changes this browser hasn't dismissed yet.
+async fn load_changes(user: &str) -> Vec<p::KeyChange> {
+    store::get(&format!("changes/{user}")).await.ok().flatten().and_then(|b| postcard::from_bytes(&b).ok()).unwrap_or_default()
+}
+
+/// Moves the session's new key changes into storage, one entry per person:
+/// the first number they had before, and the newest one now.
+async fn save_changes(s: &mut Session) {
+    if s.key_changes().is_empty() {
+        return;
+    }
+    let user = s.username().to_string();
+    let mut v = load_changes(&user).await;
+    for k in s.key_changes() {
+        if let Some(e) = v.iter_mut().find(|e| e.username == k.username) {
+            e.new_safety_number = k.new_safety_number.clone();
+            e.by_recovery |= k.by_recovery;
+        } else {
+            // Full: drop the oldest, never the newest warning.
+            if v.len() >= 200 {
+                v.remove(0);
+            }
+            v.push(p::KeyChange {
+                username: k.username.clone(),
+                old_safety_number: k.old_safety_number.clone(),
+                new_safety_number: k.new_safety_number.clone(),
+                by_recovery: k.by_recovery,
+            });
+        }
+    }
+    if let Ok(b) = postcard::to_allocvec(&v) {
+        if store::put(&format!("changes/{user}"), &b).await.is_ok() {
+            s.clear_key_changes();
+        }
     }
 }
