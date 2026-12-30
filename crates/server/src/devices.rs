@@ -58,7 +58,16 @@ pub async fn request(State(state): State<AppState>, s: Session, ip: ClientIp, Pc
     sqlx::query("DELETE FROM device_requests WHERE session_id = $1 OR expires_at <= now()").bind(s.id).execute(&mut *tx).await?;
     let (pending,): (i64,) = sqlx::query_as("SELECT count(*) FROM device_requests WHERE account_id = $1").bind(s.account_id).fetch_one(&mut *tx).await?;
     if pending >= limits::MAX_DEVICE_REQUESTS_PENDING {
-        return Err(ApiError::RateLimited { retry_after_secs: limits::DEVICE_REQUEST_TTL_SECS as u64 });
+        // Evict the oldest rather than refuse (SEAL-31): someone holding
+        // only the password can't keep the owner's new browser out.
+        sqlx::query(
+            "DELETE FROM device_requests WHERE id IN
+               (SELECT id FROM device_requests WHERE account_id = $1 ORDER BY created_at LIMIT $2)",
+        )
+        .bind(s.account_id)
+        .bind(pending - limits::MAX_DEVICE_REQUESTS_PENDING + 1)
+        .execute(&mut *tx)
+        .await?;
     }
     let taken: Option<(i32,)> = sqlx::query_as("SELECT 1 FROM devices WHERE account_id = $1 AND device_id = $2")
         .bind(s.account_id)
@@ -192,6 +201,8 @@ pub async fn register(State(state): State<AppState>, s: Session, ip: ClientIp, P
 
 /// GET /devices
 pub async fn list(State(state): State<AppState>, s: Session) -> ApiResult<Pc<api::DeviceList>> {
+    // Device names are for the account's own devices only (SEAL-31).
+    need_device(&s)?;
     let rows: Vec<(Vec<u8>, String, OffsetDateTime, OffsetDateTime)> =
         sqlx::query_as("SELECT device_id, name, created_at, last_seen_at FROM devices WHERE account_id = $1 ORDER BY created_at")
             .bind(s.account_id)

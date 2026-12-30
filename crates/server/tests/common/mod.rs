@@ -71,6 +71,8 @@ impl Default for Opts {
     }
 }
 
+pub const AUDITOR_TOKEN: &str = "test-auditor-token-0123456789abcdef";
+
 pub fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
 }
@@ -113,6 +115,7 @@ impl TestServer {
             witness_max_age_secs: 3600,
             auditors: if o.witnesses > 0 { vec!["w0.test".into()] } else { vec![] },
             audit_quorum: usize::from(o.witnesses > 0 && o.quorum > 0),
+            auditor_tokens: vec![AUDITOR_TOKEN.into()],
             checkpoint_interval_ms: 200,
             signup: o.signup,
             default_quota_mib: o.quota_mib,

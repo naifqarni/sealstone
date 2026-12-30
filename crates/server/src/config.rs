@@ -63,6 +63,11 @@ pub struct Config {
     #[arg(long, env = "SEALSTONE_AUDITORS", default_value = "", value_delimiter = ',')]
     pub auditors: Vec<String>,
 
+    /// Bearer tokens (comma separated, at least 32 characters each) that let
+    /// auditors read /log/leaf and /log/leaves without a device session.
+    #[arg(long, env = "SEALSTONE_AUDITOR_TOKENS", default_value = "", value_delimiter = ',', hide_env_values = true)]
+    pub auditor_tokens: Vec<String>,
+
     /// How many auditing witnesses must cosign. Release web builds need >= 1.
     #[arg(long, env = "SEALSTONE_AUDIT_QUORUM", default_value_t = 0)]
     pub audit_quorum: usize,
@@ -185,6 +190,9 @@ impl Config {
             anyhow::bail!("SEALSTONE_LOG_ORIGIN must be a non-empty line without spaces or '+'");
         }
         let witnesses = self.witnesses.iter().filter(|w| !w.trim().is_empty()).count();
+        if self.auditor_tokens.iter().any(|t| !t.trim().is_empty() && t.trim().len() < 32) {
+            anyhow::bail!("each SEALSTONE_AUDITOR_TOKENS entry must be at least 32 characters");
+        }
         if self.witness_quorum > witnesses {
             anyhow::bail!("SEALSTONE_WITNESS_QUORUM ({}) is larger than the number of witnesses ({witnesses})", self.witness_quorum);
         }

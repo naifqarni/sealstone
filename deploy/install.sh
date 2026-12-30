@@ -61,6 +61,8 @@ SEALSTONE_WITNESS_QUORUM=1
 # Witnesses that replay the whole log under the map rules before cosigning.
 SEALSTONE_AUDITORS=$WITNESS_NAME
 SEALSTONE_AUDIT_QUORUM=1
+# Lets the auditing witness read the log's leaves (they name users).
+SEALSTONE_AUDITOR_TOKENS=$(openssl rand -hex 32)
 SEALSTONE_SIGNUP=invite
 # For S3-compatible storage instead of local disk:
 # SEALSTONE_STORAGE=s3://bucket/prefix

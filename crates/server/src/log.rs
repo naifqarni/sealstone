@@ -5,6 +5,7 @@ use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use sealstone_core::api;
 use serde::Deserialize;
+use sha2::Digest;
 
 use crate::body::Pc;
 use crate::error::{ApiError, ApiResult};
@@ -71,10 +72,30 @@ pub struct LeafQuery {
     index: u64,
 }
 
+/// Leaves carry usernames, so reading them needs a device session or an
+/// auditor's bearer token (SEAL-30). Checkpoints and consistency proofs
+/// stay public.
+pub struct LeafReader;
+
+impl axum::extract::FromRequestParts<AppState> for LeafReader {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut axum::http::request::Parts, state: &AppState) -> Result<Self, ApiError> {
+        if let Some(t) = parts.headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")) {
+            let t = sha2::Sha256::digest(t.trim().as_bytes());
+            let mut ok = subtle::Choice::from(0);
+            for k in state.cfg.auditor_tokens.iter().map(|k| k.trim()).filter(|k| k.len() >= 32) {
+                ok |= subtle::ConstantTimeEq::ct_eq(&sha2::Sha256::digest(k.as_bytes())[..], &t[..]);
+            }
+            return if bool::from(ok) { Ok(LeafReader) } else { Err(ApiError::Unauthorized) };
+        }
+        Device::from_request_parts(parts, state).await.map(|_| LeafReader)
+    }
+}
+
 /// GET /log/leaf?index=: one leaf's bytes (devices fetch each checkpoint's
-/// last leaf, its MapRoot). Public, like the leaves themselves: auditors
-/// and witnesses replay them.
-pub async fn leaf(State(state): State<AppState>, Query(q): Query<LeafQuery>) -> ApiResult<Pc<api::LeafBytes>> {
+/// last leaf, its MapRoot).
+pub async fn leaf(State(state): State<AppState>, _r: LeafReader, Query(q): Query<LeafQuery>) -> ApiResult<Pc<api::LeafBytes>> {
     let mut conn = state.db.acquire().await?;
     if q.index >= tree_size(&mut conn).await? {
         return Err(ApiError::NotFound);
@@ -92,7 +113,7 @@ pub struct LeavesQuery {
 }
 
 /// GET /log/leaves?start=&end= (at most 1000), within the served tree.
-pub async fn leaves(State(state): State<AppState>, Query(q): Query<LeavesQuery>) -> ApiResult<Pc<api::LeafBatch>> {
+pub async fn leaves(State(state): State<AppState>, _r: LeafReader, Query(q): Query<LeavesQuery>) -> ApiResult<Pc<api::LeafBatch>> {
     let mut conn = state.db.acquire().await?;
     let size = tree_size(&mut conn).await?;
     if q.end < q.start || q.end - q.start > MAX_LEAVES_PER_REQUEST || q.end > size {

@@ -488,9 +488,17 @@ async fn log_ends_on_map_roots_and_proves_absence() {
     assert_eq!(status(d.get(&format!("/log/leaf?index={size}")).await), 404);
     assert_eq!(status(d.get(&format!("/log/leaves?start=0&end={}", size + 1)).await), 400);
     assert_eq!(status(d.get("/log/leaves?start=0&end=1001").await), 400);
-    // Leaves are public (auditors), map proofs need a device session.
+    // Leaves name users: a device session or an auditor token (SEAL-30).
     let anon = srv.device();
-    assert_eq!(status(anon.get("/log/leaves?start=0&end=1").await), 200);
+    assert_eq!(status(anon.get("/log/leaves?start=0&end=1").await), 401);
+    assert_eq!(status(anon.get("/log/leaf?index=0").await), 401);
+    let url = anon.url("/log/leaves?start=0&end=1");
+    let r = anon.http.get(&url).bearer_auth(common::AUDITOR_TOKEN).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let r = anon.http.get(&url).bearer_auth("wrong-token-wrong-token-wrong-token").send().await.unwrap();
+    assert_eq!(r.status(), 401);
+    // Checkpoints and consistency stay public.
+    assert_eq!(status(anon.get("/log/checkpoint").await), 200);
     assert_eq!(status(anon.post("/map/proofs", fixed::encode(&api::MapProofRequest { size, keys })).await), 401);
 }
 
@@ -504,7 +512,7 @@ async fn devices_need_approval_and_requests_are_private() {
     // keys and nothing else.
     let phone_d = srv.device();
     let Login::NeedsApproval(mut pending) = Session::login(&phone_d, srv.cfg.clone(), "sara", PW, None).await.unwrap() else { panic!("needs approval") };
-    for path in ["/spaces", "/devices/requests", "/sessions", "/identities/sara"] {
+    for path in ["/spaces", "/devices", "/devices/requests", "/sessions", "/identities/sara", "/log/leaf?index=0"] {
         assert_eq!(status(phone_d.get(path).await), 403, "{path}");
     }
     assert_eq!(status(phone_d.delete(&format!("/devices/{}", hex(&laptop_state.device_id))).await), 403);
@@ -561,17 +569,17 @@ async fn devices_need_approval_and_requests_are_private() {
     });
     assert_eq!(status(d4.post("/devices/register", forged).await), 403);
 
-    // At most five pending requests per account (the tablet's is one).
-    for i in 0..5 {
+    // At most five pending per account; a new one evicts the oldest, so
+    // the owner's new browser is never locked out (SEAL-31).
+    for i in 0..7 {
         let dn = srv.device();
         let Login::NeedsApproval(mut p) = Session::login(&dn, srv.cfg.clone(), "sara", PW, None).await.unwrap() else { panic!() };
-        let r = p.request_device(&dn, &format!("Extra {i}")).await;
-        if i < 4 {
-            r.unwrap();
-        } else {
-            assert!(matches!(r, Err(ClientError::Server { status: 429, .. })), "{r:?}");
-        }
+        p.request_device(&dn, &format!("Extra {i}")).await.unwrap();
     }
+    let left = laptop.pending_devices(&laptop_d).await.unwrap();
+    let (n,): (i64,) = sqlx::query_as("SELECT count(*) FROM device_requests").fetch_one(&srv.state.db).await.unwrap();
+    assert_eq!(n, 5);
+    assert!(left.iter().any(|r| r.name == "Extra 6"));
 
     // Removing the phone signs it out.
     laptop.remove_device(&laptop_d, &phone_state_id(&phone)).await.unwrap();
