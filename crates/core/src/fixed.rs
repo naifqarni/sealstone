@@ -17,10 +17,15 @@ pub fn deserialize<'de, D: Deserializer<'de>, const N: usize>(d: D) -> Result<[u
         fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
             v.try_into().map_err(|_| E::invalid_length(v.len(), &self))
         }
-        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
             let mut out = [0u8; N];
             for (i, b) in out.iter_mut().enumerate() {
-                *b = seq.next_element()?.ok_or_else(|| A::Error::invalid_length(i, &self))?;
+                *b = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(i, &self))?;
             }
             if seq.next_element::<u8>()?.is_some() {
                 return Err(A::Error::invalid_length(N + 1, &self));
@@ -59,7 +64,10 @@ pub mod vec {
                     fn visit_byte_buf<E>(self, v: Vec<u8>) -> Result<ByteBuf, E> {
                         Ok(ByteBuf(v))
                     }
-                    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<ByteBuf, A::Error> {
+                    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<ByteBuf, A::Error> {
                         let mut v = Vec::new();
                         while let Some(b) = seq.next_element()? {
                             v.push(b);
@@ -81,8 +89,11 @@ pub fn encode<T: serde::Serialize>(v: &T) -> Vec<u8> {
 /// Decodes, and accepts only the one canonical encoding of the value
 /// (no trailing bytes, no over-long integers), so hashes and signatures
 /// over the bytes and over the value always agree.
-pub fn decode<T: serde::de::DeserializeOwned + serde::Serialize>(b: &[u8]) -> Result<T, crate::Error> {
-    let (v, rest) = postcard::take_from_bytes(b).map_err(|_| crate::Error::Malformed("encoding"))?;
+pub fn decode<T: serde::de::DeserializeOwned + serde::Serialize>(
+    b: &[u8],
+) -> Result<T, crate::Error> {
+    let (v, rest) =
+        postcard::take_from_bytes(b).map_err(|_| crate::Error::Malformed("encoding"))?;
     if !rest.is_empty() {
         return Err(crate::Error::Malformed("trailing bytes"));
     }

@@ -51,7 +51,10 @@ fn chunk_key(file_key: &SecretKey) -> SecretKey {
 }
 
 fn chunk_aad(index: u32, count: u32) -> Hash {
-    crypto::sha256_parts("sealstone/v1/chunk-aad", &[&index.to_be_bytes(), &count.to_be_bytes()])
+    crypto::sha256_parts(
+        "sealstone/v1/chunk-aad",
+        &[&index.to_be_bytes(), &count.to_be_bytes()],
+    )
 }
 
 /// Number of chunks for a file of `size` bytes (an empty file has none).
@@ -72,7 +75,14 @@ pub struct Encryptor {
 
 impl Encryptor {
     pub fn new(size: u64) -> Result<Self, Error> {
-        Ok(Encryptor { key: SecretKey::generate(), size, count: chunk_count(size)?, next: 0, hasher: Sha256Stream::new(), chunks: Vec::new() })
+        Ok(Encryptor {
+            key: SecretKey::generate(),
+            size,
+            count: chunk_count(size)?,
+            next: 0,
+            hasher: Sha256Stream::new(),
+            chunks: Vec::new(),
+        })
     }
 
     pub fn chunk_count(&self) -> u32 {
@@ -86,14 +96,25 @@ impl Encryptor {
             return Err(Error::Invalid("more chunks than the file size allows"));
         }
         let is_last = self.next + 1 == self.count;
-        let expected = if is_last { (self.size - u64::from(self.next) * CHUNK_SIZE as u64) as usize } else { CHUNK_SIZE };
+        let expected = if is_last {
+            (self.size - u64::from(self.next) * CHUNK_SIZE as u64) as usize
+        } else {
+            CHUNK_SIZE
+        };
         if data.len() != expected {
             return Err(Error::Invalid("chunk has the wrong length"));
         }
         self.hasher.update(data);
-        let ct = crypto::seal(&chunk_key(&self.key), &pad(data), &chunk_aad(self.next, self.count));
+        let ct = crypto::seal(
+            &chunk_key(&self.key),
+            &pad(data),
+            &chunk_aad(self.next, self.count),
+        );
         let id = crypto::sha256(&ct);
-        self.chunks.push(ChunkRef { blob: id, size: data.len() as u32 });
+        self.chunks.push(ChunkRef {
+            blob: id,
+            size: data.len() as u32,
+        });
         self.next += 1;
         Ok((id, ct))
     }
@@ -128,7 +149,12 @@ impl<'a> Decryptor<'a> {
         if chunk_count(version.size)? as usize != version.chunks.len() {
             return Err(Error::Invalid("wrong number of chunks for the file size"));
         }
-        Ok(Decryptor { version, key: SecretKey::from_bytes(version.key), next: 0, hasher: Sha256Stream::new() })
+        Ok(Decryptor {
+            version,
+            key: SecretKey::from_bytes(version.key),
+            next: 0,
+            hasher: Sha256Stream::new(),
+        })
     }
 
     /// The blob to fetch next, or None when done.
@@ -137,12 +163,20 @@ impl<'a> Decryptor<'a> {
     }
 
     pub fn next_chunk(&mut self, blob: &[u8]) -> Result<Vec<u8>, Error> {
-        let c = self.version.chunks.get(self.next as usize).ok_or(Error::Invalid("no more chunks"))?;
+        let c = self
+            .version
+            .chunks
+            .get(self.next as usize)
+            .ok_or(Error::Invalid("no more chunks"))?;
         if crypto::sha256(blob) != c.blob {
             return Err(Error::Decrypt);
         }
         let count = self.version.chunks.len() as u32;
-        let data = unpad(crypto::open(&chunk_key(&self.key), blob, &chunk_aad(self.next, count))?)?;
+        let data = unpad(crypto::open(
+            &chunk_key(&self.key),
+            blob,
+            &chunk_aad(self.next, count),
+        )?)?;
         if data.len() != c.size as usize {
             return Err(Error::Decrypt);
         }
@@ -206,7 +240,16 @@ mod tests {
 
     #[test]
     fn sizes() {
-        for s in [0, 1, 2, 100, CHUNK_SIZE - 1, CHUNK_SIZE, CHUNK_SIZE + 1, 2 * CHUNK_SIZE + 17] {
+        for s in [
+            0,
+            1,
+            2,
+            100,
+            CHUNK_SIZE - 1,
+            CHUNK_SIZE,
+            CHUNK_SIZE + 1,
+            2 * CHUNK_SIZE + 17,
+        ] {
             roundtrip(s);
         }
     }
@@ -215,7 +258,10 @@ mod tests {
     fn reorder_and_truncate_fail() {
         let data = vec![7u8; 2 * CHUNK_SIZE + 5];
         let mut enc = Encryptor::new(data.len() as u64).unwrap();
-        let blobs: Vec<_> = data.chunks(CHUNK_SIZE).map(|p| enc.next_chunk(p).unwrap()).collect();
+        let blobs: Vec<_> = data
+            .chunks(CHUNK_SIZE)
+            .map(|p| enc.next_chunk(p).unwrap())
+            .collect();
         let v = enc.finish("x", 0).unwrap();
         // Swapped chunks (even with ids swapped to match).
         let mut v2 = v.clone();

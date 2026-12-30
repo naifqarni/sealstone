@@ -34,6 +34,16 @@ pub enum LogLeaf {
         seq: u64,
         #[serde(with = "fixed")]
         entry_hash: Hash,
+        /// The entry header's key epoch (the server sees it anyway).
+        epoch: u64,
+    },
+    /// Root of the verifiable map (`core::map`) over leaves `0..covers`.
+    /// Every published checkpoint's last leaf is one of these, at index
+    /// `covers` = size - 1.
+    MapRoot {
+        #[serde(with = "fixed")]
+        root: Hash,
+        covers: u64,
     },
 }
 
@@ -86,8 +96,11 @@ pub struct SignupFinish {
     #[serde(with = "fixed::vec")]
     pub registration_upload: Vec<u8>,
     pub identity: IdentityRecord,
-    pub password_bundle: SealedBundle,
+    /// The password key wrapped under the OPAQUE export key.
+    pub password_wrap: SealedBundle,
     pub recovery_bundle: SealedBundle,
+    /// This browser, the account's first device.
+    pub device: DeviceRegistration,
     /// First entry of the personal space ("My files"), as `SignedEntry` bytes.
     #[serde(with = "fixed::vec")]
     pub personal_space: Vec<u8>,
@@ -114,18 +127,25 @@ pub struct LoginFinish {
     pub login_id: [u8; 16],
     #[serde(with = "fixed::vec")]
     pub credential_finalization: Vec<u8>,
+    /// The device signing in, if it has been approved before. The server
+    /// ties the session to it and returns its bundle. Ignored by
+    /// `/reauth/finish`.
+    pub device_id: Option<DeviceId>,
 }
+
+pub type DeviceId = [u8; 16];
 
 /// Returned by sign-up, sign-in, recovery and `GET /session`.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct SessionInfo {
     pub identity: IdentityRecord,
     pub identity_log_index: u64,
-    pub password_bundle: SealedBundle,
-    /// Per-session secret; with the sealed copy the device keeps, it reopens
-    /// the account after a page reload. Never logged.
-    #[serde(with = "fixed")]
-    pub unlock_secret: [u8; 32],
+    /// The password key wrapped under the OPAQUE export key.
+    pub password_wrap: SealedBundle,
+    /// The session's device and its sealed copy of the account secrets.
+    /// None: this browser is not an approved device yet (see `/devices/request`),
+    /// or the device was removed.
+    pub device: Option<DeviceBundle>,
     #[serde(with = "fixed")]
     pub session_id: [u8; 16],
     pub expires_at: u64,
@@ -179,10 +199,11 @@ pub struct PasswordFinish {
     pub challenge: [u8; 32],
     #[serde(with = "fixed::vec")]
     pub registration_upload: Vec<u8>,
-    pub password_bundle: SealedBundle,
+    /// The same password key, wrapped under the new export key.
+    pub password_wrap: SealedBundle,
     /// Optional new recovery copy (when the person also makes a new code).
     pub recovery_bundle: Option<SealedBundle>,
-    /// `account_proof(username, challenge, "password-finish", encode(&(registration_upload, password_bundle, recovery_bundle)))`.
+    /// `account_proof(username, challenge, "password-finish", encode(&(registration_upload, password_wrap, recovery_bundle)))`.
     #[serde(with = "fixed")]
     pub signature: [u8; 64],
 }
@@ -224,22 +245,42 @@ pub struct RecoveryRegisterFinish {
     pub challenge: [u8; 32],
     #[serde(with = "fixed::vec")]
     pub registration_upload: Vec<u8>,
-    pub password_bundle: SealedBundle,
+    pub password_wrap: SealedBundle,
     pub recovery_bundle: SealedBundle,
-    /// `account_proof(username, challenge, "recovery-finish", encode(&(registration_upload, password_bundle, recovery_bundle)))`.
+    /// The recovering browser becomes a device. Other devices keep working.
+    pub device: DeviceRegistration,
+    /// `account_proof(username, challenge, "recovery-finish", encode(&(registration_upload, password_wrap, recovery_bundle, device)))`.
     #[serde(with = "fixed")]
     pub signature: [u8; 64],
 }
 
 pub const ACCOUNT_PROOF_LABEL: &str = "sealstone/v1/account-proof";
 
-fn account_proof_message(username: &str, challenge: &[u8; 32], step: &str, payload: &[u8]) -> Vec<u8> {
-    crypto::sha256_parts(ACCOUNT_PROOF_LABEL, &[username.as_bytes(), challenge, step.as_bytes(), payload]).to_vec()
+fn account_proof_message(
+    username: &str,
+    challenge: &[u8; 32],
+    step: &str,
+    payload: &[u8],
+) -> Vec<u8> {
+    crypto::sha256_parts(
+        ACCOUNT_PROOF_LABEL,
+        &[username.as_bytes(), challenge, step.as_bytes(), payload],
+    )
+    .to_vec()
 }
 
 /// Client: signs a password-change or recovery step with the account key.
-pub fn account_proof(key: &crypto::SigningKey, username: &str, challenge: &[u8; 32], step: &str, payload: &[u8]) -> [u8; 64] {
-    key.sign(ACCOUNT_PROOF_LABEL, &account_proof_message(username, challenge, step, payload))
+pub fn account_proof(
+    key: &crypto::SigningKey,
+    username: &str,
+    challenge: &[u8; 32],
+    step: &str,
+    payload: &[u8],
+) -> [u8; 64] {
+    key.sign(
+        ACCOUNT_PROOF_LABEL,
+        &account_proof_message(username, challenge, step, payload),
+    )
 }
 
 /// Server: checks such a signature against the account's identity key.
@@ -251,7 +292,126 @@ pub fn verify_account_proof(
     payload: &[u8],
     sig: &[u8; 64],
 ) -> Result<(), crate::Error> {
-    crypto::verify(sign_pk, ACCOUNT_PROOF_LABEL, &account_proof_message(username, challenge, step, payload), sig)
+    crypto::verify(
+        sign_pk,
+        ACCOUNT_PROOF_LABEL,
+        &account_proof_message(username, challenge, step, payload),
+        sig,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Devices (review finding SEAL-05). All need a session cookie.
+// ---------------------------------------------------------------------------
+
+/// A device's sealed copy of the account secrets.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct DeviceBundle {
+    #[serde(with = "fixed")]
+    pub device_id: DeviceId,
+    pub bundle: SealedBundle,
+}
+
+/// Registers a device. In sign-up and recovery it rides along; otherwise
+/// `POST /devices/register` with a [`DeviceRegister`], after approval.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct DeviceRegistration {
+    #[serde(with = "fixed")]
+    pub device_id: DeviceId,
+    /// Shown in the device list, at most 64 characters (check_name rules).
+    pub name: String,
+    pub bundle: SealedBundle,
+}
+
+/// `POST /devices/request`, from a signed-in session with no device: asks
+/// the account's other devices for the keys. The server answers with a
+/// [`DeviceRequestCreated`]. At most 5 pending per account; 10 minutes.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct DeviceRequest {
+    #[serde(with = "fixed")]
+    pub device_id: DeviceId,
+    pub name: String,
+    /// One-time X-Wing public key of the new device.
+    #[serde(with = "fixed::vec")]
+    pub kem_pk: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct DeviceRequestCreated {
+    #[serde(with = "fixed")]
+    pub request_id: [u8; 16],
+    pub expires_at: u64,
+}
+
+/// `GET /devices/requests`: pending requests, for sessions on an approved device.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PendingDevice {
+    #[serde(with = "fixed")]
+    pub request_id: [u8; 16],
+    #[serde(with = "fixed")]
+    pub device_id: DeviceId,
+    pub name: String,
+    #[serde(with = "fixed::vec")]
+    pub kem_pk: Vec<u8>,
+    pub created_at: u64,
+    pub expires_at: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct PendingDeviceList {
+    pub requests: Vec<PendingDevice>,
+}
+
+/// `POST /devices/requests/{request_id}/approve`, from an approved device.
+/// Works once.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct DeviceApproval {
+    /// `kem_seal(kem_pk, encode(AccountSecrets), approval_context(..))`.
+    #[serde(with = "fixed::vec")]
+    pub sealed: Vec<u8>,
+}
+
+/// `GET /devices/requests/{request_id}`, polled by the session that made
+/// the request (and only it). Once `sealed` has been returned the request
+/// is gone.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct DeviceRequestStatus {
+    /// None until approved.
+    pub sealed: Option<Bytes>,
+}
+
+/// A byte string (postcard bytes).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct Bytes(#[serde(with = "fixed::vec")] pub Vec<u8>);
+
+/// `POST /devices/register`, by the session whose request was approved and
+/// collected. The server checks `signature` against the account's identity
+/// key, binds the session to the device, and answers with `SessionInfo`.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct DeviceRegister {
+    #[serde(with = "fixed")]
+    pub request_id: [u8; 16],
+    pub device: DeviceRegistration,
+    /// `account_proof(username, sha256(request_id), "device-register", encode(&device))`.
+    #[serde(with = "fixed")]
+    pub signature: [u8; 64],
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DeviceSummary {
+    #[serde(with = "fixed")]
+    pub device_id: DeviceId,
+    pub name: String,
+    pub created_at: u64,
+    pub last_seen: u64,
+    pub current: bool,
+}
+
+/// `GET /devices`. `DELETE /devices/{device_id}` deletes the bundle and
+/// signs out that device's sessions.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct DeviceList {
+    pub devices: Vec<DeviceSummary>,
 }
 
 // ---------------------------------------------------------------------------
@@ -318,7 +478,10 @@ pub struct AppendEntry {
     pub acl: Option<AclChange>,
 }
 
-/// Answer to an append. `409` with code `not_head` if another entry won.
+/// Answer to an append, sent only once a witnessed checkpoint (ending in a
+/// MapRoot) covers the entry: devices use only confirmed entries, so an
+/// earlier answer would make the writer's next sync fail. `409` with code
+/// `not_head` if another entry won.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct AppendResult {
     pub seq: u64,
@@ -342,6 +505,30 @@ pub struct InclusionResponse {
     pub proofs: Vec<Vec<HashBytes>>,
 }
 
+/// `POST /map/proofs`: map proofs against the MapRoot at the end of the
+/// checkpoint of `size`.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct MapProofRequest {
+    pub size: u64,
+    pub keys: Vec<HashBytes>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct MapProofResponse {
+    /// One per key, in order.
+    pub proofs: Vec<crate::map::MapProof>,
+}
+
+/// `GET /log/leaves?start={a}&end={b}` (at most 1000): raw leaf bytes, for
+/// auditors and monitors.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct LeafBatch {
+    pub leaves: Vec<LeafBytes>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct LeafBytes(#[serde(with = "fixed::vec")] pub Vec<u8>);
+
 /// `GET /log/consistency?old={m}&new={n}`.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ConsistencyResponse {
@@ -361,7 +548,9 @@ pub enum Event {
         next_seq: u64,
     },
     SpacesChanged,
-    Checkpoint { size: u64 },
+    Checkpoint {
+        size: u64,
+    },
 }
 
 #[cfg(test)]
@@ -370,10 +559,15 @@ mod tests {
 
     #[test]
     fn leaf_encoding_is_stable() {
-        let l = LogLeaf::Entry { space: [1; 32], seq: 2, entry_hash: [3; 32] };
+        let l = LogLeaf::Entry {
+            space: [1; 32],
+            seq: 2,
+            entry_hash: [3; 32],
+            epoch: 4,
+        };
         let b = l.encode();
         assert_eq!(fixed::decode::<LogLeaf>(&b).unwrap(), l);
-        // Variant tag, then 32 bytes with length prefix, seq, 32 bytes.
-        assert_eq!(b.len(), 1 + 1 + 32 + 1 + 1 + 32);
+        // Variant tag, then 32 bytes with length prefix, seq, 32 bytes, epoch.
+        assert_eq!(b.len(), 1 + 1 + 32 + 1 + 1 + 32 + 1);
     }
 }

@@ -34,7 +34,7 @@ The script also runs **mutation checks**: it plants four realistic bugs
 demoting the last owner) and requires Verus to reject each one, which shows
 the specification really constrains the code.
 
-Trusted for this result: Verus itself, Z3 4.16.0, and Rust compiling the
+Trusted for this result (build: put Verus's `target-verus/release` on PATH and set `VERUS_Z3_PATH`): Verus itself, Z3 4.16.0, and Rust compiling the
 erased code faithfully. Verus was built from its main branch (snapshot of
 2026-12-30); normal builds use `vstd` 0.0.0-2026-12-27 from crates.io, which
 contributes no runtime code beyond the prelude.
@@ -61,6 +61,15 @@ X25519, XChaCha20-Poly1305, SHA-256, HKDF. OPAQUE comes from `opaque-ke`
   folder rules (no cycles, unique names, trash and purge).
 * File encryption: chunk reordering, truncation, swapped blobs, early end.
 * OPAQUE sign-up and sign-in, wrong passwords.
+* Device keys: a bundle needs both the device secret and the password key;
+  approval codes change when the key, name or username changes; a wrong
+  code or a swapped key is refused; removed devices can't open the
+  account; password change and recovery keep other devices working.
+* Verifiable map: proofs of presence and absence, forged values, keys off
+  the path, duplicate usernames, forks and gaps, wrong map roots.
+* A dishonest reference server (`crates/core/tests/client_flow.rs`, and
+  the attack thread's `crates/attack`): dropped and hidden entries, a
+  swapped identity, a private fork, a forked log, rollback between visits.
 
 Candidates for proofs next: Merkle verification soundness (relative to a
 collision-resistant hash), the folder-tree rules (no cycles), and chunk
@@ -74,3 +83,6 @@ framing.
 * Formal analysis of the protocol as a whole (for example with Tamarin or
   ProVerif); the proofs above cover rules, not the protocol.
 * Review of the web-delivery gap (the server serves the app's code).
+* Open gaps we know: no account key rotation (a device stolen while
+  unlocked keeps keys), the device list is not in the log yet, and the
+  server learns membership from its ACL.
