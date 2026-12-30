@@ -1020,7 +1020,11 @@ async fn save_changes(s: &mut Session) {
         if let Some(e) = v.iter_mut().find(|e| e.username == k.username) {
             e.new_safety_number = k.new_safety_number.clone();
             e.by_recovery |= k.by_recovery;
-        } else if v.len() < 200 {
+        } else {
+            // Full: drop the oldest, never the newest warning.
+            if v.len() >= 200 {
+                v.remove(0);
+            }
             v.push(p::KeyChange {
                 username: k.username.clone(),
                 old_safety_number: k.old_safety_number.clone(),
