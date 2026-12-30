@@ -151,9 +151,9 @@ impl IdentityRecord {
 /// verifiable map applies to every identity leaf (and auditors check):
 ///
 /// * same username, version + 1, `prev` = hash of the previous record;
-/// * signed by the previous account key (anything, including a new
-///   recovery code), or by the previous recovery key, which must also
-///   replace the recovery keys (the code has been typed in);
+/// * signed by the previous account key, which may not change the recovery
+///   keys, or by the previous recovery key, which may change anything but
+///   must also replace the recovery keys (the code has been typed in);
 /// * a device leaving means new account keys (it held the old ones).
 pub fn check_successor(prev: &IdentityRecord, next: &IdentityRecord) -> Result<(), Error> {
     next.verify()?;
@@ -164,11 +164,16 @@ pub fn check_successor(prev: &IdentityRecord, next: &IdentityRecord) -> Result<(
     let msg = change_message(n);
     match &next.authority {
         Authority::Genesis => return Err(Error::Invalid("only version 0 has no authority")),
-        // The account key may also set a new recovery code (lost or seen
-        // code; needs the password and an approved device, like Apple's and
-        // Google's "new recovery key"). A recovery-signed version can always
-        // take the account back from someone who did.
-        Authority::Account(sig) => crypto::verify(&p.sign_pk, ID_CHANGE_LABEL, &msg, sig)?,
+        // Never the recovery keys: then whoever briefly holds a device
+        // (stolen unlocked, malware, a talked-into approval) could kill the
+        // owner's code and keep the account (SEAL-41). The code is what
+        // takes an account back.
+        Authority::Account(sig) => {
+            crypto::verify(&p.sign_pk, ID_CHANGE_LABEL, &msg, sig)?;
+            if n.recovery_sign_pk != p.recovery_sign_pk || n.recovery_kem_pk != p.recovery_kem_pk {
+                return Err(Error::Invalid("only the recovery code can change the recovery keys"));
+            }
+        }
         Authority::Recovery(sig) => {
             crypto::verify(&p.recovery_sign_pk, ID_CHANGE_LABEL, &msg, sig)?;
             if n.recovery_sign_pk == p.recovery_sign_pk || n.recovery_kem_pk == p.recovery_kem_pk {
@@ -395,16 +400,56 @@ pub(crate) mod tests {
         let x = SigningKey::generate();
         assert!(check_successor(&v1, &sign_version(id2.clone(), &s2, |m| Authority::Account(sign_change(&x, m))).unwrap()).is_err());
         assert!(check_successor(&v0, &v2).is_err());
-        // The account key may set a new recovery code.
+        // The account key can't change the recovery keys (SEAL-41).
         let (_, _, rp2) = test_recovery();
         let id3 = next(&v2, &|id| {
             id.recovery_sign_pk = rp2.sign_pk;
             id.recovery_kem_pk = rp2.kem_pk.clone();
         });
-        check_successor(&v2, &sign_version(id3.clone(), &s2, |m| Authority::Account(sign_change(&s2.signing(), m))).unwrap()).unwrap();
+        assert!(check_successor(&v2, &sign_version(id3.clone(), &s2, |m| Authority::Account(sign_change(&s2.signing(), m))).unwrap()).is_err());
         // The recovery key can, and must.
         check_successor(&v2, &sign_version(id3, &s2, |m| Authority::Recovery(sign_change(&rs, m))).unwrap()).unwrap();
         let id3b = next(&v2, &|_| {});
         assert!(check_successor(&v2, &sign_version(id3b, &s2, |m| Authority::Recovery(sign_change(&rs, m))).unwrap()).is_err());
+    }
+
+    /// SEAL-41: someone holding a device for a moment makes new keys, keeps
+    /// only their own device and tries to set their own recovery code. That
+    /// is refused; whatever they can sign, the owner's code still takes the
+    /// account back.
+    #[test]
+    fn a_device_thief_cannot_kill_the_owners_code() {
+        let (owner_rs, _, rp) = test_recovery();
+        let (a, s0) = Account::create("sara", 1, &rp, test_device(1)).unwrap();
+        let v0 = a.record.clone();
+        let (_, _, thief_rp) = test_recovery();
+        let ts = AccountSecrets::generate();
+        let mut id = v0.identity.clone();
+        id.version = 1;
+        id.prev = v0.hash();
+        id.sign_pk = ts.sign_pk();
+        id.kem_pk = ts.kem_pk();
+        id.devices = vec![test_device(9)];
+        let mut with_code = id.clone();
+        with_code.recovery_sign_pk = thief_rp.sign_pk;
+        with_code.recovery_kem_pk = thief_rp.kem_pk.clone();
+        let take = sign_version(with_code, &ts, |m| Authority::Account(sign_change(&s0.signing(), m))).unwrap();
+        assert!(check_successor(&v0, &take).is_err());
+        // Without touching the code they can rotate and drop the owner's
+        // devices, but the owner's code then signs the next version.
+        let v1 = sign_version(id, &ts, |m| Authority::Account(sign_change(&s0.signing(), m))).unwrap();
+        check_successor(&v0, &v1).unwrap();
+        let os = AccountSecrets::generate();
+        let (_, _, new_rp) = test_recovery();
+        let mut back = v1.identity.clone();
+        back.version = 2;
+        back.prev = v1.hash();
+        back.sign_pk = os.sign_pk();
+        back.kem_pk = os.kem_pk();
+        back.devices = vec![test_device(1)];
+        back.recovery_sign_pk = new_rp.sign_pk;
+        back.recovery_kem_pk = new_rp.kem_pk.clone();
+        let v2 = sign_version(back, &os, |m| Authority::Recovery(sign_change(&owner_rs, m))).unwrap();
+        check_successor(&v1, &v2).unwrap();
     }
 }

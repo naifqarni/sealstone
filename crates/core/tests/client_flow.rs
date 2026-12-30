@@ -474,7 +474,7 @@ impl Device {
                 let pk = r.record.identity.sign_pk;
                 let payload = fixed::encode(&(&r.record, &r.password_wrap, &r.recovery_bundle, &r.bundles));
                 api::verify_account_proof(&pk, &u, &r.challenge, "identity-rotate", &payload, &r.signature).map_err(|_| err(403, "bad_proof"))?;
-                if !matches!(r.record.authority, sealstone_core::identity::Authority::Account(_)) || r.bundles.len() != r.record.identity.devices.len() {
+                if r.bundles.len() != r.record.identity.devices.len() {
                     return Err(err(400, "bad_identity"));
                 }
                 let log_index = s.new_version(&u, r.record, r.bundles)?;
@@ -837,6 +837,7 @@ fn devices_reload_password_change_and_recovery() {
         let mut again = again;
         again.sync_all(&d).await.unwrap();
         assert_eq!(again.account.record, s.account.record);
+        assert_eq!(again.new_devices(), &[phone.device_id]);
 
         // Wrong password.
         assert!(matches!(Session::login(&device(&srv), cfg.clone(), "sara", "not the password!!", Some(&laptop)).await, Err(ClientError::WrongPassword)));
@@ -887,7 +888,8 @@ fn devices_reload_password_change_and_recovery() {
         assert!(Session::recover(&device(&srv), cfg.clone(), "sara", &code, PW2, "x", true).await.is_err());
         // A new code from a signed-in device: the old one stops working.
         let mut rs = r.session;
-        let code_b = rs.new_recovery_code(&d3, PW3).await.unwrap();
+        assert!(rs.new_recovery_code(&d3, PW3, &code).await.is_err(), "a device alone can't change the code");
+        let code_b = rs.new_recovery_code(&d3, PW3, &r.recovery_code.display()).await.unwrap();
         assert!(Session::recover(&device(&srv), cfg.clone(), "sara", &r.recovery_code.display(), PW2, "x", true).await.is_err());
         let r = Signup { session: rs, recovery_code: code_b, device: r.device };
         // Keeping the other devices: they get the new keys.
@@ -1035,6 +1037,36 @@ fn rotation_moves_spaces_and_others_follow() {
         let mut cem2 = ready(Session::login(&d, cfg.clone(), "cem", PW, Some(&cem_dev)).await);
         cem2.sync_all(&d).await.unwrap();
         assert!(cem2.space(&fin).unwrap().nodes.contains_key(&after));
+
+        // Dana's recovery code is used (by her, or by someone who found
+        // it): her own space moves, but Sara's space waits for Sara to
+        // compare the new safety number (SEAL-42).
+        let dd = device(&srv);
+        let su = Session::signup(&dd, cfg.clone(), "dana", PW, None, "Laptop", now()).await.unwrap();
+        let dana_code = su.recovery_code.display();
+        let mut dana = su.session;
+        let dmine = dana.personal_space;
+        dana.upload(&dd, &dmine, None, "d.txt", "text/plain", 1, b"d").await.unwrap();
+        sara.share(&sd, &fin, "dana", Role::Editor).await.unwrap();
+        dana.sync_all(&dd).await.unwrap();
+        let old_dana = dana.account.sign_pk();
+        let d2 = device(&srv);
+        let mut dana = Session::recover(&d2, cfg.clone(), "dana", &dana_code, PW3, "New laptop", false).await.unwrap().session;
+        dana.sync_all(&d2).await.unwrap();
+        assert_eq!(dana.space(&dmine).unwrap().role_of(&dana.account.sign_pk()), Some(Role::Owner));
+        assert_eq!(dana.space(&fin).unwrap().role_of(&old_dana), Some(Role::Editor), "not let in by herself");
+        sara.sync_all(&sd).await.unwrap();
+        let held = sara.held_replacements().to_vec();
+        assert_eq!(held.len(), 1, "{held:?}");
+        assert_eq!(held[0].username, "dana");
+        assert_eq!(held[0].new_safety_number, dana.safety_number());
+        assert!(sara.key_changes().iter().any(|c| c.username == "dana" && c.by_recovery));
+        assert_eq!(sara.space(&fin).unwrap().role_of(&old_dana), Some(Role::Editor));
+        sara.let_back_in(&sd, &fin, &held[0].old_sign_pk).await.unwrap();
+        assert!(sara.held_replacements().is_empty());
+        dana.sync_all(&d2).await.unwrap();
+        assert_eq!(dana.space(&fin).unwrap().role_of(&dana.account.sign_pk()), Some(Role::Editor));
+        assert!(dana.space(&fin).unwrap().nodes.contains_key(&after));
 
         // A server can't roll Ali back to his old keys for Sara.
         let old_rec = srv.borrow().users["ali"].history[0].0.clone();

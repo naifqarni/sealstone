@@ -71,7 +71,7 @@ Every signature and KDF use carries a `sealstone/v1/...` label.
 * `IdentityRecord` = `PublicIdentity {username, version, prev, sign_pk, kem_pk, recovery_sign_pk, recovery_kem_pk, devices, created_at}` + self-signature by `sign_pk` + `authority`. Every version goes into the transparency log, and the verifiable map holds the current one. Safety number: `IdentityRecord::safety_number()` (60 digits, over the account keys only).
 * **Versions** (`identity::check_successor`, applied by the map, replayed by auditing witnesses, and checked again by devices):
   * v0 has `authority = Genesis`, `prev = 0`. Every later version has `version + 1`, `prev = hash(previous record)`.
-  * `Authority::Account(sig)`: signed by the previous version's account key. May change the account keys, the device list and the recovery keys (`Session::new_recovery_code`, for a lost or seen code; needs the password, and the old code stops working at once; account keys stay, so contacts see no change). Other sessions of the account follow such a version silently when their keys are unchanged and their device is still listed; otherwise they get `AccountChanged`.
+  * `Authority::Account(sig)`: signed by the previous version's account key. May change the account keys and the device list, never the recovery keys: otherwise anyone holding a device for a moment could kill the owner's code and keep the account (SEAL-41). Other sessions follow a device-only change silently (`Session::new_devices` lists what was added) when their keys are unchanged and their device is still listed; otherwise they get `AccountChanged`.
   * `Authority::Recovery(sig)`: signed by the previous version's recovery key (derived from the recovery code). May change anything, and must set new recovery keys (the old code has been typed into a browser).
   * Removing a device requires new account keys (the device held the old ones).
   * `devices`: 1 to 32 `DeviceKey {device_id, kem_pk}`; the device list is logged, so a device the account didn't add can't hide.
@@ -133,7 +133,12 @@ Every signature and KDF use carries a `sealstone/v1/...` label.
   older one, or a different record of the same version, is refused. Owners
   swap in members whose keys changed (`replace_stale_members` in
   `sync_all`), so a leaked old key stops working even if its owner never
-  syncs that space. A device whose own account changed elsewhere gets
+  syncs that space. A change signed with the member's **recovery code**
+  is never swapped in automatically (someone may have found the code,
+  SEAL-42): it waits in `held_replacements()` until an owner compares the
+  new safety number and calls `let_back_in`. Every device enforces this:
+  a recovered member's new keys may move themselves only into spaces where
+  the member was an owner. A device whose own account changed elsewhere gets
   `ClientError::AccountChanged` and signs in again.
 
 ## 6. Spaces: signed, encrypted logs [settled shape; op list draft]
@@ -294,6 +299,9 @@ different keys that decrypt one ciphertext to two different things
 * A device stolen while unlocked can use the keys it holds until someone
   removes it (`remove_devices`: new keys, logged; spaces move). It keeps
   what it already decrypted and the older epochs' keys.
+* A recovery code can only be replaced with the code itself
+  (`new_recovery_code(password, current_code)`). A lost code can't be
+  replaced from a device, on purpose (SEAL-41); keep the code safe.
 * Whoever holds the recovery code can take the account over; the logged
   `Authority::Recovery` version makes it visible to the owner's devices
   (`AccountChanged { by_recovery: true }`) and contacts (`KeyChange`).

@@ -313,3 +313,43 @@ fn forged_or_unauthorised_replacements_are_skipped() {
     assert!(ov.problems.is_empty(), "{:?}", ov.problems);
     assert_eq!(ov.role_of(&bob2.sign_pk()), Some(Role::Editor));
 }
+
+#[test]
+fn recovered_member_needs_an_owner_to_get_back_in() {
+    use crate::identity::{sign_change, sign_version, AccountSecrets, Authority};
+    let owner = acct("owner");
+    let (rs, _, rp) = crate::identity::tests::test_recovery();
+    let (bob, _) = Account::create("bob", 1, &rp, crate::identity::tests::test_device(1)).unwrap();
+    let mut log = new_space(&owner);
+    let v = log.view(&owner);
+    let ring = v.keyring().unwrap();
+    log.push(v.writer(&owner, &ring).add_member(&bob.record, Role::Editor, 0).unwrap());
+    // Someone with Bob's recovery code makes new keys.
+    let s = AccountSecrets::generate();
+    let (_, _, rp2) = crate::identity::tests::test_recovery();
+    let mut id = bob.record.identity.clone();
+    id.version = 1;
+    id.prev = bob.record.hash();
+    id.sign_pk = s.sign_pk();
+    id.kem_pk = s.kem_pk();
+    id.recovery_sign_pk = rp2.sign_pk;
+    id.recovery_kem_pk = rp2.kem_pk.clone();
+    let rec = sign_version(id, &s, |m| Authority::Recovery(sign_change(&rs, m))).unwrap();
+    let bob2 = Account::from_secrets(rec.clone(), &s).unwrap();
+    let v = log.view(&owner);
+    let ring = v.keyring().unwrap();
+    let after = [owner.identity(), bob2.identity()];
+    // Not by himself (he wasn't an owner here)...
+    let (e, _) = v.writer(&bob2, &ring).replace_member(&bob.sign_pk(), &[], &rec, 0, &after).unwrap();
+    let mut l2 = Log { id: log.id, raw: log.raw.clone() };
+    l2.push(e);
+    let ov = l2.view(&owner);
+    assert_eq!(ov.problems.len(), 1, "{:?}", ov.problems);
+    assert_eq!(ov.role_of(&bob.sign_pk()), Some(Role::Editor));
+    // ...but an owner may let him in.
+    let (e, _) = v.writer(&owner, &ring).replace_member(&bob.sign_pk(), &[], &rec, 0, &after).unwrap();
+    log.push(e);
+    let ov = log.view(&owner);
+    assert!(ov.problems.is_empty(), "{:?}", ov.problems);
+    assert_eq!(ov.role_of(&bob2.sign_pk()), Some(Role::Editor));
+}

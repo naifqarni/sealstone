@@ -833,6 +833,15 @@ impl SpaceView {
                 if new.identity.sign_pk == prev.identity.sign_pk {
                     return Err(bad("the member's keys did not change"));
                 }
+                // A recovery-signed change may be someone who found the
+                // member's code (SEAL-42). The member's new keys may move
+                // themselves only where the member was an owner (their own
+                // spaces: the code is the account); elsewhere an owner must
+                // let them back in after checking the new safety number.
+                let recovered = between.iter().chain(core::iter::once(new)).any(|r| matches!(r.authority, crate::identity::Authority::Recovery(_)));
+                if recovered && h.author == new.identity.sign_pk && self.role_of(old) != Some(Role::Owner) {
+                    return Err(bad("a recovered account needs an owner to let it back in"));
+                }
                 self.check_wraps(h, recipients)?;
                 let ids = recipients.iter().map(|r| self.ids.id(&r.0)).collect();
                 Ok(policy::Action::ReplaceMember { old: self.ids.id(old), new: self.ids.id(&new.identity.sign_pk), new_epoch: h.epoch, recipients: ids })

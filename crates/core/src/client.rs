@@ -159,10 +159,24 @@ pub struct Session {
     /// Contacts whose keys changed (a newer logged version) since this
     /// device last saw them; the screens tell the person.
     key_changes: Vec<KeyChange>,
+    /// Devices added elsewhere during this session.
+    new_devices: Vec<api::DeviceId>,
+    /// Recovered members waiting for an owner here.
+    held: Vec<HeldReplacement>,
     /// Leaf hashes already proven to be in the log, by index.
     proven: BTreeMap<u64, Hash>,
     /// Reuse a checkpoint this many seconds old instead of fetching again.
     checkpoint_reuse_secs: u64,
+}
+
+/// A member's account was recovered with its recovery code; an owner must
+/// let the new keys in ([`Session::let_back_in`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldReplacement {
+    pub space: SpaceId,
+    pub username: String,
+    pub old_sign_pk: [u8; 32],
+    pub new_safety_number: String,
 }
 
 /// Someone's account keys changed (a later version is in the log).
@@ -183,6 +197,8 @@ struct SpaceSync {
     checked_members: BTreeMap<[u8; 32], bool>,
     /// Members whose keys changed since they were added: (old sign key, username).
     stale: Vec<([u8; 32], String)>,
+    /// The map root `checked_members` was last brought up to date at.
+    checked_root: Option<Hash>,
 }
 
 /// What [`Session::space_status`] reports for the screens.
@@ -381,6 +397,8 @@ impl Session {
             spaces: BTreeMap::new(),
             contacts,
             key_changes: Vec::new(),
+            new_devices: Vec::new(),
+            held: Vec::new(),
             proven: BTreeMap::new(),
             checkpoint_reuse_secs: 0,
         })
@@ -417,6 +435,12 @@ impl Session {
 
     pub fn safety_number(&self) -> String {
         self.account.record.safety_number()
+    }
+
+    /// Devices another of this account's devices added during this
+    /// session. Show them ("New device: Phone, added just now").
+    pub fn new_devices(&self) -> &[api::DeviceId] {
+        &self.new_devices
     }
 
     /// Contacts whose keys changed since this device last saw them.
@@ -654,13 +678,20 @@ impl Session {
         self.move_spaces_to_new_keys(t).await
     }
 
-    /// Makes a new recovery code (the old one was lost or seen). The old
-    /// code stops working at once. Needs the password. Account keys stay
-    /// the same, so contacts see no change.
-    pub async fn new_recovery_code<T: Transport>(&mut self, t: &T, password: &str) -> Result<RecoveryCode> {
+    /// Replaces a recovery code that may have been seen: needs the password
+    /// **and the current code** (a device alone must never change the code,
+    /// SEAL-41). The old code stops working at once. Account keys stay the
+    /// same, so contacts see no change; this account's other sessions are
+    /// told the code was used.
+    pub async fn new_recovery_code<T: Transport>(&mut self, t: &T, password: &str, current_code: &str) -> Result<RecoveryCode> {
         self.sync_identity(t).await?;
         let user = self.account.username.clone();
         let (challenge, export) = self.reauth(t, password).await?;
+        let old = RecoveryCode::parse(current_code)?;
+        if old.public(&user)?.sign_pk != self.account.record.identity.recovery_sign_pk {
+            return Err(ClientError::NotAllowed { code: "recovery_code_wrong", message: "That recovery code doesn't open this account." });
+        }
+        let rkey = old.signing_key(&user)?;
         let code = RecoveryCode::generate();
         let rp = code.public(&user)?;
         let now = (self.config.now)();
@@ -669,7 +700,7 @@ impl Session {
             id.recovery_kem_pk = rp.kem_pk.clone();
         });
         let signing = self.account.signing.clone();
-        let record = crate::identity::sign_version(id, &self.keys.current, |m| Authority::Account(crate::identity::sign_change(&signing, m)))?;
+        let record = crate::identity::sign_version(id, &self.keys.current, |m| Authority::Recovery(crate::identity::sign_change(&rkey, m)))?;
         crate::identity::check_successor(&self.account.record, &record)?;
         let password_wrap = account::wrap_password_key(&self.password_key, &export, &user);
         let recovery_bundle = account::seal_for_recovery(&self.keys, &rp.kem_pk, &user)?;
@@ -751,7 +782,10 @@ impl Session {
             if self.spaces[&id].view.access_ended_at.is_some() {
                 continue;
             }
-            self.replace_member_in(t, &id, old).await?;
+            // After recovery we may move ourselves only where we were an
+            // owner; elsewhere an owner lets us back in (SEAL-42).
+            let owner = self.spaces[&id].view.role_of(&old) == Some(Role::Owner);
+            self.replace_member_in(t, &id, old, owner).await?;
         }
         Ok(())
     }
@@ -786,15 +820,21 @@ impl Session {
         Ok(h.records.into_iter().map(|l| (l.record, l.log_index)).collect())
     }
 
-    /// Swaps the member signing with `old` for their current keys.
-    async fn replace_member_in<T: Transport>(&mut self, t: &T, id: &SpaceId, old: [u8; 32]) -> Result<()> {
+    /// Swaps the member signing with `old` for their current keys. Unless
+    /// `allow_recovered`, a chain with a recovery-signed step is not used:
+    /// returns the new safety number instead (held for an owner).
+    async fn replace_member_in<T: Transport>(&mut self, t: &T, id: &SpaceId, old: [u8; 32], allow_recovered: bool) -> Result<Option<String>> {
         let Some(prev) = self.spaces[id].view.member_record(&old).cloned() else {
-            return Ok(());
+            return Ok(None);
         };
         let mut chain = self.identity_chain(t, &prev.identity.username, prev.identity.version).await?;
+        let recovered = chain.iter().any(|(r, _)| matches!(r.authority, Authority::Recovery(_)));
         let Some((new, log_index)) = chain.pop() else {
-            return Ok(());
+            return Ok(None);
         };
+        if recovered && !allow_recovered {
+            return Ok(Some(new.safety_number()));
+        }
         let between: Vec<IdentityRecord> = chain.into_iter().map(|(r, _)| r).collect();
         self.append(t, id, |v, a| {
             if !v.members.iter().any(|(p, _)| p.sign_pk == old) {
@@ -807,8 +847,8 @@ impl Session {
             Ok((e, None))
         })
         .await
-        .map(|_| ())
-        .or_else(|e| if matches!(e, ClientError::NotAllowed { code: "already_replaced", .. }) { Ok(()) } else { Err(e) })
+        .map(|_| None)
+        .or_else(|e| if matches!(e, ClientError::NotAllowed { code: "already_replaced", .. }) { Ok(None) } else { Err(e) })
     }
 }
 
@@ -1086,10 +1126,15 @@ impl Session {
             if at != l.record {
                 return Err(Error::Proof("the version history does not end at the current keys").into());
             }
-            // Another of our devices added a device or set a new recovery
-            // code: same keys, this device still listed. Carry on.
+            // Another of our devices added a device: same keys, same code,
+            // this device still listed. Carry on, and tell the person which
+            // devices are new (an approval they don't recognise is an
+            // attack: remove the device, then rotate).
             let same_keys = at.identity.sign_pk == self.account.record.identity.sign_pk && at.identity.kem_pk == self.account.record.identity.kem_pk;
             if same_keys && !by_recovery && at.device(&self.device.device_id) == Some(&self.device.public()) {
+                let before = &self.account.record.identity.devices;
+                let added: Vec<api::DeviceId> = at.identity.devices.iter().filter(|d| !before.contains(d)).map(|d| d.device_id).collect();
+                self.new_devices.extend(added);
                 let acct = Account::from_secrets(at, &self.keys.current)?;
                 let (keys, pk) = (self.keys.clone(), self.password_key.clone());
                 self.adopt(acct, keys, pk, l.log_index);
@@ -1202,6 +1247,12 @@ impl Session {
 
     /// Owners replace members whose keys changed (a newer logged version),
     /// so a leaked old key stops working in the space.
+    ///
+    /// Only changes signed by the member's devices are swapped in
+    /// automatically. A change signed with the member's recovery code (which
+    /// someone may have found) waits in [`Session::held_replacements`] until
+    /// an owner checks the new safety number and calls
+    /// [`Session::let_back_in`] (SEAL-42).
     async fn replace_stale_members<T: Transport>(&mut self, t: &T) -> Result<()> {
         let me = self.account.sign_pk();
         let todo: Vec<(SpaceId, [u8; 32], String)> = self
@@ -1210,11 +1261,39 @@ impl Session {
             .filter(|(_, s)| s.view.access_ended_at.is_none() && s.view.role_of(&me) == Some(Role::Owner))
             .flat_map(|(id, s)| s.stale.iter().map(move |(pk, u)| (*id, *pk, u.clone())))
             .collect();
-        for (id, old, _user) in todo {
-            self.replace_member_in(t, &id, old).await?;
-            if let Some(s) = self.spaces.get_mut(&id) {
-                s.stale.retain(|(pk, _)| *pk != old);
+        for (id, old, user) in todo {
+            if self.held.iter().any(|h| h.space == id && h.old_sign_pk == old) {
+                continue;
             }
+            match self.replace_member_in(t, &id, old, false).await? {
+                Some(new_safety_number) => {
+                    self.held.push(HeldReplacement { space: id, username: user, old_sign_pk: old, new_safety_number });
+                }
+                None => {
+                    if let Some(s) = self.spaces.get_mut(&id) {
+                        s.stale.retain(|(pk, _)| *pk != old);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Members whose account was recovered with its recovery code, waiting
+    /// for an owner here to let them back in. Show the new safety number and
+    /// ask the owner to compare it with the person (in person or by phone).
+    pub fn held_replacements(&self) -> &[HeldReplacement] {
+        &self.held
+    }
+
+    /// Lets a recovered member back into a space with their new keys (after
+    /// the owner compared the safety number).
+    pub async fn let_back_in<T: Transport>(&mut self, t: &T, space: &SpaceId, old_sign_pk: &[u8; 32]) -> Result<()> {
+        Self::require(&self.spaces.get(space).ok_or(ClientError::NotFound)?.view, &self.account.sign_pk(), true)?;
+        self.replace_member_in(t, space, *old_sign_pk, true).await?;
+        self.held.retain(|h| !(h.space == *space && h.old_sign_pk == *old_sign_pk));
+        if let Some(s) = self.spaces.get_mut(space) {
+            s.stale.retain(|(pk, _)| pk != old_sign_pk);
         }
         Ok(())
     }
@@ -1277,12 +1356,14 @@ impl Session {
             log_indices: Vec::new(),
             checked_members: BTreeMap::new(),
             stale: Vec::new(),
+            checked_root: None,
         });
         let start = sync.view.next_seq as usize;
         if !new_raw.is_empty() {
             // A device removed and later re-added needs the whole history again.
             if sync.view.access_ended_at.is_some() {
-                *sync = SpaceSync { view: SpaceView::new(*id), log_indices: Vec::new(), checked_members: BTreeMap::new(), stale: Vec::new() };
+                *sync =
+                    SpaceSync { view: SpaceView::new(*id), log_indices: Vec::new(), checked_members: BTreeMap::new(), stale: Vec::new(), checked_root: None };
                 return Box::pin(self.fetch_space(t, id)).await;
             }
             sync.view.apply_entries(&reader, &new_raw)?;
@@ -1349,6 +1430,20 @@ impl Session {
     /// stale, and an owner replaces them on the next `sync_all`).
     async fn check_members<T: Transport>(&mut self, t: &T, id: &SpaceId) -> Result<()> {
         let members: Vec<PublicIdentity> = self.spaces[id].view.members.iter().map(|(p, _)| p.clone()).collect();
+        // When the map moved, one batched proof says whose identity changed
+        // since we checked them; only those are looked at again.
+        if self.spaces[id].checked_root != Some(self.map_root) {
+            let keys: Vec<Hash> = members.iter().map(|m| crate::map::user_key(&m.username)).collect();
+            let vals = self.map_values(t, &keys).await?;
+            let s = self.spaces.get_mut(id).expect("exists");
+            for (m, v) in members.iter().zip(vals) {
+                let current = matches!(v, Some(MapValue::User { version, .. }) if version == m.version);
+                if !current {
+                    s.checked_members.remove(&m.sign_pk);
+                }
+            }
+            s.checked_root = Some(self.map_root);
+        }
         for m in members {
             if self.spaces[id].checked_members.contains_key(&m.sign_pk) {
                 continue;
@@ -1368,7 +1463,7 @@ impl Session {
             };
             let s = self.spaces.get_mut(id).expect("exists");
             s.checked_members.insert(m.sign_pk, true);
-            if stale && m.username != self.account.username {
+            if stale && m.username != self.account.username && !s.stale.iter().any(|(pk, _)| *pk == m.sign_pk) {
                 s.stale.push((m.sign_pk, m.username.clone()));
             }
         }
