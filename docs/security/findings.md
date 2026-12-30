@@ -31,6 +31,12 @@ Review 2: core at `b31d840` (space logs, content, accounts, API types, Verus bui
 | SEAL-16 | Low | core | open | One future-dated cosignature (from a single witness) rejects the whole checkpoint |
 | SEAL-17 | High | core | open | Entries no witness has confirmed are applied, shown and written on top of |
 | SEAL-18 | Medium | core + web | open | Checkpoints and pinned contacts are not kept between sessions |
+| SEAL-19 | Low | core | open | Verus used for proofs (main, 2026-12-30) is not the version of the `vstd` macros that compile the shipped code (2026-12-27) |
+| SEAL-20 | Low | core | open | `verify-proofs.sh` counts any Verus failure (even a compile error) as a caught mutation |
+| SEAL-21 | Medium | server | open | Anyone can lock any account out of sign-in by starting 10 sign-ins for its username |
+| SEAL-22 | Medium | server + web | open | Logout sends `Clear-Site-Data: "storage"`, which will erase the device key in the SEAL-05 design |
+| SEAL-23 | Low | server | open | Web CSP lacks `require-trusted-types-for 'script'` |
+| SEAL-24 | Low | server | open | Unauthenticated `/recovery/start` reveals which usernames exist and can evict a user's pending password-change challenge |
 | SEAL-15 | Medium | web | open | `AddMember.log_index` is not checked by the core; the app must check the identity's inclusion (and, with SEAL-01, that it is the only one) |
 
 ---
@@ -301,3 +307,81 @@ key changes are caught (tests pass); across sign-ins the server can serve an old
 **Fix.** Export/import the last verified checkpoint and the pinned contacts (and each space's
 last verified head) so the web app can keep them in IndexedDB, and require consistency from the
 stored checkpoint on every sign-in. Test: `dishonest_server::rollback_across_sessions_is_refused`.
+
+## Proof review (policy at `52477c6`)
+
+What I checked, independently of the core thread:
+
+* **The spec says what PROOFS.md says.** Items 1 to 9 match the `ensures` clauses of `genesis`,
+  `apply`, `skip`, `apply_or_skip` and `replay`. Since `52477c6`, SetRole and RemoveMember pin
+  every other member exactly (SEAL-03 closed).
+* **No escape hatches.** Zero `assume`, `admit`, `external_body`, `external_fn_specification`
+  or `assume_specification` in `crates/policy` (CI now fails if one appears).
+* **The spec rules out realistic bugs.** My own 10 mutations (`crates/attack/proofs/mutations.sh`,
+  separate from the core thread's 4) are all rejected by verification, and the script checks the
+  failure is a *verification* failure, not a compile error: SetRole ignoring the requested role,
+  an editor adding members, content at any epoch, Rekey without the recipient check, Settings by
+  an editor, no seq check, removal without the epoch check, skip dropping members, genesis at any
+  seq, a non-member acting.
+* **The running code is the proven code.** `crates/core/src/space.rs` calls
+  `sealstone_policy::{genesis, apply, skip}` directly; there is no second copy of the rules. The
+  plain-Rust property tests and the `policy_replay` fuzz target run against the erased build and
+  agree with the spec.
+* **What it rests on.** Verus and Z3 4.16.0 being sound, and the erasure of ghost code by the
+  `vstd` macros being faithful. See SEAL-19: the verifying Verus and the compiling `vstd` are
+  different snapshots. The interning of signing keys to `u64` ids, the mapping of decrypted ops
+  to `Action`s, and everything cryptographic are outside the proof (tested only), as PROOFS.md says.
+
+### SEAL-19 (Low, core): two Verus versions
+
+`scripts/verify-proofs.sh` uses Verus built from `main` (2026-12-30); `cargo build` compiles the
+same file through `vstd = "=0.0.0-2026-12-27-0304"` from crates.io. Ghost-code erasure is done
+by the macro version in the build, which is not the one that verified the file. Pin the Verus
+source revision that matches the `vstd` version (CI reads `.verus-rev`), and bump both together.
+
+### SEAL-20 (Low, core): mutation check can pass vacuously
+
+`verify-proofs.sh` treats any non-zero exit of `verus` on a mutant as "caught". A mutation that
+no longer compiles (after a refactor) or a broken Verus install would count as caught. Require
+the output to show `N verified, M errors` with M > 0, as `crates/attack/proofs/mutations.sh` does.
+
+## Server review (branch `claude/project-thread-z0pnj8` at `26dfec3`)
+
+Good: OPAQUE with fake records for unknown names, single-use login attempts bound to purpose and
+session, re-authentication plus an account-key signature for password change, recovery signed by
+the account key, hashed session tokens in a `__Host-` cookie with SameSite=Strict, CSRF header +
+Origin + Sec-Fetch-Site checks, per-route body limits, row locks on the space head, the server's
+own ACL with owner-only membership changes and no appends from viewers (SEAL-07 closed),
+content-addressed blobs with quota reserved in the same transaction.
+
+### SEAL-21 (Medium, server): sign-in lockout by anyone
+
+`opaque_login_start` counts every start as a failure until a finish succeeds, and after 10 in
+15 minutes refuses that username for everyone. An attacker who knows a username can keep that
+person locked out forever with 10 requests every 15 minutes, spread over a few IPs. OWASP
+advises against hard per-account lockout for this reason. Because OPAQUE gives no offline
+attack, online guessing only needs to be slow, not stopped: count failures per (username, IP
+prefix), keep a slower global per-username limit with exponential backoff instead of a hard
+lock, and let devices that signed in successfully before (a device cookie, per OWASP's "device
+cookies") skip the shared limit.
+
+### SEAL-22 (Medium, server + web): logout would erase the device
+
+`logout` sends `Clear-Site-Data: "cache", "storage"`. In the SEAL-05 design the device secret
+lives in IndexedDB, so signing out would destroy the device and force a new device approval or
+the recovery code every time. Either keep storage and drop only the session's keys in the app, or
+offer two actions: "Sign out" (keeps the device) and "Remove this device" (clears storage and
+deletes the device's bundle on the server).
+
+### SEAL-23 (Low, server): Trusted Types
+
+Add `require-trusted-types-for 'script'; trusted-types 'none'` (or a named policy if the app
+needs one) to `WEB_CSP`, so a DOM XSS sink can't take a string.
+
+### SEAL-24 (Low, server): recovery start
+
+`/recovery/start` is unauthenticated and answers 404 for unknown names, so it confirms which
+usernames exist (rate-limited, and sign-up reveals it too, so Low). Each call also inserts a
+challenge and trims the account's pending challenges to 4, so repeated calls can evict the
+owner's in-progress password-change challenge. Keep recovery challenges in their own budget, and
+answer unknown names with a fake challenge and a random bundle of the right size.

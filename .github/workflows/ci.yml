@@ -134,6 +134,11 @@ jobs:
           export VERUS_Z3_PATH=~/verus/source/z3
           export PATH=~/verus/source/target-verus/release:$PATH
           scripts/verify-proofs.sh
+      - name: Independent mutation checks (testing thread)
+        run: |
+          export VERUS_Z3_PATH=~/verus/source/z3
+          export PATH=~/verus/source/target-verus/release:$PATH
+          crates/attack/proofs/mutations.sh
       - name: Count trusted escape hatches (assume, admit, external_body)
         run: |
           set -euo pipefail
