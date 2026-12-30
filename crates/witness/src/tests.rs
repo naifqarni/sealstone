@@ -72,13 +72,15 @@ fn happy_path_and_cosignature_verifies_under_client_policy() {
     // The response is signature lines only; appended to the note they make
     // a checkpoint that a device's trust policy accepts.
     let full = format!("{}{}", n5, String::from_utf8(r.body).unwrap());
-    let policy = TrustPolicy {
-        origin: ORIGIN.into(),
-        log: NoteVerifier::new(ORIGIN, t.log.public(), VerifierKind::Ed25519).unwrap(),
-        witnesses: vec![t.w.verifier()],
-        quorum: 1,
-    };
-    let v = policy.verify(&full).unwrap();
+    let policy = TrustPolicy::new(
+        ORIGIN,
+        NoteVerifier::new(ORIGIN, t.log.public(), VerifierKind::Ed25519).unwrap(),
+        vec![t.w.verifier()],
+        1,
+        3600,
+    )
+    .unwrap();
+    let v = policy.verify(&full, 1000).unwrap();
     assert_eq!(v.witnessed_at, 1000);
     assert_eq!(v.checkpoint.size, 5);
 

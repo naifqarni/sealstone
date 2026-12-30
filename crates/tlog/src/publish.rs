@@ -259,7 +259,7 @@ impl<T: WitnessTransport> Publisher<T> {
             }
         }
         let partial = merged.to_string();
-        let note = match self.policy.verify(&partial) {
+        let note = match self.policy.verify(&partial, now) {
             Ok(_) => Some(partial.clone()),
             Err(_) => None,
         };
