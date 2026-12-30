@@ -215,7 +215,7 @@ fn viewer_content_is_skipped_not_fatal() {
 
 /// Names that look like something else in the file list.
 #[test]
-#[ignore = "open finding SEAL-14: line/paragraph separators and non-NFC names still accepted"]
+
 fn file_names_reject_bidi_and_invisible_characters() {
     for name in [
         "invoice\u{202E}fdp.exe",

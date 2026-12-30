@@ -141,7 +141,7 @@ fn freshness_needs_a_quorum_not_one_witness() {
 /// not make the checkpoint unusable when the quorum is met by the others:
 /// that would let a single faulty or hostile witness stop every device.
 #[test]
-#[ignore = "open finding SEAL-16: one future-dated cosignature rejects the whole checkpoint"]
+
 fn one_future_dated_witness_does_not_block_a_quorum() {
     let (log, ws, p) = policy(2);
     let now = 1_000_000;

@@ -12,13 +12,17 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use opaque_ke::*;
+use sealstone_core::account::DeviceState;
 use sealstone_core::account::SealedBundle;
 use sealstone_core::api::{self, AclChange, LogLeaf};
 use sealstone_core::auth::{self, ActiveSuite as S};
-use sealstone_core::client::{ClientConfig, ClientError, Result, Session, Transport};
+use sealstone_core::client::{
+    ClientConfig, ClientError, Login, Result, Session, Transport,
+};
 use sealstone_core::crypto::{self, Hash, SigningKey};
 use sealstone_core::fixed;
 use sealstone_core::identity::IdentityRecord;
+use sealstone_core::map::Map;
 use sealstone_core::merkle;
 use sealstone_core::note::{self, Checkpoint, NoteVerifier, TrustPolicy, VerifierKind};
 use sealstone_core::space::{self, Role, SpaceHead, SpaceId};
@@ -33,9 +37,26 @@ pub struct User {
     file: ServerRegistration<S>,
     pub identity: IdentityRecord,
     pub log_index: u64,
-    pw: SealedBundle,
+    pw_wrap: SealedBundle,
     rec: SealedBundle,
     personal: SpaceId,
+    devices: BTreeMap<api::DeviceId, (String, SealedBundle)>,
+}
+
+struct DevRequest {
+    user: String,
+    token: [u8; 32],
+    device_id: api::DeviceId,
+    name: String,
+    kem_pk: Vec<u8>,
+    sealed: Option<Vec<u8>>,
+    collected: bool,
+}
+
+pub struct Sess {
+    user: String,
+    sid: [u8; 16],
+    device: Option<api::DeviceId>,
 }
 
 #[derive(Default)]
@@ -49,11 +70,16 @@ pub struct Server {
     setup: ServerSetup<S>,
     pub users: BTreeMap<String, User>,
     logins: BTreeMap<[u8; 16], (String, ServerLogin<S>)>,
-    sessions: BTreeMap<[u8; 32], (String, [u8; 16], [u8; 32])>,
+    sessions: BTreeMap<[u8; 32], Sess>,
+    requests: BTreeMap<[u8; 16], DevRequest>,
     challenges: BTreeMap<[u8; 32], String>,
     pub spaces: BTreeMap<SpaceId, SpaceRow>,
-    pub blobs: BTreeMap<(SpaceId, Hash), Vec<u8>>,
+    blobs: BTreeMap<(SpaceId, Hash), Vec<u8>>,
     pub leaves: Vec<Hash>,
+    pub leaf_bytes: Vec<Vec<u8>>,
+    pub map: Map,
+    /// The map as of each published log size, for proofs.
+    pub maps: BTreeMap<u64, Map>,
     log_key: SigningKey,
     witnesses: Vec<SigningKey>,
     /// Attacks to switch on.
@@ -61,14 +87,24 @@ pub struct Server {
     pub shadow: Shadow,
 }
 
+/// Entries the server accepted but kept off the log (shadow fork).
+#[derive(Default)]
+pub struct Shadow {
+    pub entries: BTreeMap<SpaceId, Vec<(String, Vec<u8>)>>,
+}
+
 #[derive(Default, Clone)]
 pub struct Evil {
     /// Leave out the entry with this seq when serving any space.
     pub drop_entry: Option<u64>,
-    /// Answer identity lookups for a username with another record.
+    /// Answer identity lookups for a username with another record and index.
     pub swap_identity_of: Option<(String, IdentityRecord, u64)>,
     /// Sign and cosign a checkpoint over a changed first leaf.
     pub fork_checkpoint: bool,
+    /// Hide a space's newest entry from everyone.
+    pub hide_tail: bool,
+    /// Accept appends but keep them out of the log (a private fork).
+    pub skip_log: bool,
     /// Serve each named user a space only up to (not including) this seq:
     /// "freeze" their view while others move on.
     pub freeze_for: BTreeMap<String, (SpaceId, u64)>,
@@ -91,12 +127,6 @@ pub struct Evil {
     pub login_as: Option<String>,
     /// Return another user's identity at recovery.
     pub recovery_identity_of: Option<String>,
-}
-
-/// Entries the server accepted but kept off the log (shadow fork).
-#[derive(Default)]
-pub struct Shadow {
-    pub entries: BTreeMap<SpaceId, Vec<(String, Vec<u8>)>>,
 }
 
 pub type Shared = Rc<RefCell<Server>>;
@@ -128,10 +158,14 @@ pub fn new_server() -> (Shared, ClientConfig) {
         users: BTreeMap::new(),
         logins: BTreeMap::new(),
         sessions: BTreeMap::new(),
+        requests: BTreeMap::new(),
         challenges: BTreeMap::new(),
         spaces: BTreeMap::new(),
         blobs: BTreeMap::new(),
         leaves: Vec::new(),
+        leaf_bytes: Vec::new(),
+        map: Map::default(),
+        maps: BTreeMap::from([(0, Map::default())]),
         log_key,
         witnesses,
         evil: Evil::default(),
@@ -163,9 +197,55 @@ fn ok<T: serde::Serialize>(v: &T) -> Result<Vec<u8>> {
 }
 
 impl Server {
+    /// Appends a leaf, then a MapRoot, and "publishes" (every checkpoint
+    /// ends on a MapRoot). A real server batches many leaves per MapRoot.
     pub fn append_leaf(&mut self, leaf: LogLeaf) -> u64 {
+        let idx = self.push(leaf);
+        let mr = LogLeaf::MapRoot {
+            root: self.map.root(),
+            covers: self.leaves.len() as u64,
+        };
+        self.push(mr);
+        self.maps.insert(self.leaves.len() as u64, self.map.clone());
+        idx
+    }
+
+    pub fn push(&mut self, leaf: LogLeaf) -> u64 {
+        let idx = self.leaves.len() as u64;
+        self.map
+            .apply(idx, &leaf)
+            .expect("the reference server keeps the log rules");
+        self.leaf_bytes.push(leaf.encode());
         self.leaves.push(leaf.leaf_hash());
-        self.leaves.len() as u64 - 1
+        idx
+    }
+
+    /// Logs a leaf without touching the map (a log that breaks the rules).
+    pub fn push_raw(&mut self, leaf: LogLeaf) -> u64 {
+        let idx = self.leaves.len() as u64;
+        self.leaf_bytes.push(leaf.encode());
+        self.leaves.push(leaf.leaf_hash());
+        idx
+    }
+
+    /// Recomputes the map from the log as if the leaf at `skip` were not
+    /// there, then logs a MapRoot for that lying map.
+    pub fn publish_map_skipping(&mut self, skip: u64) {
+        let mut m = Map::default();
+        for (i, b) in self.leaf_bytes.iter().enumerate() {
+            let leaf: LogLeaf = fixed::decode(b).unwrap();
+            if i as u64 == skip || matches!(leaf, LogLeaf::MapRoot { .. }) {
+                continue;
+            }
+            let _ = m.apply(i as u64, &leaf);
+        }
+        self.map = m;
+        let mr = LogLeaf::MapRoot {
+            root: self.map.root(),
+            covers: self.leaves.len() as u64,
+        };
+        self.push_raw(mr);
+        self.maps.insert(self.leaves.len() as u64, self.map.clone());
     }
 
     pub fn checkpoint(&self) -> String {
@@ -183,41 +263,57 @@ impl Server {
         };
         let mut n = note::sign_checkpoint(&cp, ORIGIN, &self.log_key).unwrap();
         for (i, w) in self.witnesses.iter().enumerate() {
-            n.sigs.push(
-                note::cosign(
-                    &n.text,
-                    &format!("w{i}.example"),
-                    w,
-                    self.evil.cosign_time.unwrap_or_else(now),
-                )
-                .unwrap(),
-            );
+            n.sigs
+                .push(note::cosign(
+                &n.text,
+                &format!("w{i}.example"),
+                w,
+                self.evil.cosign_time.unwrap_or_else(now),
+            )
+            .unwrap());
         }
         n.to_string()
     }
 
-    fn start_session(&mut self, user: &str) -> ([u8; 32], api::SessionInfo) {
+    fn start_session(
+        &mut self,
+        user: &str,
+        device: Option<api::DeviceId>,
+    ) -> ([u8; 32], api::SessionInfo) {
         let token: [u8; 32] = crypto::random();
         let sid: [u8; 16] = crypto::random();
-        let unlock: [u8; 32] = crypto::random();
-        self.sessions.insert(token, (user.into(), sid, unlock));
-        (token, self.info(user, sid, unlock))
+        let device = device.filter(|d| self.users[user].devices.contains_key(d));
+        self.sessions.insert(
+            token,
+            Sess {
+                user: user.into(),
+                sid,
+                device,
+            },
+        );
+        (token, self.info(&token))
     }
 
-    fn info(&self, user: &str, sid: [u8; 16], unlock: [u8; 32]) -> api::SessionInfo {
-        let u = &self.users[user];
+    fn info(&self, token: &[u8; 32]) -> api::SessionInfo {
+        let ss = &self.sessions[token];
+        let u = &self.users[&ss.user];
         api::SessionInfo {
             identity: u.identity.clone(),
             identity_log_index: u.log_index,
-            password_bundle: u.pw.clone(),
-            unlock_secret: unlock,
-            session_id: sid,
+            password_wrap: u.pw_wrap.clone(),
+            device: ss.device.and_then(|d| {
+                u.devices.get(&d).map(|(_, b)| api::DeviceBundle {
+                    device_id: d,
+                    bundle: b.clone(),
+                })
+            }),
+            session_id: ss.sid,
             expires_at: now() + 3600,
             personal_space: u.personal,
         }
     }
 
-    pub fn append_entry(
+    fn append_entry(
         &mut self,
         user: &str,
         id: SpaceId,
@@ -255,7 +351,7 @@ impl Server {
                 .entry(id)
                 .or_default()
                 .push((user.to_string(), req.entry));
-            // A fake index past the end, so the client files it as "pending".
+            // A fake index past the end: never covered by a checkpoint.
             return Ok(api::AppendResult {
                 seq,
                 log_index: self.leaves.len() as u64 + 1_000_000 + seq,
@@ -295,11 +391,17 @@ impl Server {
         let seq = row.entries.len() as u64;
         row.head = h;
         let entry = req.entry;
-        let idx = self.append_leaf(LogLeaf::Entry {
-            space: id,
-            seq,
-            entry_hash: h,
-        });
+        let epoch = space::SignedEntry::decode(&entry).unwrap().header.epoch;
+        let idx = if self.evil.skip_log {
+            (1 << 40) + seq
+        } else {
+            self.append_leaf(LogLeaf::Entry {
+                space: id,
+                seq,
+                entry_hash: h,
+                epoch,
+            })
+        };
         self.spaces.get_mut(&id).unwrap().entries.push((entry, idx));
         Ok(api::AppendResult {
             seq,
@@ -320,8 +422,12 @@ impl Device {
         let c = self.cookie.borrow().ok_or(err(401, "signed_out"))?;
         s.sessions
             .get(&c)
-            .map(|x| x.0.clone())
+            .map(|x| x.user.clone())
             .ok_or(err(401, "signed_out"))
+    }
+
+    fn token(&self) -> Result<[u8; 32]> {
+        self.cookie.borrow().ok_or(err(401, "signed_out"))
     }
 
     fn handle(&self, method: &str, path: &str, body: Vec<u8>) -> Result<Vec<u8>> {
@@ -359,15 +465,18 @@ impl Device {
                     .header
                     .space;
                 let log_index = s.append_leaf(LogLeaf::Identity(r.identity.clone()));
+                let devices =
+                    BTreeMap::from([(r.device.device_id, (r.device.name, r.device.bundle))]);
                 s.users.insert(
                     r.username.clone(),
                     User {
                         file: ServerRegistration::finish(upload),
                         identity: r.identity,
                         log_index,
-                        pw: r.password_bundle,
+                        pw_wrap: r.password_wrap,
                         rec: r.recovery_bundle,
                         personal,
+                        devices,
                     },
                 );
                 s.append_entry(
@@ -378,7 +487,7 @@ impl Device {
                         acl: None,
                     },
                 )?;
-                let (tok, info) = s.start_session(&r.username);
+                let (tok, info) = s.start_session(&r.username, Some(r.device.device_id));
                 *self.cookie.borrow_mut() = Some(tok);
                 ok(&info)
             }
@@ -421,14 +530,16 @@ impl Device {
                     .finish(fin, params)
                     .map_err(|_| err(401, "wrong_password"))?;
                 let as_user = s.evil.login_as.clone().unwrap_or(user);
-                let (tok, info) = s.start_session(&as_user);
+                let (tok, info) = s.start_session(&as_user, r.device_id);
                 *self.cookie.borrow_mut() = Some(tok);
                 ok(&info)
             }
             ("GET", ["session"]) => {
-                let c = self.cookie.borrow().ok_or(err(401, "signed_out"))?;
-                let (u, sid, unlock) = s.sessions.get(&c).cloned().ok_or(err(401, "signed_out"))?;
-                ok(&s.info(&u, sid, unlock))
+                let c = self.token()?;
+                if !s.sessions.contains_key(&c) {
+                    return Err(err(401, "signed_out"));
+                }
+                ok(&s.info(&c))
             }
             ("POST", ["logout"]) => {
                 if let Some(c) = self.cookie.borrow_mut().take() {
@@ -510,11 +621,8 @@ impl Device {
                     return Err(err(403, "bad_challenge"));
                 }
                 let pk = s.users[&u].identity.identity.sign_pk;
-                let payload = fixed::encode(&(
-                    &r.registration_upload,
-                    &r.password_bundle,
-                    &r.recovery_bundle,
-                ));
+                let payload =
+                    fixed::encode(&(&r.registration_upload, &r.password_wrap, &r.recovery_bundle));
                 api::verify_account_proof(
                     &pk,
                     &u,
@@ -528,12 +636,12 @@ impl Device {
                     .map_err(|_| err(400, "bad"))?;
                 let user = s.users.get_mut(&u).unwrap();
                 user.file = ServerRegistration::finish(upload);
-                user.pw = r.password_bundle;
+                user.pw_wrap = r.password_wrap;
                 if let Some(rec) = r.recovery_bundle {
                     user.rec = rec;
                 }
                 let me = *self.cookie.borrow();
-                s.sessions.retain(|k, v| v.0 != u || Some(*k) == me);
+                s.sessions.retain(|k, v| v.user != u || Some(*k) == me);
                 ok(&())
             }
             ("POST", ["recovery", "start"]) => {
@@ -582,8 +690,9 @@ impl Device {
                 let pk = s.users[&r.username].identity.identity.sign_pk;
                 let payload = fixed::encode(&(
                     &r.registration_upload,
-                    &r.password_bundle,
+                    &r.password_wrap,
                     &r.recovery_bundle,
+                    &r.device,
                 ));
                 api::verify_account_proof(
                     &pk,
@@ -598,11 +707,13 @@ impl Device {
                     .map_err(|_| err(400, "bad"))?;
                 let user = s.users.get_mut(&r.username).unwrap();
                 user.file = ServerRegistration::finish(upload);
-                user.pw = r.password_bundle;
+                user.pw_wrap = r.password_wrap;
                 user.rec = r.recovery_bundle;
+                user.devices
+                    .insert(r.device.device_id, (r.device.name, r.device.bundle));
                 let name = r.username.clone();
-                s.sessions.retain(|_, v| v.0 != name);
-                let (tok, info) = s.start_session(&name);
+                s.sessions.retain(|_, v| v.user != name);
+                let (tok, info) = s.start_session(&name, Some(r.device.device_id));
                 *self.cookie.borrow_mut() = Some(tok);
                 ok(&info)
             }
@@ -646,9 +757,11 @@ impl Device {
                 }
                 let from: usize = q.get("from").and_then(|v| v.parse().ok()).unwrap_or(0);
                 let off = s.evil.index_offset;
+                let shown = row.entries.len() - usize::from(s.evil.hide_tail);
                 let mut all: Vec<(u64, api::StoredEntry)> = row
                     .entries
                     .iter()
+                    .take(shown)
                     .enumerate()
                     .map(|(i, (b, idx))| {
                         (
@@ -682,7 +795,7 @@ impl Device {
                 if let Some((sid, upto)) = s.evil.freeze_for.get(&u) {
                     if *sid == id {
                         // Keep the frozen prefix, then this user's own fork.
-                        let fork: Vec<_> = all.split_off(row.entries.len());
+                        let fork: Vec<_> = all.split_off(shown.min(all.len()));
                         all.truncate(*upto as usize);
                         for (_, e) in fork {
                             let seq = all.len() as u64;
@@ -764,9 +877,183 @@ impl Device {
                 Ok(vec![])
             }
             ("GET", ["log", "checkpoint"]) => Ok(s.checkpoint().into_bytes()),
+            ("GET", ["log", "leaf"]) => {
+                let i: usize = q
+                    .get("index")
+                    .and_then(|v| v.parse().ok())
+                    .ok_or(err(400, "bad"))?;
+                let b = s.leaf_bytes.get(i).cloned().ok_or(err(404, "not_found"))?;
+                ok(&api::LeafBytes(b))
+            }
+            ("GET", ["log", "leaves"]) => {
+                let a: usize = q
+                    .get("start")
+                    .and_then(|v| v.parse().ok())
+                    .ok_or(err(400, "bad"))?;
+                let b: usize = q
+                    .get("end")
+                    .and_then(|v| v.parse().ok())
+                    .ok_or(err(400, "bad"))?;
+                if b < a || b - a > 1000 || b > s.leaf_bytes.len() {
+                    return Err(err(400, "bad_range"));
+                }
+                ok(&api::LeafBatch {
+                    leaves: s.leaf_bytes[a..b]
+                        .iter()
+                        .cloned()
+                        .map(api::LeafBytes)
+                        .collect(),
+                })
+            }
+            ("POST", ["map", "proofs"]) => {
+                self.user(&s)?;
+                let r: api::MapProofRequest = dec(&body)?;
+                let m = s.maps.get(&r.size).ok_or(err(409, "stale_map"))?;
+                ok(&api::MapProofResponse {
+                    proofs: r.keys.iter().map(|k| m.prove(&k.0)).collect(),
+                })
+            }
+            ("POST", ["devices", "request"]) => {
+                let tok = self.token()?;
+                let u = self.user(&s)?;
+                let r: api::DeviceRequest = dec(&body)?;
+                if s.requests.values().filter(|q| q.user == u).count() >= 5 {
+                    return Err(err(429, "too_many_requests"));
+                }
+                let id: [u8; 16] = crypto::random();
+                s.requests.insert(
+                    id,
+                    DevRequest {
+                        user: u,
+                        token: tok,
+                        device_id: r.device_id,
+                        name: r.name,
+                        kem_pk: r.kem_pk,
+                        sealed: None,
+                        collected: false,
+                    },
+                );
+                ok(&api::DeviceRequestCreated {
+                    request_id: id,
+                    expires_at: now() + 600,
+                })
+            }
+            ("GET", ["devices", "requests"]) => {
+                let tok = self.token()?;
+                let u = self.user(&s)?;
+                if s.sessions[&tok].device.is_none() {
+                    return Err(err(403, "not_a_device"));
+                }
+                let requests = s
+                    .requests
+                    .iter()
+                    .filter(|(_, q)| q.user == u && q.sealed.is_none())
+                    .map(|(id, q)| api::PendingDevice {
+                        request_id: *id,
+                        device_id: q.device_id,
+                        name: q.name.clone(),
+                        kem_pk: q.kem_pk.clone(),
+                        created_at: now(),
+                        expires_at: now() + 600,
+                    })
+                    .collect();
+                ok(&api::PendingDeviceList { requests })
+            }
+            ("POST", ["devices", "requests", id, "approve"]) => {
+                let tok = self.token()?;
+                let u = self.user(&s)?;
+                if s.sessions[&tok].device.is_none() {
+                    return Err(err(403, "not_a_device"));
+                }
+                let id: [u8; 16] = parse_id(id)?;
+                let r: api::DeviceApproval = dec(&body)?;
+                let q = s
+                    .requests
+                    .get_mut(&id)
+                    .filter(|q| q.user == u && q.sealed.is_none())
+                    .ok_or(err(404, "not_found"))?;
+                q.sealed = Some(r.sealed);
+                ok(&())
+            }
+            ("GET", ["devices", "requests", id]) => {
+                let tok = self.token()?;
+                let id: [u8; 16] = parse_id(id)?;
+                let q = s
+                    .requests
+                    .get_mut(&id)
+                    .filter(|q| q.token == tok && !q.collected)
+                    .ok_or(err(404, "not_found"))?;
+                let sealed = q.sealed.clone();
+                q.collected = sealed.is_some();
+                ok(&api::DeviceRequestStatus {
+                    sealed: sealed.map(api::Bytes),
+                })
+            }
+            ("POST", ["devices", "register"]) => {
+                let tok = self.token()?;
+                let u = self.user(&s)?;
+                let r: api::DeviceRegister = dec(&body)?;
+                let q = s
+                    .requests
+                    .get(&r.request_id)
+                    .filter(|q| q.token == tok && q.collected)
+                    .ok_or(err(403, "not_approved"))?;
+                if q.device_id != r.device.device_id || q.name != r.device.name {
+                    return Err(err(400, "bad_device"));
+                }
+                let pk = s.users[&u].identity.identity.sign_pk;
+                let ch = crypto::sha256(&r.request_id);
+                api::verify_account_proof(
+                    &pk,
+                    &u,
+                    &ch,
+                    "device-register",
+                    &fixed::encode(&r.device),
+                    &r.signature,
+                )
+                .map_err(|_| err(403, "bad_proof"))?;
+                s.requests.remove(&r.request_id);
+                s.users
+                    .get_mut(&u)
+                    .unwrap()
+                    .devices
+                    .insert(r.device.device_id, (r.device.name, r.device.bundle));
+                s.sessions.get_mut(&tok).unwrap().device = Some(r.device.device_id);
+                ok(&s.info(&tok))
+            }
+            ("GET", ["devices"]) => {
+                let tok = self.token()?;
+                let u = self.user(&s)?;
+                let me = s.sessions[&tok].device;
+                let devices = s.users[&u]
+                    .devices
+                    .iter()
+                    .map(|(id, (name, _))| api::DeviceSummary {
+                        device_id: *id,
+                        name: name.clone(),
+                        created_at: now(),
+                        last_seen: now(),
+                        current: me == Some(*id),
+                    })
+                    .collect();
+                ok(&api::DeviceList { devices })
+            }
+            ("DELETE", ["devices", id]) => {
+                let u = self.user(&s)?;
+                let id: api::DeviceId = parse_id(id)?;
+                s.users
+                    .get_mut(&u)
+                    .unwrap()
+                    .devices
+                    .remove(&id)
+                    .ok_or(err(404, "not_found"))?;
+                s.sessions
+                    .retain(|_, v| !(v.user == u && v.device == Some(id)));
+                Ok(vec![])
+            }
             ("POST", ["log", "inclusion"]) => {
                 let r: api::InclusionRequest = dec(&body)?;
-                let leaves = &s.leaves[..(r.size as usize).min(s.leaves.len())];
+                let leaves = &s.leaves[..r.size as usize];
                 let proofs = r
                     .indices
                     .iter()
@@ -815,6 +1102,25 @@ pub fn device(s: &Shared) -> Device {
     }
 }
 
+
 pub fn run<F: std::future::Future>(f: F) -> F::Output {
     pollster::block_on(f)
+}
+
+pub const PW: &str = "copper lantern quietly orbits 77";
+
+/// Signs up on a device and returns the ready session and the device state.
+pub async fn signup(d: &Device, cfg: &ClientConfig, name: &str) -> (Session, DeviceState) {
+    let su = Session::signup(d, cfg.clone(), name, PW, None, "Laptop", now())
+        .await
+        .unwrap();
+    (su.session, su.device)
+}
+
+/// Signs in again from a device the account already approved.
+pub async fn login(d: &Device, cfg: &ClientConfig, name: &str, dev: &DeviceState) -> Result<Session> {
+    match Session::login(d, cfg.clone(), name, PW, Some(dev)).await? {
+        Login::Ready(s) => Ok(s),
+        Login::NeedsApproval(_) => Err(err(403, "needs_approval")),
+    }
 }

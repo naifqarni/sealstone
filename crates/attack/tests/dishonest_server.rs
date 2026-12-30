@@ -5,28 +5,25 @@
 
 mod evil;
 
-use evil::{device, new_server, now, run};
+use evil::{device, login, new_server, now, run, signup};
 use sealstone_core::api::LogLeaf;
-use sealstone_core::client::{ClientError, Session};
+use sealstone_core::client::{ClientError, TrustState};
 use sealstone_core::identity::Account;
 use sealstone_core::space::Role;
-
-const PW: &str = "copper lantern quietly orbits 77";
 
 /// Sara owns "Finance" with one file; Ali is an editor. Returns the server,
 /// config, both sessions with their devices, and the space id.
 macro_rules! two_people {
     ($srv:ident, $cfg:ident, $sara:ident, $sd:ident, $ali:ident, $ad:ident, $fin:ident) => {
+        two_people!($srv, $cfg, $sara, $sd, $ali, $ad, $fin, _sara_dev);
+    };
+    ($srv:ident, $cfg:ident, $sara:ident, $sd:ident, $ali:ident, $ad:ident, $fin:ident, $sdev:ident) => {
         let ($srv, $cfg) = new_server();
         let ($sd, $ad) = (device(&$srv), device(&$srv));
-        let mut $sara = Session::signup(&$sd, $cfg.clone(), "sara", PW, None, now())
-            .await
-            .unwrap()
-            .session;
-        let mut $ali = Session::signup(&$ad, $cfg.clone(), "ali", PW, None, now())
-            .await
-            .unwrap()
-            .session;
+        #[allow(unused_mut)]
+        let (mut $sara, $sdev) = signup(&$sd, &$cfg, "sara").await;
+        #[allow(unused_mut)]
+        let (mut $ali, _) = signup(&$ad, &$cfg, "ali").await;
         let $fin = $sara.create_space(&$sd, "Finance").await.unwrap();
         $sara
             .upload(&$sd, &$fin, None, "a.txt", "text/plain", 1, b"first")
@@ -44,12 +41,12 @@ macro_rules! two_people {
 #[test]
 fn reordered_entries_are_refused() {
     run(async {
-        two_people!(srv, cfg, sara, sd, _ali, _ad, fin);
+        two_people!(srv, cfg, sara, sd, _ali, _ad, fin, sdev);
         sara.upload(&sd, &fin, None, "b.txt", "text/plain", 1, b"b")
             .await
             .unwrap();
         let d = device(&srv);
-        let mut fresh = Session::login(&d, cfg.clone(), "sara", PW).await.unwrap();
+        let mut fresh = login(&d, &cfg, "sara", &sdev).await.unwrap();
         srv.borrow_mut()
             .evil
             .reorder_for
@@ -64,9 +61,9 @@ fn reordered_entries_are_refused() {
 #[test]
 fn duplicated_entry_is_refused() {
     run(async {
-        two_people!(srv, cfg, _sara, _sd, _ali, _ad, fin);
+        two_people!(srv, cfg, _sara, _sd, _ali, _ad, fin, sdev);
         let d = device(&srv);
-        let mut fresh = Session::login(&d, cfg.clone(), "sara", PW).await.unwrap();
+        let mut fresh = login(&d, &cfg, "sara", &sdev).await.unwrap();
         srv.borrow_mut().evil.duplicate_entry = Some(1);
         assert!(
             fresh.sync_space(&d, &fin).await.is_err(),
@@ -78,9 +75,9 @@ fn duplicated_entry_is_refused() {
 #[test]
 fn dropped_entry_is_refused() {
     run(async {
-        two_people!(srv, cfg, _sara, _sd, _ali, _ad, fin);
+        two_people!(srv, cfg, _sara, _sd, _ali, _ad, fin, sdev);
         let d = device(&srv);
-        let mut fresh = Session::login(&d, cfg.clone(), "sara", PW).await.unwrap();
+        let mut fresh = login(&d, &cfg, "sara", &sdev).await.unwrap();
         srv.borrow_mut().evil.drop_entry = Some(1);
         assert!(
             fresh.sync_space(&d, &fin).await.is_err(),
@@ -92,9 +89,9 @@ fn dropped_entry_is_refused() {
 #[test]
 fn lying_about_log_indices_is_refused() {
     run(async {
-        two_people!(srv, cfg, _sara, _sd, _ali, _ad, fin);
+        two_people!(srv, cfg, _sara, _sd, _ali, _ad, fin, sdev);
         let d = device(&srv);
-        let mut fresh = Session::login(&d, cfg.clone(), "sara", PW).await.unwrap();
+        let mut fresh = login(&d, &cfg, "sara", &sdev).await.unwrap();
         // Shift indices by one: every inclusion proof is for the wrong leaf.
         srv.borrow_mut().evil.index_offset = 1;
         assert!(
@@ -143,10 +140,7 @@ fn stale_witness_view_is_refused() {
     run(async {
         let (srv, cfg) = new_server();
         let d = device(&srv);
-        let mut sara = Session::signup(&d, cfg.clone(), "sara", PW, None, now())
-            .await
-            .unwrap()
-            .session;
+        let (mut sara, _) = signup(&d, &cfg, "sara").await;
         srv.borrow_mut().evil.cosign_time = Some(now() - 10 * 3600);
         assert!(
             sara.refresh_log(&d).await.is_err(),
@@ -183,13 +177,9 @@ fn forked_checkpoint_is_refused() {
 #[test]
 fn someone_elses_account_at_sign_in_is_refused() {
     run(async {
-        two_people!(srv, cfg, _sara, _sd, _ali, _ad, _fin);
+        two_people!(srv, cfg, _sara, sd, _ali, _ad, _fin, sdev);
         srv.borrow_mut().evil.login_as = Some("ali".into());
-        assert!(
-            Session::login(&device(&srv), cfg.clone(), "sara", PW)
-                .await
-                .is_err()
-        );
+        assert!(login(&sd, &cfg, "sara", &sdev).await.is_err());
     });
 }
 
@@ -197,9 +187,7 @@ fn someone_elses_account_at_sign_in_is_refused() {
 fn unlogged_fake_identity_is_refused() {
     run(async {
         two_people!(srv, cfg, sara, sd, _ali, _ad, fin);
-        Session::signup(&device(&srv), cfg.clone(), "omar", PW, None, now())
-            .await
-            .unwrap();
+        signup(&device(&srv), &cfg, "omar").await;
         // A fresh key for "omar" that the server holds, never logged.
         let (fake, _) = Account::create("omar", now()).unwrap();
         srv.borrow_mut().evil.swap_identity_of = Some(("omar".into(), fake.record.clone(), 3));
@@ -212,26 +200,43 @@ fn unlogged_fake_identity_is_refused() {
 // ---------------------------------------------------------------------------
 
 /// SEAL-01: the server logs a second identity record for "omar" (its own
-/// keys), so the inclusion proof is real. Sara shares with "omar" and the
-/// server gets the space's keys.
+/// keys), so the inclusion proof is real, but leaves the map pointing at the
+/// real one. Sara shares with "omar": the map check must refuse.
 #[test]
-#[ignore = "open finding SEAL-01: a second, logged identity for a username is accepted"]
 fn logged_second_identity_is_refused() {
     run(async {
         two_people!(srv, cfg, sara, sd, _ali, _ad, fin);
-        Session::signup(&device(&srv), cfg.clone(), "omar", PW, None, now())
-            .await
-            .unwrap();
+        signup(&device(&srv), &cfg, "omar").await;
         let (fake, _) = Account::create("omar", now()).unwrap();
-        let idx = srv
-            .borrow_mut()
-            .append_leaf(LogLeaf::Identity(fake.record.clone()));
+        let idx = srv.borrow_mut().push_raw(LogLeaf::Identity(fake.record.clone()));
+        let size = srv.borrow().leaves.len() as u64;
+        let mr = LogLeaf::MapRoot { root: srv.borrow().map.root(), covers: size };
+        srv.borrow_mut().push_raw(mr);
+        let m = srv.borrow().map.clone();
+        let n = srv.borrow().leaves.len() as u64;
+        srv.borrow_mut().maps.insert(n, m);
         srv.borrow_mut().evil.swap_identity_of = Some(("omar".into(), fake.record.clone(), idx));
         let r = sara.share(&sd, &fin, "omar", Role::Viewer).await;
-        assert!(
-            r.is_err(),
-            "Sara wrapped the space's keys to a key the server made for omar"
-        );
+        assert!(r.is_err(), "Sara wrapped the space's keys to a key the server made for omar");
+    });
+}
+
+/// SEAL-29: the same, but the server also publishes a map built as if
+/// omar's real identity leaf were not there. Only someone who replays the
+/// log (an auditing witness) or omar checking his own entry can tell.
+#[test]
+#[ignore = "open finding SEAL-29: no one checks that the map matches the log"]
+fn lying_map_for_a_second_identity_is_refused() {
+    run(async {
+        two_people!(srv, cfg, sara, sd, _ali, _ad, fin);
+        signup(&device(&srv), &cfg, "omar").await;
+        let real = srv.borrow().users["omar"].log_index;
+        let (fake, _) = Account::create("omar", now()).unwrap();
+        let idx = srv.borrow_mut().push_raw(LogLeaf::Identity(fake.record.clone()));
+        srv.borrow_mut().publish_map_skipping(real);
+        srv.borrow_mut().evil.swap_identity_of = Some(("omar".into(), fake.record.clone(), idx));
+        let r = sara.share(&sd, &fin, "omar", Role::Viewer).await;
+        assert!(r.is_err(), "Sara wrapped the space's keys to a key the server made for omar (map lied)");
     });
 }
 
@@ -239,23 +244,13 @@ fn logged_second_identity_is_refused() {
 /// serving Bob the space as it was before the removal. Bob keeps writing
 /// under the old epoch key, which Ali still has.
 #[test]
-#[ignore = "open finding SEAL-01: a hidden removal lets the removed member read new files"]
 fn hidden_removal_is_detected_before_writing() {
     run(async {
         let (srv, cfg) = new_server();
         let (sd, bd, ad) = (device(&srv), device(&srv), device(&srv));
-        let mut sara = Session::signup(&sd, cfg.clone(), "sara", PW, None, now())
-            .await
-            .unwrap()
-            .session;
-        let mut bob = Session::signup(&bd, cfg.clone(), "bob", PW, None, now())
-            .await
-            .unwrap()
-            .session;
-        let mut ali = Session::signup(&ad, cfg.clone(), "ali", PW, None, now())
-            .await
-            .unwrap()
-            .session;
+        let (mut sara, _) = signup(&sd, &cfg, "sara").await;
+        let (mut bob, _) = signup(&bd, &cfg, "bob").await;
+        let (mut ali, _) = signup(&ad, &cfg, "ali").await;
         let fin = sara.create_space(&sd, "Finance").await.unwrap();
         sara.share(&sd, &fin, "bob", Role::Editor).await.unwrap();
         sara.share(&sd, &fin, "ali", Role::Editor).await.unwrap();
@@ -303,55 +298,43 @@ fn hidden_removal_is_detected_before_writing() {
     });
 }
 
-/// SEAL-17: entries that the witnesses never confirm are applied to the
-/// view and built upon. The server can keep one user on a private fork
-/// forever by giving its entries log indices past the checkpoint.
+/// SEAL-17: an entry the witnesses never confirm is not applied, and the
+/// writer is told the change may not have been saved.
 #[test]
-#[ignore = "open finding SEAL-17: unconfirmed entries are applied and written on top of"]
 fn unconfirmed_entries_are_not_built_upon() {
     run(async {
         two_people!(srv, cfg, sara, sd, ali, ad, fin);
         // Ali's next entry goes to a fork only Sara sees; it is never logged.
-        srv.borrow_mut()
-            .evil
-            .shadow_appends_from
-            .insert("ali".into(), vec!["sara".into()]);
-        ali.new_folder(&ad, &fin, None, "only on a fork")
-            .await
-            .unwrap();
-        sara.sync_space(&sd, &fin).await.unwrap();
-        let st = sara.space_status(&fin).unwrap();
-        assert_eq!(st.pending, 1, "the shadow entry should be pending");
-        let shown = sara
-            .space(&fin)
-            .unwrap()
-            .nodes
-            .values()
-            .any(|n| n.name == "only on a fork");
-        assert!(
-            !shown,
-            "an entry no witness has seen is shown as part of the space"
-        );
+        srv.borrow_mut().evil.shadow_appends_from.insert("ali".into(), vec!["sara".into()]);
+        let wrote = ali.new_folder(&ad, &fin, None, "only on a fork").await;
+        assert!(wrote.is_err(), "an append no witness confirmed was reported as saved");
+        let _ = sara.sync_space(&sd, &fin).await;
+        let shown = sara.space(&fin).unwrap().nodes.values().any(|n| n.name == "only on a fork");
+        assert!(!shown, "an entry no witness has seen is shown as part of the space");
+        // Ali's own view must not have it either.
+        let mine = ali.space(&fin).unwrap().nodes.values().any(|n| n.name == "only on a fork");
+        assert!(!mine, "the writer's own view applied an unconfirmed entry");
     });
 }
 
-/// SEAL-18: a new session starts with no memory of the log, so the server
-/// can roll a returning user back to an older (still fresh-looking)
-/// checkpoint, or give them a fresh identity pin.
+/// SEAL-18: a returning device remembers the log it saw (export_trust /
+/// import_trust), so a server that serves it an older, still fresh-looking
+/// checkpoint is caught.
 #[test]
-#[ignore = "open finding SEAL-18: checkpoints and pinned contacts are not kept between sessions"]
 fn rollback_across_sessions_is_refused() {
     run(async {
-        two_people!(srv, cfg, sara, sd, _ali, _ad, fin);
-        sara.refresh_log(&sd).await.unwrap();
+        two_people!(srv, cfg, sara, sd, _ali, _ad, fin, sdev);
         sara.upload(&sd, &fin, None, "c.txt", "text/plain", 1, b"c")
             .await
             .unwrap();
-        sara.refresh_log(&sd).await.unwrap();
+        sara.sync_all(&sd).await.unwrap();
+        let saved = TrustState::decode(&sara.export_trust().encode()).unwrap();
         let size = srv.borrow().leaves.len();
-        // Sara signs in again on the same device; the server serves the old size.
+        // Sara signs in again on the same device; the server serves an
+        // older size (still ending on a MapRoot).
         srv.borrow_mut().evil.checkpoint_size = Some(size - 2);
-        let mut again = Session::login(&sd, cfg.clone(), "sara", PW).await.unwrap();
+        let mut again = login(&sd, &cfg, "sara", &sdev).await.unwrap();
+        again.import_trust(&saved).unwrap();
         let r = again.refresh_log(&sd).await;
         assert!(
             matches!(r, Err(ClientError::Check(_))),
