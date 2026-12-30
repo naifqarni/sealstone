@@ -13,12 +13,13 @@
 //! easy to test exhaustively. [`store`] keeps the state in SQLite with
 //! synchronous commits; [`server`] is the HTTP front.
 
+pub mod audit;
 pub mod config;
 pub mod server;
 pub mod store;
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use sealstone_core::crypto::{Hash, MlDsa44Key, SigningKey, sha256};
 use sealstone_core::merkle::{root as merkle_root, verify_consistency};
@@ -42,12 +43,33 @@ pub enum Error {
 }
 
 /// One log this witness follows.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct LogConfig {
     pub origin: String,
     /// The log's keys. A checkpoint needs a valid signature from at least
     /// one, and none of them may be invalid.
     pub keys: Vec<NoteVerifier>,
+    /// Auditing mode ([`audit`]): where to read the log's leaves. When set,
+    /// the witness also replays every leaf and checks Sealstone's rules
+    /// before it cosigns.
+    pub audit: Option<Arc<dyn audit::LeafSource>>,
+}
+
+impl std::fmt::Debug for LogConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LogConfig").field("origin", &self.origin).field("keys", &self.keys).field("audit", &self.audit.is_some()).finish()
+    }
+}
+
+/// The audit state of one audited log. Its lock is always taken before the
+/// store's, and held for the whole request, so one log's leaves are fetched
+/// by one request at a time while other logs carry on.
+struct AuditSlot {
+    state: audit::AuditState,
+    /// Leaves fetched but not yet covered by a cosigned checkpoint; the same
+    /// as the store's staged leaves.
+    staged: Vec<Vec<u8>>,
+    source: Arc<dyn audit::LeafSource>,
 }
 
 /// An HTTP reply, independent of the web framework.
@@ -71,11 +93,12 @@ pub struct Witness<S> {
     /// for existing tools, ML-DSA-44 as c2sp.org/tlog-witness recommends).
     pq_key: Option<MlDsa44Key>,
     logs: BTreeMap<String, LogConfig>,
+    audits: BTreeMap<String, Mutex<AuditSlot>>,
     store: Mutex<S>,
 }
 
 impl<S: Store> Witness<S> {
-    pub fn new(name: &str, key: SigningKey, pq_key: Option<MlDsa44Key>, logs: Vec<LogConfig>, store: S) -> Result<Self, Error> {
+    pub fn new(name: &str, key: SigningKey, pq_key: Option<MlDsa44Key>, logs: Vec<LogConfig>, mut store: S) -> Result<Self, Error> {
         // Validates the name the same way note verifiers do.
         NoteVerifier::new(name, key.public(), VerifierKind::Cosignature)?;
         if let Some(k) = &pq_key {
@@ -98,7 +121,25 @@ impl<S: Store> Witness<S> {
                 return Err(Error::Config("a log is configured twice".into()));
             }
         }
-        Ok(Witness { name: name.to_string(), key, pq_key, logs: map, store: Mutex::new(store) })
+        let mut audits = BTreeMap::new();
+        for l in map.values() {
+            let Some(source) = &l.audit else { continue };
+            let leaves = store.audit_leaves(&l.origin)?;
+            let state = audit::AuditState::replay(&leaves).map_err(|m| Error::Store(format!("{}: {m}", l.origin)))?;
+            // The audited leaves can't run past what we cosigned, and where
+            // they reach it they must hash to it: anything else means the
+            // database was changed by hand.
+            match store.latest(&l.origin)? {
+                Some(h) if state.len() > h.size || (state.len() == h.size && state.frontier.root() != h.root) => {
+                    return Err(Error::Store(format!("{}: audited leaves don't match the cosigned checkpoint", l.origin)));
+                }
+                None if state.len() > 0 => return Err(Error::Store(format!("{}: audited leaves but no cosigned checkpoint", l.origin))),
+                _ => {}
+            }
+            let staged = store.staged_leaves(&l.origin)?;
+            audits.insert(l.origin.clone(), Mutex::new(AuditSlot { state, staged, source: source.clone() }));
+        }
+        Ok(Witness { name: name.to_string(), key, pq_key, logs: map, audits, store: Mutex::new(store) })
     }
 
     /// The witness's cosignature verifier key (vkey), to put in trust policies.
@@ -108,6 +149,39 @@ impl<S: Store> Witness<S> {
             v.push(NoteVerifier::new_mldsa44(&self.name, k.public()).expect("checked in new"));
         }
         v
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_store<R>(&self, f: impl FnOnce(&mut S) -> R) -> R {
+        f(&mut self.store.lock().unwrap())
+    }
+
+    /// Fetches and checks the leaves up to `size`; the store lock is not
+    /// held meanwhile, only this log's own.
+    fn run_audit(&self, slot: &mut AuditSlot, origin: &str, prev: Option<(u64, Hash)>, size: u64, root: Hash) -> audit::Audited {
+        let source = slot.source.clone();
+        let mut stage = |start: u64, leaves: &[Vec<u8>]| -> Result<(), String> {
+            let mut st = self.store.lock().map_err(|_| "lock poisoned".to_string())?;
+            st.stage_leaves(origin, start, leaves).map_err(|e| e.to_string())
+        };
+        audit::audit(&mut slot.state, &*source, &mut slot.staged, &mut stage, prev, size, root)
+    }
+
+    /// After an audit that wasn't saved, rebuilds the log's audit state from
+    /// the store. If that fails the in-memory state stays ahead of the store,
+    /// which is safe: the store then refuses every audited commit (its leaf
+    /// count no longer matches) until the witness is restarted.
+    fn reload_audit(&self, slot: Option<&mut AuditSlot>, store: &mut S, origin: &str) {
+        let Some(slot) = slot else { return };
+        let fresh = store.audit_leaves(origin).map_err(|e| e.to_string()).and_then(|l| audit::AuditState::replay(&l));
+        let staged = store.staged_leaves(origin).map_err(|e| e.to_string());
+        match (fresh, staged) {
+            (Ok(f), Ok(st)) => {
+                slot.state = f;
+                slot.staged = st;
+            }
+            (Err(m), _) | (_, Err(m)) => eprintln!("sealstone-witness: ERROR: could not reload the audit state of {origin}: {m}"),
+        }
     }
 
     /// `POST <prefix>/add-checkpoint`, exactly as c2sp.org/tlog-witness
@@ -158,7 +232,14 @@ impl<S: Store> Witness<S> {
 
         // From here to the end, the stored state may not change under us
         // (the rollback race in the spec). The store also checks the old
-        // size again inside its own transaction.
+        // size again inside its own transaction. An audited log's own lock
+        // comes first (it is held while leaves download, without blocking
+        // other logs).
+        let mut slot = match self.audits.get(&cp.origin).map(|m| m.lock()) {
+            None => None,
+            Some(Ok(g)) => Some(g),
+            Some(Err(_)) => return Reply::text(500, "internal error"),
+        };
         let mut store = match self.store.lock() {
             Ok(s) => s,
             Err(_) => return Reply::text(500, "internal error"),
@@ -176,14 +257,52 @@ impl<S: Store> Witness<S> {
             Some(p) => verify_consistency(p.size, cp.size, &p.root, &cp.root, &req.proof).is_ok(),
             None => false,
         };
-        let rreq = rules::Request {
+        let mut rreq = rules::Request {
             old_size: req.old_size,
             size: cp.size,
             root: cp.root,
             has_proof: !req.proof.is_empty(),
             root_is_empty_tree: cp.root == merkle_root(&[]),
             proof_verifies,
+            audit_ok: true,
         };
+        let mut audited_now = false;
+        let audit_from = slot.as_ref().map_or(0, |s| s.state.len());
+        if let Some(slot) = slot.as_deref_mut() {
+            match store.misbehaved(&cp.origin) {
+                Ok(None) => {}
+                Ok(Some(why)) => return Reply::text(422, &format!("this log was caught breaking its rules and is refused for good: {why}")),
+                Err(_) => return Reply::text(500, "storage error"),
+            }
+            // Audit only what the verified rule would cosign anyway: this
+            // can turn a cosignature into a refusal, never the reverse.
+            if matches!(rules::decide(head, rreq, now), rules::Decision::Cosign { .. }) {
+                drop(store);
+                let res = self.run_audit(slot, &cp.origin, prev.as_ref().map(|p| (p.size, p.root)), cp.size, cp.root);
+                store = match self.store.lock() {
+                    Ok(s) => s,
+                    Err(_) => return Reply::text(500, "internal error"),
+                };
+                match res {
+                    audit::Audited::Ok => audited_now = true,
+                    audit::Audited::NotYet(why) => {
+                        if slot.staged.is_empty() && store.clear_staged(&cp.origin).is_err() {
+                            return Reply::text(500, "storage error");
+                        }
+                        return Reply::text(503, &format!("auditing the log: {why}; try again later"));
+                    }
+                    audit::Audited::Misbehaved(why) => {
+                        eprintln!("sealstone-witness: ERROR: log {} broke its rules: {why}; refusing it for good", cp.origin);
+                        let _ = store.record_evidence(&cp.origin, body, &format!("audit: {why}"), now);
+                        if store.mark_misbehaved(&cp.origin, &why, now).is_err() {
+                            return Reply::text(500, "storage error");
+                        }
+                        return Reply::text(422, &format!("the log broke its rules: {why}"));
+                    }
+                }
+            }
+            rreq.audit_ok = audited_now;
+        }
         let ts = match rules::decide(head, rreq, now) {
             rules::Decision::Cosign { timestamp } => timestamp,
             rules::Decision::ClockBehind => {
@@ -193,6 +312,11 @@ impl<S: Store> Witness<S> {
                     prev.as_ref().map_or(0, |p| p.timestamp)
                 );
                 return Reply::text(503, "witness clock is behind its last signature; try later");
+            }
+            rules::Decision::AuditFailed => {
+                // Unreachable: a failed audit has already answered above.
+                self.reload_audit(slot.as_deref_mut(), &mut *store, &cp.origin);
+                return Reply::text(500, "internal error");
             }
             rules::Decision::BadRequest => {
                 return Reply::text(400, "old size is larger than the checkpoint size");
@@ -216,7 +340,10 @@ impl<S: Store> Witness<S> {
         };
         let mut ours = match cosign(&note.text, &self.name, &self.key, ts) {
             Ok(s) => vec![s],
-            Err(_) => return Reply::text(500, "internal error"),
+            Err(_) => {
+                self.reload_audit(slot.as_deref_mut(), &mut *store, &cp.origin);
+                return Reply::text(500, "internal error");
+            }
         };
         if let Some(k) = &self.pq_key {
             // Checkpoints the binary format can't express (an origin over
@@ -228,10 +355,28 @@ impl<S: Store> Witness<S> {
         let mut kept = SignedNote { text: note.text.clone(), sigs: log_sigs };
         kept.sigs.extend(ours.iter().cloned());
         let new = Stored { size: cp.size, root: cp.root, timestamp: ts, note: kept.to_string() };
-        match store.update(&cp.origin, prev.as_ref().map(|p| p.size), &new) {
+        let old = prev.as_ref().map(|p| p.size);
+        let saved = match slot.as_deref_mut() {
+            None => store.update(&cp.origin, old, &new),
+            Some(slot) => {
+                let r = store.commit_audited(&cp.origin, old, &new);
+                if matches!(r, Ok(true)) {
+                    // Those staged leaves are now verified and in the state.
+                    slot.staged.drain(..(cp.size - audit_from) as usize);
+                }
+                r
+            }
+        };
+        match saved {
             Ok(true) => {}
-            Ok(false) => return Reply::text(409, "concurrent update"),
-            Err(_) => return Reply::text(500, "storage error"),
+            Ok(false) => {
+                self.reload_audit(slot.as_deref_mut(), &mut *store, &cp.origin);
+                return Reply::text(409, "concurrent update");
+            }
+            Err(_) => {
+                self.reload_audit(slot.as_deref_mut(), &mut *store, &cp.origin);
+                return Reply::text(500, "storage error");
+            }
         }
         drop(store);
         Reply { status: 200, content_type: "text/plain; charset=utf-8", body: ours.iter().map(|s| s.line()).collect::<String>().into_bytes() }
@@ -271,5 +416,7 @@ fn strict_checkpoint_text(text: &str) -> bool {
 /// Hash type re-exported for the store.
 pub type RootHash = Hash;
 
+#[cfg(test)]
+mod audit_tests;
 #[cfg(test)]
 mod tests;

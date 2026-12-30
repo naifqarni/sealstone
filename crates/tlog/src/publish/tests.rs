@@ -75,7 +75,7 @@ fn env(n: usize, quorum: usize) -> Env {
             SigningKey::from_seed([40 + i as u8; 32]),
             // Odd witnesses are post-quantum too: mixed deployments work.
             (i % 2 == 1).then(|| sealstone_core::crypto::MlDsa44Key::from_seed([60 + i as u8; 32])),
-            vec![LogConfig { origin: ORIGIN.into(), keys: vec![logv.clone()] }],
+            vec![LogConfig { origin: ORIGIN.into(), keys: vec![logv.clone()], audit: None }],
             store,
         )
         .unwrap();

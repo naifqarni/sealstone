@@ -36,6 +36,12 @@ pub struct LogEntry {
     pub origin: String,
     /// The log's verifier keys (vkeys), as printed by the log operator.
     pub keys: Vec<String>,
+    /// Auditing mode: the log's leaves endpoint, for a Sealstone server
+    /// `https://<host>/log/leaves`. The witness then checks every entry
+    /// against Sealstone's rules before cosigning. Sealstone devices require
+    /// auditing witnesses, so set this unless you know you don't need it.
+    #[serde(default)]
+    pub audit_url: Option<String>,
 }
 
 fn default_listen() -> SocketAddr {
@@ -65,7 +71,14 @@ impl File {
                     .iter()
                     .map(|k| NoteVerifier::from_vkey(k).map_err(|e| Error::Config(format!("log {}: bad key {k:?}: {e}", l.origin))))
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok(LogConfig { origin: l.origin.clone(), keys })
+                let audit = match &l.audit_url {
+                    None => None,
+                    Some(u) => {
+                        let src = crate::audit::HttpLeafSource::new(u).map_err(|e| Error::Config(format!("log {}: {e}", l.origin)))?;
+                        Some(std::sync::Arc::new(src) as std::sync::Arc<dyn crate::audit::LeafSource>)
+                    }
+                };
+                Ok(LogConfig { origin: l.origin.clone(), keys, audit })
             })
             .collect()
     }

@@ -14,6 +14,7 @@
 //!    witness cosigns form a single chain in which each one's leaves start
 //!    with all the leaves of every earlier one ([`lemma_cosign_keeps_chain`],
 //!    [`chain`]);
+//!    In auditing mode it also never cosigns unless the audit passed.
 //! 3. never let cosigned sizes or timestamps go backwards, and never sign a
 //!    timestamp more than [`MAX_CLOCK_SKEW_SECS`] ahead of the clock (if the
 //!    clock fell behind the last signed time, it refuses instead).
@@ -57,6 +58,10 @@ pub struct Request {
     /// `verify_consistency(stored.size, size, stored.root, root, proof)`
     /// accepted. Only meaningful when something is stored.
     pub proof_verifies: bool,
+    /// Auditing mode: the new leaves hash to `root` and follow Sealstone's
+    /// rules (`sealstone_core::map::Auditor`). Always true for logs the
+    /// witness doesn't audit.
+    pub audit_ok: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -69,6 +74,9 @@ pub enum Decision {
     Conflict { size: u64 },
     /// 422 Unprocessable Entity.
     Unprocessable,
+    /// The checkpoint is consistent, but auditing didn't pass (yet): the
+    /// caller answers 503 (still checking) or 422 (the log broke a rule).
+    AuditFailed,
     /// 503: our clock is far behind the last timestamp we signed. Signing
     /// would put a future time on the cosignature (which devices reject),
     /// so refuse until the clock is fixed.
@@ -114,9 +122,17 @@ pub open spec fn decide_spec(stored: Option<Head>, req: Request, now: u64) -> De
         Decision::ClockBehind
     } else {
         match stored {
-            None => if req.has_proof { Decision::Unprocessable } else { Decision::Cosign { timestamp: now } },
+            None => if req.has_proof {
+                Decision::Unprocessable
+            } else if !req.audit_ok {
+                Decision::AuditFailed
+            } else {
+                Decision::Cosign { timestamp: now }
+            },
             Some(h) => if !req.proof_verifies {
                 Decision::Unprocessable
+            } else if !req.audit_ok {
+                Decision::AuditFailed
             } else {
                 Decision::Cosign { timestamp: max(now, h.timestamp) }
             },
@@ -131,6 +147,7 @@ pub fn decide(stored: Option<Head>, req: Request, now: u64) -> (d: Decision)
         // Corollaries spelled out for readers:
         d is Cosign ==> req.old_size == stored_size(stored) && req.old_size <= req.size,
         d is Cosign ==> (stored is Some ==> req.proof_verifies),
+        d is Cosign ==> req.audit_ok,
         d is Cosign ==> d->timestamp >= stored_ts(stored),
         d is Cosign ==> stored_size(stored) <= req.size,
         d is Cosign ==> d->timestamp <= now + MAX_CLOCK_SKEW_SECS,
@@ -160,6 +177,8 @@ pub fn decide(stored: Option<Head>, req: Request, now: u64) -> (d: Decision)
         None => {
             if req.has_proof {
                 Decision::Unprocessable
+            } else if !req.audit_ok {
+                Decision::AuditFailed
             } else {
                 Decision::Cosign { timestamp: now }
             }
@@ -167,6 +186,8 @@ pub fn decide(stored: Option<Head>, req: Request, now: u64) -> (d: Decision)
         Some(h) => {
             if !req.proof_verifies {
                 Decision::Unprocessable
+            } else if !req.audit_ok {
+                Decision::AuditFailed
             } else {
                 let ts = if now >= h.timestamp { now } else { h.timestamp };
                 Decision::Cosign { timestamp: ts }

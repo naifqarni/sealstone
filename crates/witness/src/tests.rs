@@ -19,7 +19,7 @@ fn setup() -> T {
     let path = dir.path().join("state.db");
     let store = SqliteStore::create(&path).unwrap();
     let log = SigningKey::from_seed([7; 32]);
-    let logcfg = LogConfig { origin: ORIGIN.into(), keys: vec![NoteVerifier::new(ORIGIN, log.public(), VerifierKind::Ed25519).unwrap()] };
+    let logcfg = LogConfig { origin: ORIGIN.into(), keys: vec![NoteVerifier::new(ORIGIN, log.public(), VerifierKind::Ed25519).unwrap()], audit: None };
     let w = Witness::new(WNAME, SigningKey::from_seed([9; 32]), Some(sealstone_core::crypto::MlDsa44Key::from_seed([8; 32])), vec![logcfg], store).unwrap();
     T { log, w, _dir: dir, path }
 }

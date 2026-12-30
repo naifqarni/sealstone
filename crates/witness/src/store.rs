@@ -34,6 +34,19 @@ pub trait Store: Send {
     /// no longer `old_size`.
     fn update(&mut self, origin: &str, old_size: Option<u64>, new: &Stored) -> Result<bool, Error>;
     fn record_evidence(&mut self, origin: &str, request: &str, reason: &str, now: u64) -> Result<(), Error>;
+
+    // Auditing mode (see crate::audit). Verified leaves are the log's leaves
+    // [0, n) checked against a signed checkpoint; staged leaves follow them
+    // and are not yet checked.
+    fn audit_leaves(&mut self, origin: &str) -> Result<Vec<Vec<u8>>, Error>;
+    fn staged_leaves(&mut self, origin: &str) -> Result<Vec<Vec<u8>>, Error>;
+    fn stage_leaves(&mut self, origin: &str, start: u64, leaves: &[Vec<u8>]) -> Result<(), Error>;
+    fn clear_staged(&mut self, origin: &str) -> Result<(), Error>;
+    /// In one transaction: staged leaves below `new.size` become verified,
+    /// and the head moves from `old_size` to `new` (compare-and-set).
+    fn commit_audited(&mut self, origin: &str, old_size: Option<u64>, new: &Stored) -> Result<bool, Error>;
+    fn misbehaved(&mut self, origin: &str) -> Result<Option<String>, Error>;
+    fn mark_misbehaved(&mut self, origin: &str, reason: &str, now: u64) -> Result<(), Error>;
 }
 
 /// Bounds the evidence table so a misbehaving log can't fill the disk.
@@ -71,6 +84,22 @@ impl SqliteStore {
                id INTEGER PRIMARY KEY AUTOINCREMENT,
                origin TEXT NOT NULL, size INTEGER NOT NULL, root BLOB NOT NULL, timestamp INTEGER NOT NULL
              ) STRICT;
+             CREATE TABLE audit_leaf (
+               origin TEXT NOT NULL, idx INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY (origin, idx)
+             ) STRICT;
+             CREATE TABLE audit_staged (
+               origin TEXT NOT NULL, idx INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY (origin, idx)
+             ) STRICT;
+             -- A log found misbehaving is refused for good.
+             CREATE TABLE misbehaved (origin TEXT PRIMARY KEY, reason TEXT NOT NULL, found INTEGER NOT NULL) STRICT;
+             CREATE TRIGGER misbehaved_sticky_u BEFORE UPDATE ON misbehaved
+               BEGIN SELECT RAISE(ABORT, 'misbehaviour records are permanent'); END;
+             CREATE TRIGGER misbehaved_sticky_d BEFORE DELETE ON misbehaved
+               BEGIN SELECT RAISE(ABORT, 'misbehaviour records are permanent'); END;
+             CREATE TRIGGER audit_leaf_append_only_u BEFORE UPDATE ON audit_leaf
+               BEGIN SELECT RAISE(ABORT, 'verified leaves are append-only'); END;
+             CREATE TRIGGER audit_leaf_append_only_d BEFORE DELETE ON audit_leaf
+               BEGIN SELECT RAISE(ABORT, 'verified leaves are append-only'); END;
              CREATE TABLE evidence (
                id INTEGER PRIMARY KEY AUTOINCREMENT,
                origin TEXT NOT NULL, received INTEGER NOT NULL, reason TEXT NOT NULL, request TEXT NOT NULL
@@ -197,6 +226,95 @@ impl Store for SqliteStore {
         }
         self.conn
             .execute("INSERT INTO evidence (origin, received, reason, request) VALUES (?1, ?2, ?3, ?4)", params![origin, to_i64(now)?, reason, request])
+            .map_err(e)?;
+        Ok(())
+    }
+
+    fn audit_leaves(&mut self, origin: &str) -> Result<Vec<Vec<u8>>, Error> {
+        let mut st = self.conn.prepare("SELECT idx, bytes FROM audit_leaf WHERE origin = ?1 ORDER BY idx").map_err(e)?;
+        let rows = st.query_map(params![origin], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))).map_err(e)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (idx, b) = row.map_err(e)?;
+            if idx != out.len() as i64 {
+                return Err(Error::Store("verified leaves have a gap".into()));
+            }
+            out.push(b);
+        }
+        Ok(out)
+    }
+
+    fn staged_leaves(&mut self, origin: &str) -> Result<Vec<Vec<u8>>, Error> {
+        let mut st = self.conn.prepare("SELECT bytes FROM audit_staged WHERE origin = ?1 ORDER BY idx").map_err(e)?;
+        let rows = st.query_map(params![origin], |r| r.get::<_, Vec<u8>>(0)).map_err(e)?;
+        rows.collect::<Result<_, _>>().map_err(e)
+    }
+
+    fn stage_leaves(&mut self, origin: &str, start: u64, leaves: &[Vec<u8>]) -> Result<(), Error> {
+        let tx = self.conn.transaction().map_err(e)?;
+        {
+            let mut st = tx.prepare("INSERT INTO audit_staged (origin, idx, bytes) VALUES (?1, ?2, ?3)").map_err(e)?;
+            for (i, b) in leaves.iter().enumerate() {
+                st.execute(params![origin, to_i64(start + i as u64)?, b]).map_err(e)?;
+            }
+        }
+        tx.commit().map_err(e)
+    }
+
+    fn clear_staged(&mut self, origin: &str) -> Result<(), Error> {
+        self.conn.execute("DELETE FROM audit_staged WHERE origin = ?1", params![origin]).map_err(e)?;
+        Ok(())
+    }
+
+    fn commit_audited(&mut self, origin: &str, old_size: Option<u64>, new: &Stored) -> Result<bool, Error> {
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(e)?;
+        let size = to_i64(new.size)?;
+        tx.execute(
+            "INSERT INTO audit_leaf (origin, idx, bytes) SELECT origin, idx, bytes FROM audit_staged WHERE origin = ?1 AND idx < ?2",
+            params![origin, size],
+        )
+        .map_err(e)?;
+        tx.execute("DELETE FROM audit_staged WHERE origin = ?1 AND idx < ?2", params![origin, size]).map_err(e)?;
+        let n: i64 = tx.query_row("SELECT count(*) FROM audit_leaf WHERE origin = ?1", params![origin], |r| r.get(0)).map_err(e)?;
+        if n != size {
+            return Ok(false);
+        }
+        let changed = match old_size {
+            None => tx
+                .execute(
+                    "INSERT INTO checkpoint (origin, size, root, timestamp, note) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (origin) DO NOTHING",
+                    params![origin, size, new.root.as_slice(), to_i64(new.timestamp)?, new.note],
+                )
+                .map_err(e)?,
+            Some(old) => tx
+                .execute(
+                    "UPDATE checkpoint SET size = ?2, root = ?3, timestamp = ?4, note = ?5 WHERE origin = ?1 AND size = ?6",
+                    params![origin, size, new.root.as_slice(), to_i64(new.timestamp)?, new.note, to_i64(old)?],
+                )
+                .map_err(e)?,
+        };
+        if changed != 1 {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO history (origin, size, root, timestamp) VALUES (?1, ?2, ?3, ?4)",
+            params![origin, size, new.root.as_slice(), to_i64(new.timestamp)?],
+        )
+        .map_err(e)?;
+        tx.commit().map_err(e)?;
+        Ok(true)
+    }
+
+    fn misbehaved(&mut self, origin: &str) -> Result<Option<String>, Error> {
+        self.conn.query_row("SELECT reason FROM misbehaved WHERE origin = ?1", params![origin], |r| r.get(0)).optional().map_err(e)
+    }
+
+    fn mark_misbehaved(&mut self, origin: &str, reason: &str, now: u64) -> Result<(), Error> {
+        self.conn
+            .execute(
+                "INSERT INTO misbehaved (origin, reason, found) VALUES (?1, ?2, ?3) ON CONFLICT (origin) DO NOTHING",
+                params![origin, reason, to_i64(now)?],
+            )
             .map_err(e)?;
         Ok(())
     }
