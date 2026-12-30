@@ -47,8 +47,9 @@ services:
       SEALSTONE_AUDITOR_TOKENS: ${SEALSTONE_AUDITOR_TOKENS:-}
       SEALSTONE_SIGNUP: ${SEALSTONE_SIGNUP:-invite}
       SEALSTONE_WEB_DIR: /web
-      # Only Caddy (on the edge network) may set X-Forwarded-For.
-      SEALSTONE_TRUSTED_PROXIES: 172.31.250.0/24
+      # Only the proxy in front may set X-Forwarded-For: the bundled Caddy (on
+      # the edge network) by default; see docs/SERVER.md behind another proxy.
+      SEALSTONE_TRUSTED_PROXIES: ${SEALSTONE_TRUSTED_PROXIES:-172.31.250.0/24}
       RUST_LOG: info,sqlx=warn
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
@@ -90,3 +91,5 @@ networks:
     ipam:
       config:
         - subnet: 172.31.250.0/24
+          # Connections to a published port arrive from here (docs/SERVER.md).
+          gateway: 172.31.250.1
