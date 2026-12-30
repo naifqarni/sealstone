@@ -126,6 +126,8 @@ pub fn router(state: AppState) -> Router {
 fn is_hashed_asset(path: &str) -> bool {
     let file = path.rsplit('/').next().unwrap_or("");
     let stem = file.split('.').next().unwrap_or("");
+    // wasm-bindgen's module sits next to its glue as `name-<hash>_bg.wasm`.
+    let stem = stem.strip_suffix("_bg").unwrap_or(stem);
     match stem.rsplit_once('-') {
         Some((_, h)) => h.len() >= 16 && h.bytes().all(|b| b.is_ascii_hexdigit()),
         None => false,
@@ -141,6 +143,8 @@ async fn web_headers(req: axum::extract::Request, next: middleware::Next) -> axu
     let mut resp = next.run(req).await;
     let cache = if is_hashed_asset(&path) && resp.status().is_success() { "public, max-age=31536000, immutable" } else { "no-cache" };
     resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    // ServeDir picks .gz/.br copies by Accept-Encoding; caches must key on it.
+    resp.headers_mut().insert(header::VARY, HeaderValue::from_static("accept-encoding"));
     resp
 }
 
@@ -157,6 +161,8 @@ mod tests {
     fn hashed_assets() {
         assert!(super::is_hashed_asset("/sealstone-web-3f2a9c0d1e2b3c4d.wasm"));
         assert!(super::is_hashed_asset("/x/app-0123456789abcdef0123.js"));
+        assert!(super::is_hashed_asset("/sealstone-web-b3a8fb0a7e456138_bg.wasm"));
+        assert!(!super::is_hashed_asset("/sealstone-worker_bg.wasm"));
         assert!(!super::is_hashed_asset("/index.html"));
         assert!(!super::is_hashed_asset("/worker.js"));
         assert!(!super::is_hashed_asset("/fonts/inter-regular.woff2"));

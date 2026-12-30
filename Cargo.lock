@@ -3833,6 +3833,7 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "base64 0.23.1",
+ "futures-util",
  "getrandom 0.2.17",
  "getrandom 0.4.4",
  "hex",
@@ -3925,6 +3926,7 @@ dependencies = [
  "async-trait",
  "console_error_panic_hook",
  "futures-channel",
+ "futures-util",
  "gloo-timers",
  "hex",
  "js-sys",

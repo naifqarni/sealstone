@@ -17,6 +17,8 @@ thiserror.workspace = true
 zeroize.workspace = true
 base64.workspace = true
 hex.workspace = true
+# join() for requests that depend on nothing but the checkpoint size.
+futures-util = { version = "0.3", default-features = false }
 # Formally verified primitives (Cryspen libcrux: HACL*, hax/F*)
 libcrux-kem = "=0.0.12"
 libcrux-ed25519 = "=0.0.12"

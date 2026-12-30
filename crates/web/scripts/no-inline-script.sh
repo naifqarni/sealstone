@@ -48,3 +48,14 @@ if [ -f "$loader" ]; then
 })();
 JS
 fi
+
+# Precompressed copies for the server's ServeDir (precompressed_br/gzip):
+# the two WASM files are about 7 MB raw and 2.4 MB gzipped, and a proxy in
+# front (nginx's defaults, for one) often doesn't compress application/wasm.
+# Static build files only, never API responses, so no BREACH-style mixing
+# of secrets and attacker input.
+for f in "$dir"/*.wasm "$dir"/*.js "$dir"/*.css; do
+  [ -f "$f" ] || continue
+  gzip -9 -n -k -f "$f"
+  if command -v brotli >/dev/null 2>&1; then brotli -q 11 -k -f "$f"; fi
+done
