@@ -261,7 +261,10 @@ fn with_cookie(state: &AppState, token: &[u8; 32], info: api::SessionInfo) -> Re
 
 async fn opaque_login_start(state: &AppState, req: &api::LoginStart, purpose: &str, session: Option<Uuid>) -> ApiResult<api::LoginStartResponse> {
     check(&state.limits.auth_per_user, &req.username)?;
+    // With OPAQUE a wrong password is detected on the device, which then never
+    // finishes; so every start counts as a failure until a finish succeeds.
     state.limits.failures.check(&req.username)?;
+    state.limits.failures.failed(&req.username);
     let row: Option<(i64, Vec<u8>)> = sqlx::query_as("SELECT id, opaque_file FROM accounts WHERE username = $1 AND NOT disabled")
         .bind(&req.username)
         .fetch_optional(&state.db)
@@ -307,7 +310,6 @@ async fn opaque_login_finish(state: &AppState, ip: &ClientIp, req: &api::LoginFi
     let params = ServerLoginParameters { context: Some(cauth::CONTEXT), identifiers: cauth::identifiers(&username, server_id(state)) };
     let ok = server_login.finish(fin, params).is_ok();
     let Some(account_id) = account_id.filter(|_| ok) else {
-        state.limits.failures.failed(&username);
         audit(&state.db, account_id, if purpose == "reauth" { "reauth_failed" } else { "login_failed" }, ip, "").await;
         return Err(ApiError::Unauthorized);
     };

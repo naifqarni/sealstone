@@ -97,7 +97,7 @@ fn canonical(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// Counts failed sign-ins per username in a sliding window. After
+/// Counts sign-ins that didn't succeed, per username, in a fixed window. After
 /// `MAX_FAILURES` within `WINDOW`, new attempts wait until the window ends
 /// (OWASP: throttle rather than lock out permanently).
 #[derive(Default)]
