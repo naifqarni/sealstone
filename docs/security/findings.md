@@ -45,6 +45,8 @@ Review 2: core at `b31d840` (space logs, content, accounts, API types, Verus bui
 | SEAL-30 | Medium | server (+ core design) | fixed (server `340f801`, not merged yet) | `/log/leaf` and `/log/leaves` are public, so anyone can download every username and public key (undoes SEAL-24) |
 | SEAL-31 | Low | server | fixed (server `340f801`, not merged yet) | A password-only session can list device names and fill the pending device-request slots |
 | SEAL-32 | High | witness | fixed (witness PR 2 `c2ca14e`) | The auditing witness sent no credential, so with SEAL-30 every audit would fail and no checkpoint could verify |
+| SEAL-33 | High (availability) | web + server | open | CSP `trusted-types 'none'` blocks `new Worker()` and the worker's `importScripts`: the app is a blank page |
+| SEAL-34 | High (functional) | web | open | The worker sets `onmessage` only after async wasm init, so the page's first command is lost and the app never leaves the spinner |
 | SEAL-15 | Medium | web | fixed (`ed0f2ba`) | `AddMember.log_index` is not checked by the core; the app must check the identity's inclusion (and, with SEAL-01, that it is the only one) |
 
 ---
@@ -522,3 +524,25 @@ A session that has the password but no approved device can `GET /devices`
 (device names) and can fill the five pending request slots from five
 sessions, blocking the owner's new browser for ten minutes. Require a
 device for the list; let a new request evict the oldest pending one.
+
+## Browser run (server `cf2054c` + web `8674395`, headless Chromium)
+
+`tests/e2e/stack.sh` brings up Postgres-backed server, one witness and the
+web build with that stack's trust policy; `tests/e2e/boot.js` checks the app
+renders under the real CSP with no console errors. It fails today:
+
+### SEAL-33 (High, availability)
+`require-trusted-types-for 'script'; trusted-types 'none'` (the SEAL-23 fix)
+blocks `new Worker(url)` (main.rs panics, blank page) and the loader's
+`importScripts`. Fix: one named policy ("sealstone") allowing only the
+same-origin worker URLs, in the page and the loader; CSP
+`trusted-types sealstone`. No TrustedHTML sinks were seen with TT relaxed.
+
+### SEAL-34 (High, functional)
+With TT removed, the worker loads but `onmessage` is set only after the
+async `wasm_bindgen` init; messages posted before that are dropped, so the
+first command never gets an answer. Queue early messages in the loader (or
+a "ready" handshake).
+
+Also: Chrome ignores `integrity` on `modulepreload` links; SRI must be
+carried by the script tags and imports themselves.
