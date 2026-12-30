@@ -1475,6 +1475,9 @@ name = "sealstone-attack"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "hex",
+ "opaque-ke",
+ "pollster",
  "proptest",
  "sealstone-core",
  "sealstone-policy",

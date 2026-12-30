@@ -11,6 +11,12 @@ sealstone-core.workspace = true
 sealstone-policy.workspace = true
 
 [dev-dependencies]
+# The attack server runs OPAQUE without Argon2 so tests are fast (tests only;
+# release builds refuse this feature).
+sealstone-core = { workspace = true, features = ["insecure-test-fast-ksf"] }
+opaque-ke = { version = "4.0.1", features = ["argon2", "ristretto255"] }
+pollster = "0.4"
+hex.workspace = true
 proptest = "1"
 serde.workspace = true
 base64.workspace = true

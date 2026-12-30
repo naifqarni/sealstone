@@ -29,11 +29,19 @@ Review 2: core at `b31d840` (space logs, content, accounts, API types, Verus bui
 | SEAL-13 | High | core | fixed in `52477c6` (all three variants pass) | Any member, even a viewer, can end every member's access to a space (and poison the next epoch key) |
 | SEAL-14 | Low | core | partly fixed in `52477c6`: U+2028/2029 and non-NFC names still accepted | File and space names may contain bidi controls and invisible characters |
 | SEAL-16 | Low | core | open | One future-dated cosignature (from a single witness) rejects the whole checkpoint |
+| SEAL-17 | High | core | open | Entries no witness has confirmed are applied, shown and written on top of |
+| SEAL-18 | Medium | core + web | open | Checkpoints and pinned contacts are not kept between sessions |
 | SEAL-15 | Medium | web | open | `AddMember.log_index` is not checked by the core; the app must check the identity's inclusion (and, with SEAL-01, that it is the only one) |
 
 ---
 
 ### SEAL-01 (High, core): no proof of "latest" or "only"
+
+*Reproduced end to end against the real client* (`dishonest_server.rs`):
+`logged_second_identity_is_refused` (Sara shares with a server-made "omar" whose record is
+really in the log) and `hidden_removal_is_detected_before_writing` (the server freezes Bob's
+view before Ali's removal; Bob uploads "salaries.xlsx"; Ali, removed, replays it and reads it).
+
 
 **What.** The transparency log is one global RFC 9162 tree of `Identity` and `Entry{space, seq,
 entry_hash}` leaves. An inclusion proof shows a leaf **is** in the log. Nothing shows a leaf is
@@ -268,3 +276,28 @@ witness (below quorum) can then make every checkpoint unusable for every device,
 minority witness into a kill switch. **Fix:** ignore that witness's cosignature (don't count it)
 and report it, and fail only if the remaining witnesses don't reach the quorum. Test:
 `core_attacks::one_future_dated_witness_does_not_block_a_quorum`.
+
+### SEAL-17 (High, core): unconfirmed entries count as real
+
+`Session::sync_space` applies every entry the server sends. Entries whose log index is past the
+current checkpoint are only counted as "pending" in `space_status`; they are shown, used as the
+head for the next write, and their wraps are taken. The server can keep a user on a private fork
+for as long as it likes by giving the fork's entries indices past each new checkpoint, so the
+witnesses never see it. Combined with SEAL-01 this is how the hidden-removal attack lands: Bob's
+upload "succeeds" although its entry never reaches the log. Test:
+`dishonest_server::unconfirmed_entries_are_not_built_upon`.
+
+**Fix.** Keep unconfirmed entries out of the view (or show them as "not yet confirmed" and
+never build on them). `append` must wait for its own entry to be proven in a checkpoint
+witnessed after the append before calling the write done, and must not upload blobs for a
+write until the space head it builds on is confirmed under a fresh checkpoint (plus the SEAL-01
+map proof). Raise an alarm if an entry stays unconfirmed past `max_age_secs`.
+
+### SEAL-18 (Medium, core + web): no memory between sessions
+
+A `Session` starts with `checkpoint: None` and empty `contacts`. Within a session, rollback and
+key changes are caught (tests pass); across sign-ins the server can serve an older checkpoint
+(still inside `max_age_secs`) or a different key for a contact the user already shared with.
+**Fix.** Export/import the last verified checkpoint and the pinned contacts (and each space's
+last verified head) so the web app can keep them in IndexedDB, and require consistency from the
+stored checkpoint on every sign-in. Test: `dishonest_server::rollback_across_sessions_is_refused`.
