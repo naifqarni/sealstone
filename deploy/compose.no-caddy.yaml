@@ -1,0 +1,7 @@
+# Leaves the bundled Caddy out, for hosts where another proxy already does
+# TLS (docs/SERVER.md, "Behind an existing proxy"). install.sh writes
+# COMPOSE_FILE into .env when SEALSTONE_BEHIND_PROXY is set.
+services:
+  caddy:
+    # Never started: no profile enables it.
+    profiles: ["bundled-tls"]
