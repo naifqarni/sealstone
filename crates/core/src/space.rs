@@ -517,6 +517,11 @@ pub struct SpaceView {
     pub problems: Vec<Problem>,
     /// True if this account was removed: entries after that can't be read.
     pub access_ended_at: Option<u64>,
+    /// After access ended, a later entry wrapped keys to this account (it
+    /// was added back). Replay from the start with [`SpaceView::restart`].
+    pub rejoined: bool,
+    /// Replaying after a rejoin: a removal of our keys doesn't stop reading.
+    keep_reading: bool,
     /// Entries already checked, with their hashes and header epochs (for
     /// transparency checks).
     pub entry_hashes: Vec<Hash>,
@@ -559,6 +564,8 @@ impl SpaceView {
             nodes: BTreeMap::new(),
             problems: Vec::new(),
             access_ended_at: None,
+            rejoined: false,
+            keep_reading: false,
             entry_hashes: Vec::new(),
             entry_epochs: Vec::new(),
             verified: BTreeMap::new(),
@@ -568,6 +575,16 @@ impl SpaceView {
             identities: BTreeMap::new(),
             log_indices: BTreeMap::new(),
         }
+    }
+
+    /// A fresh view of the same space for a replay after a rejoin: keeps the
+    /// keys received so far (the rejoin's wrap holds every epoch), and keeps
+    /// reading past our own earlier removal.
+    pub fn restart(&self) -> SpaceView {
+        let mut v = SpaceView::new(self.id);
+        v.candidates = self.candidates.clone();
+        v.keep_reading = true;
+        v
     }
 
     /// The verified keyring for epochs 0..=current, if this device has all of it.
@@ -639,10 +656,12 @@ impl SpaceView {
         Ok(())
     }
 
-    fn try_take_keyring(&mut self, account: &ReaderKeys, e: &SignedEntry) {
+    /// Collects keys wrapped to us in `e`; true if any wrap opened.
+    fn try_take_keyring(&mut self, account: &ReaderKeys, e: &SignedEntry) -> bool {
         let h = &e.header;
+        let mut opened = false;
         if h.space != self.id {
-            return;
+            return false;
         }
         for (secrets, me) in &account.keys {
             let kem = secrets.kem();
@@ -654,6 +673,7 @@ impl SpaceView {
                 let Ok(ring) = fixed::decode::<Keyring>(&bytes) else {
                     continue;
                 };
+                opened = true;
                 for (epoch, k) in ring.0.iter().enumerate() {
                     let list = self.candidates.entry(epoch as u64).or_default();
                     // No cap: junk keys can't match a commitment, and a cap would
@@ -664,6 +684,7 @@ impl SpaceView {
                 }
             }
         }
+        opened
     }
 
     /// A received key for `epoch` matching `commit`, if any.
@@ -689,6 +710,9 @@ impl SpaceView {
         self.entry_hashes.push(hash);
         self.entry_epochs.push(h.epoch);
         if self.access_ended_at.is_some() {
+            if self.try_take_keyring(account, &e) {
+                self.rejoined = true;
+            }
             return Ok(());
         }
         match self.check_and_apply(account, &e) {
@@ -733,7 +757,7 @@ impl SpaceView {
                 if p.epoch.checked_add(1) != Some(h.epoch) {
                     return Err(Skip::Bad("the author is not a member".into()));
                 }
-                self.try_take_keyring(account, e);
+                let _ = self.try_take_keyring(account, e);
                 self.candidate(&h.space, h.epoch, &h.key_commit).ok_or(Skip::Bad("the author is not a member".into()))?
             }
             (Some(p), Some(Some(role))) => {
@@ -745,7 +769,7 @@ impl SpaceView {
                     k
                 } else if p.epoch.checked_add(1) == Some(h.epoch) && role == Role::Owner {
                     // Our own wrap in this entry first, then keys received earlier.
-                    self.try_take_keyring(account, e);
+                    let _ = self.try_take_keyring(account, e);
                     self.candidate(&h.space, h.epoch, &h.key_commit).ok_or(Skip::NoKey)?
                 } else {
                     return Err(Skip::Bad("wrong key epoch".into()));
@@ -977,7 +1001,7 @@ impl SpaceView {
             }
             Op::RemoveMember { member, .. } => {
                 self.members.retain(|(p, _)| p.sign_pk != member);
-                if account.is_mine(&member) {
+                if account.is_mine(&member) && !self.keep_reading {
                     self.access_ended_at = Some(seq);
                 }
             }

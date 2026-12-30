@@ -1064,17 +1064,59 @@ fn rotation_moves_spaces_and_others_follow() {
         assert_eq!(held[0].username, "dana");
         assert_eq!(held[0].new_safety_number, dana.safety_number());
         assert!(sara.key_changes().iter().any(|c| c.username == "dana" && c.by_recovery));
-        assert_eq!(sara.space(&fin).unwrap().role_of(&old_dana), Some(Role::Editor));
+        // Suspended: the old keys (which the code also opened) are out, so
+        // whoever used the code reads nothing new (SEAL-44).
+        assert_eq!(sara.space(&fin).unwrap().role_of(&old_dana), None);
+        assert_eq!(held[0].role, Role::Editor);
+        let secret = sara.upload(&sd, &fin, None, "while-held.txt", "text/plain", 1, b"s").await.unwrap();
+        let _ = dana.sync_all(&d2).await;
+        assert!(dana.space(&fin).is_none_or(|v| !v.nodes.contains_key(&secret)), "the recovered session must not read new files while held");
         sara.let_back_in(&sd, &fin, &held[0].old_sign_pk).await.unwrap();
         assert!(sara.held_replacements().is_empty());
         dana.sync_all(&d2).await.unwrap();
         assert_eq!(dana.space(&fin).unwrap().role_of(&dana.account.sign_pk()), Some(Role::Editor));
         assert!(dana.space(&fin).unwrap().nodes.contains_key(&after));
+        assert!(dana.space(&fin).unwrap().nodes.contains_key(&secret));
 
         // A server can't roll Ali back to his old keys for Sara.
         let old_rec = srv.borrow().users["ali"].history[0].0.clone();
         srv.borrow_mut().evil.swap_identity_of = Some(("ali".into(), old_rec));
         assert!(sara.lookup(&sd, "ali").await.is_err());
         srv.borrow_mut().evil.swap_identity_of = None;
+    });
+}
+
+#[test]
+fn a_forged_member_record_does_not_poison_contacts() {
+    run(async {
+        use sealstone_core::identity::{Account, AccountSecrets, Authority, sign_change, sign_version};
+        let (srv, cfg) = new_server();
+        let (sd, cd) = (device(&srv), device(&srv));
+        let (mut sara, _) = signup(&sd, &cfg, "sara").await;
+        let (mut cem, _) = signup(&cd, &cfg, "cem").await;
+        signup(&device(&srv), &cfg, "ali").await;
+        let fin = sara.create_space(&sd, "Finance").await.unwrap();
+        sara.share(&sd, &fin, "cem", Role::Editor).await.unwrap();
+        // Sara (a malicious owner) adds a made-up "ali" at version 1000.
+        let real = sara.lookup(&sd, "ali").await.unwrap();
+        let fs = AccountSecrets::generate();
+        let mut id = real.identity.clone();
+        id.version = 1000;
+        id.prev = [7; 32];
+        id.sign_pk = fs.sign_pk();
+        id.kem_pk = fs.kem_pk();
+        let forged = sign_version(id, &fs, |m| Authority::Account(sign_change(&fs.signing(), m))).unwrap();
+        let _ = Account::from_secrets(forged.clone(), &fs).unwrap();
+        sara.sync_space(&sd, &fin).await.unwrap();
+        let v = sara.space(&fin).unwrap();
+        let ring = v.keyring().unwrap();
+        let e = v.writer(&sara.account, &ring).add_member(&forged, Role::Editor, 0).unwrap();
+        let req = api::AppendEntry { entry: e.encode(), acl: None };
+        let _: Vec<u8> = sealstone_core::client::Transport::post(&sd, &format!("/spaces/{}/entries", hex::encode(fin)), fixed::encode(&req)).await.unwrap();
+        // Cem's sync flags the space, but the real ali still checks out.
+        assert!(cem.sync_all(&cd).await.is_err());
+        let got = cem.lookup(&cd, "ali").await.unwrap();
+        assert_eq!(got, real);
+        assert!(cem.export_trust().contacts.iter().all(|r| r != &forged));
     });
 }

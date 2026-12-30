@@ -169,14 +169,17 @@ pub struct Session {
     checkpoint_reuse_secs: u64,
 }
 
-/// A member's account was recovered with its recovery code; an owner must
-/// let the new keys in ([`Session::let_back_in`]).
+/// A member's account was recovered with its recovery code. Their old keys
+/// were taken out of the space (whoever used the code holds them too); an
+/// owner lets the new keys in with [`Session::let_back_in`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeldReplacement {
     pub space: SpaceId,
     pub username: String,
     pub old_sign_pk: [u8; 32],
     pub new_safety_number: String,
+    /// Their role before; they get it back with [`Session::let_back_in`].
+    pub role: Role,
 }
 
 /// Someone's account keys changed (a later version is in the log).
@@ -820,6 +823,23 @@ impl Session {
         Ok(h.records.into_iter().map(|l| (l.record, l.log_index)).collect())
     }
 
+    /// Removes the member signing with `old` (suspended after recovery).
+    async fn suspend<T: Transport>(&mut self, t: &T, id: &SpaceId, old: [u8; 32], user: &str) -> Result<()> {
+        let user = user.to_string();
+        self.append(t, id, |v, a| {
+            if v.role_of(&old).is_none() {
+                return Err(ClientError::NotAllowed { code: "already_replaced", message: "Already done." });
+            }
+            let rest: Vec<&PublicIdentity> = v.members.iter().filter(|(p, _)| p.sign_pk != old).map(|(p, _)| p).collect();
+            let ring = Self::keyring(v)?;
+            let (e, _) = v.writer(a, &ring).remove_member(&old, &rest)?;
+            Ok((e, Some(AclChange::Remove { username: user.clone() })))
+        })
+        .await
+        .map(|_| ())
+        .or_else(|e| if matches!(e, ClientError::NotAllowed { code: "already_replaced", .. }) { Ok(()) } else { Err(e) })
+    }
+
     /// Swaps the member signing with `old` for their current keys. Unless
     /// `allow_recovered`, a chain with a recovery-signed step is not used:
     /// returns the new safety number instead (held for an owner).
@@ -1267,7 +1287,13 @@ impl Session {
             }
             match self.replace_member_in(t, &id, old, false).await? {
                 Some(new_safety_number) => {
-                    self.held.push(HeldReplacement { space: id, username: user, old_sign_pk: old, new_safety_number });
+                    // Suspend: the old keys came with the recovery bundle, so
+                    // whoever used the code holds them too. Take them out
+                    // (new epoch to everyone else) until an owner lets the
+                    // person back in (SEAL-44).
+                    let role = self.spaces[&id].view.role_of(&old).unwrap_or(Role::Viewer);
+                    self.suspend(t, &id, old, &user).await?;
+                    self.held.push(HeldReplacement { space: id, username: user, old_sign_pk: old, new_safety_number, role });
                 }
                 None => {
                     if let Some(s) = self.spaces.get_mut(&id) {
@@ -1286,11 +1312,12 @@ impl Session {
         &self.held
     }
 
-    /// Lets a recovered member back into a space with their new keys (after
-    /// the owner compared the safety number).
+    /// Lets a recovered member back into a space with their new keys and
+    /// their old role (after the owner compared the safety number).
     pub async fn let_back_in<T: Transport>(&mut self, t: &T, space: &SpaceId, old_sign_pk: &[u8; 32]) -> Result<()> {
         Self::require(&self.spaces.get(space).ok_or(ClientError::NotFound)?.view, &self.account.sign_pk(), true)?;
-        self.replace_member_in(t, space, *old_sign_pk, true).await?;
+        let h = self.held.iter().find(|h| h.space == *space && h.old_sign_pk == *old_sign_pk).cloned().ok_or(ClientError::NotFound)?;
+        self.share(t, space, &h.username, h.role).await?;
         self.held.retain(|h| !(h.space == *space && h.old_sign_pk == *old_sign_pk));
         if let Some(s) = self.spaces.get_mut(space) {
             s.stale.retain(|(pk, _)| pk != old_sign_pk);
@@ -1360,14 +1387,15 @@ impl Session {
         });
         let start = sync.view.next_seq as usize;
         if !new_raw.is_empty() {
-            // A device removed and later re-added needs the whole history again.
-            if sync.view.access_ended_at.is_some() {
-                *sync =
-                    SpaceSync { view: SpaceView::new(*id), log_indices: Vec::new(), checked_members: BTreeMap::new(), stale: Vec::new(), checked_root: None };
-                return Box::pin(self.fetch_space(t, id)).await;
-            }
             sync.view.apply_entries(&reader, &new_raw)?;
             sync.log_indices.extend(new_idx);
+            // Removed and later added back: the new wrap holds every
+            // epoch's key, so replay the whole history with it.
+            if sync.view.rejoined {
+                let view = sync.view.restart();
+                *sync = SpaceSync { view, log_indices: Vec::new(), checked_members: BTreeMap::new(), stale: Vec::new(), checked_root: None };
+                return Box::pin(self.fetch_space(t, id)).await;
+            }
         }
         let leaves: Vec<(u64, Hash)> = sync
             .view
@@ -1454,9 +1482,17 @@ impl Session {
                 // Pin the version this space shows before looking up the
                 // current one, so a later change is reported in
                 // key_changes even for members someone else added.
+                // Only a record proven to be in the log: whoever added the
+                // member wrote it (SEAL-45).
                 if !self.contacts.contains_key(&m.username) {
-                    if let Some(r) = self.spaces[id].view.member_record(&m.sign_pk).cloned() {
-                        self.contacts.insert(m.username.clone(), r);
+                    let shown = self.spaces[id].view.member_record(&m.sign_pk).cloned();
+                    let idx = self.spaces[id].view.log_indices.get(&m.sign_pk).copied();
+                    if let (Some(r), Some(i)) = (shown, idx) {
+                        let leaf = LogLeaf::Identity(r.clone()).leaf_hash();
+                        self.prove(t, &[(i, leaf)]).await?;
+                        if self.proven.get(&i) == Some(&leaf) {
+                            self.contacts.insert(m.username.clone(), r);
+                        }
                     }
                 }
                 self.lookup(t, &m.username).await?
