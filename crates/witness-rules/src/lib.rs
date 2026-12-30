@@ -14,7 +14,9 @@
 //!    witness cosigns form a single chain in which each one's leaves start
 //!    with all the leaves of every earlier one ([`lemma_cosign_keeps_chain`],
 //!    [`chain`]);
-//! 3. never let cosigned sizes or timestamps go backwards.
+//! 3. never let cosigned sizes or timestamps go backwards, and never sign a
+//!    timestamp more than [`MAX_CLOCK_SKEW_SECS`] ahead of the clock (if the
+//!    clock fell behind the last signed time, it refuses instead).
 //!
 //! What (2) assumes, stated as [`proof_sound`]: when the RFC 9162
 //! consistency proof check (`sealstone_core::merkle::verify_consistency`)
@@ -67,7 +69,15 @@ pub enum Decision {
     Conflict { size: u64 },
     /// 422 Unprocessable Entity.
     Unprocessable,
+    /// 503: our clock is far behind the last timestamp we signed. Signing
+    /// would put a future time on the cosignature (which devices reject),
+    /// so refuse until the clock is fixed.
+    ClockBehind,
 }
+
+/// How far behind our last signed timestamp the clock may be before the
+/// witness stops signing (matches the devices' future-skew allowance).
+pub const MAX_CLOCK_SKEW_SECS: u64 = 300;
 
 // ---------------------------------------------------------------------------
 // The protocol rule, as a specification
@@ -100,6 +110,8 @@ pub open spec fn decide_spec(stored: Option<Head>, req: Request, now: u64) -> De
         Decision::Conflict { size: stored_size(stored) }
     } else if req.size == 0 && !req.root_is_empty_tree {
         Decision::Unprocessable
+    } else if stored_ts(stored) > now + MAX_CLOCK_SKEW_SECS || now > u64::MAX - MAX_CLOCK_SKEW_SECS {
+        Decision::ClockBehind
     } else {
         match stored {
             None => if req.has_proof { Decision::Unprocessable } else { Decision::Cosign { timestamp: now } },
@@ -121,6 +133,7 @@ pub fn decide(stored: Option<Head>, req: Request, now: u64) -> (d: Decision)
         d is Cosign ==> (stored is Some ==> req.proof_verifies),
         d is Cosign ==> d->timestamp >= stored_ts(stored),
         d is Cosign ==> stored_size(stored) <= req.size,
+        d is Cosign ==> d->timestamp <= now + MAX_CLOCK_SKEW_SECS,
 {
     if req.old_size > req.size {
         return Decision::BadRequest;
@@ -134,6 +147,14 @@ pub fn decide(stored: Option<Head>, req: Request, now: u64) -> (d: Decision)
     }
     if req.size == 0 && !req.root_is_empty_tree {
         return Decision::Unprocessable;
+    }
+    let last_ts = match stored {
+        Some(h) => h.timestamp,
+        None => 0,
+    };
+    // (A clock near u64::MAX can't be right either.)
+    if now > u64::MAX - MAX_CLOCK_SKEW_SECS || last_ts > now + MAX_CLOCK_SKEW_SECS {
+        return Decision::ClockBehind;
     }
     match stored {
         None => {

@@ -222,6 +222,14 @@ impl<S: Store> Witness<S> {
         };
         let ts = match rules::decide(head, rreq, now) {
             rules::Decision::Cosign { timestamp } => timestamp,
+            rules::Decision::ClockBehind => {
+                eprintln!(
+                    "sealstone-witness: ERROR: the system clock ({now}) is behind the last cosignature for {} ({}); refusing to sign until the clock is fixed",
+                    cp.origin,
+                    prev.as_ref().map_or(0, |p| p.timestamp)
+                );
+                return Reply::text(503, "witness clock is behind its last signature; try later");
+            }
             rules::Decision::BadRequest => {
                 return Reply::text(400, "old size is larger than the checkpoint size");
             }

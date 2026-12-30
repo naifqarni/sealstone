@@ -334,12 +334,25 @@ fn malformed_requests_are_400() {
 }
 
 #[test]
+fn clock_far_behind_refuses_instead_of_signing_future_times() {
+    let t = setup();
+    let l = leaves(5);
+    let n = note(&t.log, 5, &l);
+    assert_eq!(t.w.add_checkpoint(&req(0, 5, &l, &n), 10_000).status, 200);
+    // Within the 5-minute allowance: signs with the last time.
+    assert_eq!(t.w.add_checkpoint(&req(5, 5, &l, &n), 10_000 - 300).status, 200);
+    // Further behind: refuses, and the state doesn't move.
+    assert_eq!(t.w.add_checkpoint(&req(5, 5, &l, &n), 10_000 - 301).status, 503);
+    assert_eq!(t.w.add_checkpoint(&req(5, 5, &l, &n), 10_001).status, 200);
+}
+
+#[test]
 fn timestamps_never_go_back() {
     let t = setup();
     let l = leaves(5);
     let n = note(&t.log, 5, &l);
     assert_eq!(t.w.add_checkpoint(&req(0, 5, &l, &n), 5000).status, 200);
-    let r = t.w.add_checkpoint(&req(5, 5, &l, &n), 10);
+    let r = t.w.add_checkpoint(&req(5, 5, &l, &n), 4800);
     let line = String::from_utf8(r.body).unwrap();
     let sig = NoteSig::parse_line(line.lines().next().unwrap()).unwrap();
     assert_eq!(line.lines().count(), 2, "Ed25519 and ML-DSA-44 lines");

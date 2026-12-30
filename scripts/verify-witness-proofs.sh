@@ -22,6 +22,8 @@ mutations=(
   's/            if !req.proof_verifies {/            if false {/'
   # Timestamps may go backwards.
   's/                let ts = if now >= h.timestamp { now } else { h.timestamp };/                let ts = now;/'
+  # The code signs future timestamps after the clock went back.
+  's/    if now > u64::MAX - MAX_CLOCK_SKEW_SECS || last_ts > now + MAX_CLOCK_SKEW_SECS {/    if false {/'
   # The code lets an old size beyond the new size through.
   's/    if req.old_size > req.size {/    if false {/'
 )
