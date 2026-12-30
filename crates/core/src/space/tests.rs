@@ -430,3 +430,48 @@ fn removed_readded_removed_again_ends_access_twice() {
     assert_eq!(bv.access_ended_at, Some(6));
     assert!(!bv.nodes.contains_key(&later));
 }
+
+#[test]
+fn key_changes_stay_small_and_old_entries_still_read() {
+    let owner = acct("owner");
+    let members: Vec<Account> = (0..5).map(|i| acct(&format!("member{i}"))).collect();
+    // A space written the old way (version 1: whole keyring in every wrap).
+    let mut ring = Keyring::default();
+    ring.push(&SecretKey::generate());
+    let space: SpaceId = crypto::random();
+    let op = Op::Create { name: "Old".into(), owner: owner.record.clone(), personal: false };
+    let e = build_as(1, &owner, space, 0, [0; 32], 0, &ring, &[owner.identity()], &[], &op).unwrap();
+    let mut log = Log { id: space, raw: vec![e.encode()] };
+    for m in &members {
+        let v = log.view(&owner);
+        let ring = v.keyring().unwrap();
+        let op = Op::AddMember { member: m.record.clone(), role: Role::Editor, log_index: 0 };
+        log.push(build_as(1, &owner, space, v.next_seq, v.head, v.epoch, &ring, &[m.identity()], &[], &op).unwrap());
+    }
+    let (_, put) = file("old.txt");
+    let v = log.view(&owner);
+    let ring = v.keyring().unwrap();
+    log.push(v.writer(&owner, &ring).op(&Op::Content(put)).unwrap());
+    // Now many key changes in the new format: wraps stay one key long.
+    let mut sizes = Vec::new();
+    for _ in 0..12 {
+        let v = log.view(&owner);
+        let ring = v.keyring().unwrap();
+        let all: Vec<&PublicIdentity> = std::iter::once(owner.identity()).chain(members.iter().map(|m| m.identity())).collect();
+        let (e, _) = v.writer(&owner, &ring).rekey(&all).unwrap();
+        sizes.push(e.header.wraps[1].0.len());
+        log.push(e);
+    }
+    assert_eq!(sizes.first(), sizes.last(), "a wrap must not grow with the number of epochs");
+    // A member added late gets every epoch and reads the old file.
+    let late = acct("late");
+    let v = log.view(&owner);
+    let ring = v.keyring().unwrap();
+    log.push(v.writer(&owner, &ring).add_member(&late.record, Role::Viewer, 0).unwrap());
+    for who in [&owner, &members[2], &late] {
+        let v = log.view(who);
+        assert!(v.problems.is_empty(), "{:?}", v.problems);
+        assert_eq!(v.epoch, 12);
+        assert_eq!(v.nodes.len(), 1);
+    }
+}

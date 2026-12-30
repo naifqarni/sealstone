@@ -175,8 +175,14 @@ Ops (inside `body`) **[draft]**: `Create{name, owner}`, `AddMember{member: Ident
 `Rename{name}`, `Content(ContentOp)` where ContentOp is `NewFolder`, `PutFile`
 (new file or new version), `Rename`, `Move`, `Trash`, `Restore`, `Purge`.
 
-Keys: each space has epoch keys `k0, k1, ...`. A wrap carries the whole
-keyring up to the entry's epoch. Removing a member always starts a new epoch
+Keys: each space has epoch keys `k0, k1, ...`. Entry version 2: a wrap
+to someone new (Create, AddMember, the new keys in ReplaceMember) carries
+every epoch's key; a key change wraps only the new epoch's key to members
+who already hold the older ones, so an entry is about members × 1.2 KB
+however many key changes the space has had (version 1 put the whole
+keyring in every wrap, which capped a 1,000-member space at about 94 key
+changes under the 4 MiB entry limit). Version 1 entries are still read.
+Each key is accepted only if it matches the epoch's signed commitment. Removing a member always starts a new epoch
 wrapped to exactly the remaining members (proven, section 8).
 
 Devices replay the log through `sealstone_policy::{genesis, apply}`. An entry

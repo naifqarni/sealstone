@@ -17,7 +17,20 @@ use crate::identity::{Account, IdentityRecord, PublicIdentity};
 pub type SpaceId = [u8; 32];
 pub type NodeId = [u8; 16];
 
-pub const ENTRY_VERSION: u8 = 1;
+/// Entries are written in version 2: a key change wraps only the new key to
+/// members who already hold the older ones, and the whole keyring only to
+/// someone new (AddMember, the new keys in ReplaceMember, Create). Version 1
+/// entries (every wrap holds the whole keyring) are still read, so spaces
+/// made before keep working.
+pub const ENTRY_VERSION: u8 = 2;
+const OLDEST_ENTRY_VERSION: u8 = 1;
+
+/// What a version 2 wrap holds: the keys for epochs `first`, `first + 1`, …
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+struct KeyRun {
+    first: u64,
+    keys: Vec<KeyBytes>,
+}
 /// Upper bound on an entry's encoded size (a large member list plus wraps).
 pub const MAX_ENTRY_BYTES: usize = 4 << 20;
 pub const MAX_NAME_BYTES: usize = 255;
@@ -96,7 +109,7 @@ pub struct SpaceHead {
 pub fn check_append(head: &SpaceHead, entry_bytes: &[u8], author_pk: &[u8; 32]) -> Result<(SignedEntry, Hash), Error> {
     let e = SignedEntry::decode(entry_bytes)?;
     let h = &e.header;
-    if h.version != ENTRY_VERSION {
+    if !(OLDEST_ENTRY_VERSION..=ENTRY_VERSION).contains(&h.version) {
         return Err(Error::Malformed("entry version"));
     }
     if h.space != head.space {
@@ -310,6 +323,7 @@ pub struct Writer<'a> {
     pub keyring: &'a Keyring,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build(
     account: &Account,
     space: SpaceId,
@@ -318,18 +332,44 @@ fn build(
     epoch: u64,
     keyring: &Keyring,
     wrap_to: &[&PublicIdentity],
+    full_to: &[[u8; 32]],
+    op: &Op,
+) -> Result<SignedEntry, Error> {
+    build_as(ENTRY_VERSION, account, space, seq, prev, epoch, keyring, wrap_to, full_to, op)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_as(
+    version: u8,
+    account: &Account,
+    space: SpaceId,
+    seq: u64,
+    prev: Hash,
+    epoch: u64,
+    keyring: &Keyring,
+    wrap_to: &[&PublicIdentity],
+    full_to: &[[u8; 32]],
     op: &Op,
 ) -> Result<SignedEntry, Error> {
     let author = account.sign_pk();
-    let ring_bytes = fixed::encode(keyring);
+    // Everyone new gets every epoch's key; existing members only this one.
+    let (full, newest) = if version == 1 {
+        (fixed::encode(keyring), fixed::encode(keyring))
+    } else {
+        (
+            fixed::encode(&KeyRun { first: 0, keys: keyring.0.clone() }),
+            fixed::encode(&KeyRun { first: epoch, keys: keyring.0.get(epoch as usize).cloned().into_iter().collect() }),
+        )
+    };
     let mut wraps = Vec::with_capacity(wrap_to.len());
     for r in wrap_to {
         let ctx = wrap_context(&space, seq, &prev, &author, &r.sign_pk);
-        wraps.push(Wrap(crypto::kem_seal(&r.kem_pk, &ring_bytes, &ctx)?));
+        let plain = if full_to.contains(&r.sign_pk) { &full } else { &newest };
+        wraps.push(Wrap(crypto::kem_seal(&r.kem_pk, plain, &ctx)?));
     }
     let key = keyring.key(epoch).ok_or(Error::Invalid("no key for this epoch"))?;
     let key_commit = key_commit(&space, epoch, &key);
-    let mut header = EntryHeader { version: ENTRY_VERSION, space, seq, prev, author, epoch, key_commit, wraps, body: Vec::new() };
+    let mut header = EntryHeader { version, space, seq, prev, author, epoch, key_commit, wraps, body: Vec::new() };
     header.body = crypto::seal(&body_key(&key, &space), &fixed::encode(op), &body_aad(&header));
     let sig = account.signing.sign(ENTRY_SIG_LABEL, &fixed::encode(&header));
     Ok(SignedEntry { header, sig })
@@ -342,21 +382,21 @@ pub fn create_space(account: &Account, name: &str, personal: bool) -> Result<(Si
     let mut ring = Keyring::default();
     ring.push(&SecretKey::generate());
     let op = Op::Create { name: name.to_string(), owner: account.record.clone(), personal };
-    let e = build(account, space, 0, [0; 32], 0, &ring, &[account.identity()], &op)?;
+    let e = build(account, space, 0, [0; 32], 0, &ring, &[account.identity()], &[account.sign_pk()], &op)?;
     Ok((e, ring))
 }
 
 impl Writer<'_> {
     /// Content and rename entries: no wraps, current epoch.
     pub fn op(&self, op: &Op) -> Result<SignedEntry, Error> {
-        build(self.account, self.space, self.next_seq, self.head, self.epoch, self.keyring, &[], op)
+        build(self.account, self.space, self.next_seq, self.head, self.epoch, self.keyring, &[], &[], op)
     }
 
     /// Adds a member: wraps the current keyring to them.
     pub fn add_member(&self, member: &IdentityRecord, role: Role, log_index: u64) -> Result<SignedEntry, Error> {
         member.verify()?;
         let op = Op::AddMember { member: member.clone(), role, log_index };
-        build(self.account, self.space, self.next_seq, self.head, self.epoch, self.keyring, &[&member.identity], &op)
+        build(self.account, self.space, self.next_seq, self.head, self.epoch, self.keyring, &[&member.identity], &[member.identity.sign_pk], &op)
     }
 
     /// Removes a member and moves everyone else to a fresh key. `remaining`
@@ -391,7 +431,7 @@ impl Writer<'_> {
         ring.push(&SecretKey::generate());
         let recipients: Vec<Recipient> = members.iter().map(|p| Recipient(p.sign_pk)).collect();
         let op = Op::ReplaceMember { old: *old, between: between.to_vec(), new: new.clone(), log_index, recipients };
-        let e = build(self.account, self.space, self.next_seq, self.head, self.epoch + 1, &ring, members, &op)?;
+        let e = build(self.account, self.space, self.next_seq, self.head, self.epoch + 1, &ring, members, &[new.identity.sign_pk], &op)?;
         Ok((e, ring))
     }
 
@@ -406,7 +446,7 @@ impl Writer<'_> {
             Some(member) => Op::RemoveMember { member, recipients },
             None => Op::Rekey { recipients },
         };
-        let e = build(self.account, self.space, self.next_seq, self.head, self.epoch + 1, &ring, to, &op)?;
+        let e = build(self.account, self.space, self.next_seq, self.head, self.epoch + 1, &ring, to, &[], &op)?;
         Ok((e, ring))
     }
 }
@@ -695,12 +735,21 @@ impl SpaceView {
                 let Ok(bytes) = crypto::kem_open(&kem, &w.0, &ctx) else {
                     continue;
                 };
-                let Ok(ring) = fixed::decode::<Keyring>(&bytes) else {
+                // Version 1: the whole keyring. Version 2: a run of epochs.
+                let run = if h.version == 1 {
+                    fixed::decode::<Keyring>(&bytes).ok().map(|r| KeyRun { first: 0, keys: r.0.clone() })
+                } else {
+                    fixed::decode::<KeyRun>(&bytes).ok()
+                };
+                let Some(run) = run else {
                     continue;
                 };
                 opened = true;
-                for (epoch, k) in ring.0.iter().enumerate() {
-                    let list = self.candidates.entry(epoch as u64).or_default();
+                for (i, k) in run.keys.iter().enumerate() {
+                    let Some(epoch) = run.first.checked_add(i as u64) else {
+                        break;
+                    };
+                    let list = self.candidates.entry(epoch).or_default();
                     // No cap: junk keys can't match a commitment, and a cap would
                     // let a member crowd out the real key.
                     if !list.iter().any(|c| crypto::ct_eq(&c.0, &k.0)) {
@@ -720,7 +769,7 @@ impl SpaceView {
     fn apply_one(&mut self, account: &ReaderKeys, raw: &[u8]) -> Result<(), Error> {
         let e = SignedEntry::decode(raw).map_err(|_| Error::Proof("the server sent a malformed entry"))?;
         let h = &e.header;
-        if h.space != self.id || h.seq != self.next_seq || h.prev != self.head || h.version != ENTRY_VERSION {
+        if h.space != self.id || h.seq != self.next_seq || h.prev != self.head || !(OLDEST_ENTRY_VERSION..=ENTRY_VERSION).contains(&h.version) {
             return Err(Error::Proof("the space's history does not chain: entries are missing, reordered or changed"));
         }
         if h.seq == 0 && h.prev != [0; 32] {
