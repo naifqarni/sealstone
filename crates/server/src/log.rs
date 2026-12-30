@@ -68,6 +68,38 @@ pub async fn consistency(State(state): State<AppState>, Query(q): Query<Consiste
 }
 
 #[derive(Deserialize)]
+pub struct UpdateQuery {
+    old: u64,
+}
+
+/// GET /log/update?old=: the newest witnessed checkpoint with its
+/// consistency proof from `old`, its last leaf and that leaf's inclusion
+/// proof, so a device refreshes in one round trip. Needs a device session,
+/// like `/log/leaf`. Proofs are for the checkpoint returned, not the head.
+pub async fn update(State(state): State<AppState>, _s: Device, Query(q): Query<UpdateQuery>) -> ApiResult<Pc<api::LogUpdate>> {
+    let mut conn = state.db.acquire().await?;
+    let row: Option<(i64, String)> = sqlx::query_as("SELECT size, note FROM tlog_checkpoints WHERE cosigners >= $1 ORDER BY size DESC LIMIT 1")
+        .bind(state.cfg.witness_quorum as i32)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let (size, checkpoint) = row.ok_or(ApiError::Unavailable("no witnessed checkpoint yet"))?;
+    let size = size as u64;
+    let consistency = if q.old > 0 && q.old < size { tlog::consistency_proof(&mut PgNodes(&mut conn), q.old, size).await? } else { Vec::new() };
+    let (last_leaf, inclusion) = if size == 0 {
+        (None, Vec::new())
+    } else {
+        let (b,): (Vec<u8>,) = sqlx::query_as("SELECT leaf FROM tlog_leaves WHERE idx = $1").bind((size - 1) as i64).fetch_one(&mut *conn).await?;
+        (Some(api::LeafBytes(b)), tlog::inclusion_proof(&mut PgNodes(&mut conn), size - 1, size).await?)
+    };
+    Ok(Pc(api::LogUpdate {
+        checkpoint,
+        consistency: consistency.into_iter().map(api::HashBytes).collect(),
+        last_leaf,
+        inclusion: inclusion.into_iter().map(api::HashBytes).collect(),
+    }))
+}
+
+#[derive(Deserialize)]
 pub struct LeafQuery {
     index: u64,
 }

@@ -169,7 +169,15 @@ pub struct Session {
     proven: BTreeMap<u64, Hash>,
     /// Reuse a checkpoint this many seconds old instead of fetching again.
     checkpoint_reuse_secs: u64,
+    /// Map values proven against `map_cache_root` (None: proven absent).
+    map_cache: BTreeMap<Hash, Option<MapValue>>,
+    map_cache_root: Option<Hash>,
 }
+
+/// The server's limit on keys per `/map/proofs` call (MAX_MAP_KEYS_PER_REQUEST).
+const MAP_KEYS_PER_REQUEST: usize = 256;
+/// Values kept for one map root before the cache starts over.
+const MAP_CACHE_MAX: usize = 20_000;
 
 /// A member's account was recovered with its recovery code. Their old keys
 /// were taken out of the space (whoever used the code holds them too); an
@@ -413,6 +421,8 @@ impl Session {
             suspend_checked: Default::default(),
             proven: BTreeMap::new(),
             checkpoint_reuse_secs: 0,
+            map_cache: BTreeMap::new(),
+            map_cache_root: None,
         })
     }
 
@@ -1012,20 +1022,84 @@ impl Session {
     /// Fetches the newest witnessed checkpoint and checks it extends the
     /// last one this device saw.
     pub async fn refresh_log<T: Transport>(&mut self, t: &T) -> Result<&VerifiedCheckpoint> {
+        let prev = self.checkpoint.as_ref().map(|c| (c.checkpoint.size, c.checkpoint.root)).or(self.pinned_log);
+        let old = prev.map(|(m, _)| m).unwrap_or(0);
+        // One round trip (`/log/update`): the checkpoint and the proofs that
+        // go with it. The signatures are checked first, then every proof
+        // against the checkpoint, exactly as with the separate calls, which
+        // stay as the fallback for servers without the endpoint.
+        let (v, consistency, last_leaf) = match fetch::<_, api::LogUpdate>(t, &format!("/log/update?old={old}")).await {
+            Ok(u) => {
+                let v = self.config.trust.verify(&u.checkpoint, (self.config.now)())?;
+                (v, Ok(Some(u.consistency)), Ok(u.last_leaf.map(|l| (Ok(l), Ok(u.inclusion)))))
+            }
+            Err(ClientError::Server { status: 404, .. }) => self.log_parts_separately(t, prev).await?,
+            Err(e) => return Err(e),
+        };
+        let size = v.checkpoint.size;
+        // The log must extend what this device saw last, in this sign-in or
+        // an earlier one (SEAL-18).
+        if let Some((m, old_root)) = prev {
+            let n = size;
+            if n < m {
+                return Err(Error::Proof("the log went backwards").into());
+            }
+            if n > m {
+                let p = consistency?.ok_or(Error::Proof("missing consistency proof"))?;
+                let proof: Vec<Hash> = p.iter().map(|h| h.0).collect();
+                merkle::verify_consistency(m, n, &old_root, &v.checkpoint.root, &proof)?;
+            } else if old_root != v.checkpoint.root {
+                return Err(Error::Proof("two different logs of the same size: the server is showing different histories").into());
+            }
+        }
+        // The last leaf of every checkpoint commits to the map of everything
+        // before it; without it, absence (hidden entries, a second identity)
+        // could not be proven.
+        // An empty tree has no leaf; any other must come with its last one
+        // (a server leaving it out must not get the empty map accepted).
+        let map_root = match last_leaf? {
+            None if size == 0 => crate::map::EMPTY,
+            None => return Err(Error::Proof("the checkpoint's last leaf is missing").into()),
+            Some(_) if size == 0 => return Err(Error::Proof("a leaf for an empty log").into()),
+            Some((raw, resp)) => {
+                let raw = raw?;
+                let leaf: LogLeaf = fixed::decode(&raw.0).map_err(|_| Error::Malformed("log leaf"))?;
+                let LogLeaf::MapRoot { root, covers } = leaf else {
+                    return Err(Error::Proof("the checkpoint does not end with a map root").into());
+                };
+                if covers != size - 1 {
+                    return Err(Error::Proof("the map root covers the wrong part of the log").into());
+                }
+                let p: Vec<Hash> = resp?.iter().map(|x| x.0).collect();
+                merkle::verify_inclusion(&merkle::leaf_hash(&raw.0), size - 1, size, &p, &v.checkpoint.root)?;
+                root
+            }
+        };
+        self.checkpoint = Some(v);
+        self.map_root = map_root;
+        self.checked_at = (self.config.now)();
+        Ok(self.checkpoint.as_ref().expect("just set"))
+    }
+
+    /// `refresh_log`'s parts from the separate endpoints (servers before
+    /// `/log/update`). The checkpoint is checked before its size is used;
+    /// the three proofs depend only on that size, so they are fetched
+    /// together.
+    #[allow(clippy::type_complexity)]
+    async fn log_parts_separately<T: Transport>(
+        &self,
+        t: &T,
+        prev: Option<(u64, Hash)>,
+    ) -> Result<(VerifiedCheckpoint, Result<Option<Vec<api::HashBytes>>>, Result<Option<(Result<api::LeafBytes>, Result<Vec<api::HashBytes>>)>>)> {
         let text = t.get("/log/checkpoint").await?;
         let text = String::from_utf8(text).map_err(|_| Error::Malformed("checkpoint"))?;
         let v = self.config.trust.verify(&text, (self.config.now)())?;
-        // The log must extend what this device saw last, in this sign-in or
-        // an earlier one (SEAL-18).
-        // The consistency proof, the last leaf and its inclusion proof each
-        // depend only on the new size, so they are fetched together (one
-        // round trip instead of three); the checks below run in the same
-        // order as before, on the same answers.
         let size = v.checkpoint.size;
-        let prev = self.checkpoint.as_ref().map(|c| (c.checkpoint.size, c.checkpoint.root)).or(self.pinned_log);
         let consistency = async {
             match prev {
-                Some((m, _)) if size > m => fetch::<_, api::ConsistencyResponse>(t, &format!("/log/consistency?old={m}&new={size}")).await.map(Some),
+                Some((m, _)) if size > m => {
+                    fetch::<_, api::ConsistencyResponse>(t, &format!("/log/consistency?old={m}&new={size}")).await.map(|r| Some(r.proof))
+                }
                 _ => Ok(None),
             }
         };
@@ -1038,49 +1112,12 @@ impl Session {
             let leaf = fetch::<_, api::LeafBytes>(t, &path);
             let incl = call::<_, _, api::InclusionResponse>(t, "/log/inclusion", &req);
             let (leaf, incl) = futures_util::future::join(leaf, incl).await;
-            Ok::<_, ClientError>(Some((leaf, incl)))
+            let incl = incl
+                .and_then(|r| <[Vec<api::HashBytes>; 1]>::try_from(r.proofs).map(|[p]| p).map_err(|_| Error::Proof("wrong number of inclusion proofs").into()));
+            Ok(Some((leaf, incl)))
         };
         let (consistency, last_leaf) = futures_util::future::join(consistency, last_leaf).await;
-        // The log must extend what this device saw last, in this sign-in or
-        // an earlier one (SEAL-18).
-        if let Some((m, old_root)) = prev {
-            let n = size;
-            if n < m {
-                return Err(Error::Proof("the log went backwards").into());
-            }
-            if n > m {
-                let p = consistency?.ok_or(Error::Proof("missing consistency proof"))?;
-                let proof: Vec<Hash> = p.proof.iter().map(|h| h.0).collect();
-                merkle::verify_consistency(m, n, &old_root, &v.checkpoint.root, &proof)?;
-            } else if old_root != v.checkpoint.root {
-                return Err(Error::Proof("two different logs of the same size: the server is showing different histories").into());
-            }
-        }
-        // The last leaf of every checkpoint commits to the map of everything
-        // before it; without it, absence (hidden entries, a second identity)
-        // could not be proven.
-        let map_root = match last_leaf? {
-            None => crate::map::EMPTY,
-            Some((raw, resp)) => {
-                let raw = raw?;
-                let leaf: LogLeaf = fixed::decode(&raw.0).map_err(|_| Error::Malformed("log leaf"))?;
-                let LogLeaf::MapRoot { root, covers } = leaf else {
-                    return Err(Error::Proof("the checkpoint does not end with a map root").into());
-                };
-                if covers != size - 1 {
-                    return Err(Error::Proof("the map root covers the wrong part of the log").into());
-                }
-                let resp = resp?;
-                let [p] = <[Vec<api::HashBytes>; 1]>::try_from(resp.proofs).map_err(|_| Error::Proof("wrong number of inclusion proofs"))?;
-                let p: Vec<Hash> = p.iter().map(|x| x.0).collect();
-                merkle::verify_inclusion(&merkle::leaf_hash(&raw.0), size - 1, size, &p, &v.checkpoint.root)?;
-                root
-            }
-        };
-        self.checkpoint = Some(v);
-        self.map_root = map_root;
-        self.checked_at = (self.config.now)();
-        Ok(self.checkpoint.as_ref().expect("just set"))
+        Ok((v, consistency, last_leaf))
     }
 
     /// Map values for `keys` at the current checkpoint, each proven against
@@ -1090,25 +1127,42 @@ impl Session {
             self.refresh_log(t).await?;
         }
         for attempt in 0..2 {
-            let size = self.checkpoint.as_ref().map(|c| c.checkpoint.size).unwrap_or(0);
-            let req = api::MapProofRequest { size, keys: keys.iter().map(|k| api::HashBytes(*k)).collect() };
-            match call::<_, _, api::MapProofResponse>(t, "/map/proofs", &req).await {
-                Ok(resp) => {
-                    if resp.proofs.len() != keys.len() {
-                        return Err(Error::Proof("wrong number of map proofs").into());
-                    }
-                    let mut out = Vec::with_capacity(keys.len());
-                    for (k, p) in keys.iter().zip(&resp.proofs) {
-                        out.push(crate::map::verify(&self.map_root, k, p)?);
-                    }
-                    return Ok(out);
-                }
-                // The server no longer keeps the map at our size: catch up.
-                Err(ClientError::Server { status: 409, .. }) if attempt == 0 => {
-                    self.refresh_log(t).await?;
-                }
-                Err(e) => return Err(e),
+            // Values already proven against this exact map root are reused;
+            // a new root starts afresh.
+            if self.map_cache_root != Some(self.map_root) || self.map_cache.len() > MAP_CACHE_MAX {
+                self.map_cache.clear();
+                self.map_cache_root = Some(self.map_root);
             }
+            let mut missing: Vec<Hash> = keys.iter().copied().filter(|k| !self.map_cache.contains_key(k)).collect();
+            missing.sort_unstable();
+            missing.dedup();
+            let size = self.checkpoint.as_ref().map(|c| c.checkpoint.size).unwrap_or(0);
+            let mut stale = false;
+            for batch in missing.chunks(MAP_KEYS_PER_REQUEST) {
+                let req = api::MapProofRequest { size, keys: batch.iter().map(|k| api::HashBytes(*k)).collect() };
+                match call::<_, _, api::MapProofResponse>(t, "/map/proofs", &req).await {
+                    Ok(resp) => {
+                        if resp.proofs.len() != batch.len() {
+                            return Err(Error::Proof("wrong number of map proofs").into());
+                        }
+                        for (k, p) in batch.iter().zip(&resp.proofs) {
+                            let v = crate::map::verify(&self.map_root, k, p)?;
+                            self.map_cache.insert(*k, v);
+                        }
+                    }
+                    // The server no longer keeps the map at our size: catch up.
+                    Err(ClientError::Server { status: 409, .. }) if attempt == 0 => {
+                        stale = true;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if stale {
+                self.refresh_log(t).await?;
+                continue;
+            }
+            return Ok(keys.iter().map(|k| self.map_cache.get(k).cloned().flatten()).collect());
         }
         Err(ClientError::Server { status: 409, code: "stale_map".into(), message: "The server is busy. Try again.".into() })
     }
@@ -1494,6 +1548,18 @@ impl Session {
             s.synced = None;
         }
         self.fetch_space(t, id).await?;
+        // Ask the map once for what the checks below will look up at this
+        // root: the space's head, its members when the map moved since they
+        // were checked, and our own identity. Each value is still checked by
+        // its own caller; this only puts the proofs in one request.
+        let mut keys = vec![crate::map::space_key(id)];
+        if self.spaces[id].checked_root != Some(self.map_root) {
+            keys.extend(self.spaces[id].view.members.iter().map(|(p, _)| crate::map::user_key(&p.username)));
+        }
+        if self.own_checked_root != Some(self.map_root) {
+            keys.push(crate::map::user_key(&self.account.username));
+        }
+        self.map_values(t, &keys).await?;
         if !self.check_head_in_map(t, id).await? {
             // The map knows newer entries: fetch once more, then give up.
             self.fetch_space(t, id).await?;

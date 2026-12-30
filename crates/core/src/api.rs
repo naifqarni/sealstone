@@ -528,6 +528,24 @@ pub struct LeafBatch {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct LeafBytes(#[serde(with = "fixed::vec")] pub Vec<u8>);
 
+/// `GET /log/update?old={m}`: what a device needs to move from the tree of
+/// size `m` to the newest witnessed checkpoint, in one round trip. Each part
+/// is what `/log/checkpoint`, `/log/consistency`, `/log/leaf` and
+/// `/log/inclusion` return; the client checks the checkpoint's signatures
+/// first and every proof against it, exactly as with the separate calls.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct LogUpdate {
+    /// The checkpoint note text.
+    pub checkpoint: String,
+    /// Consistency proof from `old` to the checkpoint's size (empty when
+    /// `old` is 0 or not smaller than the size).
+    pub consistency: Vec<HashBytes>,
+    /// The checkpoint's last leaf (its MapRoot), unless the tree is empty.
+    pub last_leaf: Option<LeafBytes>,
+    /// Inclusion proof of `last_leaf` in the checkpoint's tree.
+    pub inclusion: Vec<HashBytes>,
+}
+
 /// `GET /log/consistency?old={m}&new={n}`.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ConsistencyResponse {

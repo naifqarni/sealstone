@@ -505,6 +505,19 @@ async fn log_ends_on_map_roots_and_proves_absence() {
     assert_eq!(r.status(), 200);
     let r = anon.http.get(&url).bearer_auth("wrong-token-wrong-token-wrong-token").send().await.unwrap();
     assert_eq!(r.status(), 401);
+    // /log/update: the same checkpoint and proofs in one answer, device only.
+    let u: api::LogUpdate = fixed::decode(&d.get("/log/update?old=1").await.unwrap()).unwrap();
+    let v = srv.cfg.trust.verify(&u.checkpoint, now()).unwrap();
+    assert_eq!(v.checkpoint.size, size);
+    assert_eq!(u.last_leaf.as_ref().unwrap().0, raw.0);
+    let inc: Vec<_> = u.inclusion.iter().map(|h| h.0).collect();
+    sealstone_core::merkle::verify_inclusion(&sealstone_core::merkle::leaf_hash(&raw.0), size - 1, size, &inc, &v.checkpoint.root).unwrap();
+    let old_root = sealstone_core::merkle::root(&[sealstone_core::merkle::leaf_hash(&batch.leaves[0].0)]);
+    let cons: Vec<_> = u.consistency.iter().map(|h| h.0).collect();
+    sealstone_core::merkle::verify_consistency(1, size, &old_root, &v.checkpoint.root, &cons).unwrap();
+    let u0: api::LogUpdate = fixed::decode(&d.get(&format!("/log/update?old={}", size + 5)).await.unwrap()).unwrap();
+    assert!(u0.consistency.is_empty());
+    assert_eq!(status(anon.get("/log/update?old=0").await), 401);
     // Checkpoints and consistency stay public.
     assert_eq!(status(anon.get("/log/checkpoint").await), 200);
     assert_eq!(status(anon.post("/map/proofs", fixed::encode(&api::MapProofRequest { size, keys })).await), 401);

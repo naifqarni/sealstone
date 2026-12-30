@@ -130,6 +130,10 @@ pub struct Evil {
     pub login_as: Option<String>,
     /// Return another user's identity at recovery.
     pub recovery_identity_of: Option<String>,
+    /// Act like a server from before /log/update (404).
+    pub no_log_update: bool,
+    /// Answer /log/update without the checkpoint's last leaf.
+    pub update_without_leaf: bool,
 }
 
 pub type Shared = Rc<RefCell<Server>>;
@@ -734,6 +738,22 @@ impl Device {
                 Ok(vec![])
             }
             ("GET", ["log", "checkpoint"]) => Ok(s.checkpoint().into_bytes()),
+            ("GET", ["log", "update"]) if !s.evil.no_log_update => {
+                self.user(&s)?;
+                let old: usize = q.get("old").and_then(|v| v.parse().ok()).ok_or(err(400, "bad"))?;
+                let checkpoint = s.checkpoint();
+                // Proofs over the leaves the checkpoint names (as the separate routes give them).
+                let size = s.evil.checkpoint_size.unwrap_or(s.leaves.len()).min(s.leaves.len());
+                let leaves = &s.leaves[..size];
+                let consistency =
+                    if old > 0 && old < size { merkle::consistency_proof(leaves, old).into_iter().map(api::HashBytes).collect() } else { Vec::new() };
+                let (last_leaf, inclusion) = if size == 0 || s.evil.update_without_leaf {
+                    (None, Vec::new())
+                } else {
+                    (Some(api::LeafBytes(s.leaf_bytes[size - 1].clone())), merkle::inclusion_proof(leaves, size - 1).into_iter().map(api::HashBytes).collect())
+                };
+                ok(&api::LogUpdate { checkpoint, consistency, last_leaf, inclusion })
+            }
             ("GET", ["log", "leaf"]) => {
                 let i: usize = q.get("index").and_then(|v| v.parse().ok()).ok_or(err(400, "bad"))?;
                 let b = s.leaf_bytes.get(i).cloned().ok_or(err(404, "not_found"))?;
