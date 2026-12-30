@@ -115,43 +115,45 @@ impl FromRequestParts<AppState> for Session {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        // The rate-limit middleware resolves the session before routing.
         if let Some(s) = parts.extensions.get::<Session>() {
             return Ok(s.clone());
         }
-        let token = read_cookie(&parts.headers, cookie_name(state)).ok_or(ApiError::Unauthorized)?;
-        let idle = state.cfg.session_idle().as_secs() as i64;
-        type Row = (Uuid, i64, String, Vec<u8>, Option<Vec<u8>>, i64);
-        let row: Option<Row> = sqlx::query_as(
-            "SELECT s.id, s.account_id, a.username, a.sign_pk, s.device_id,
-                    EXTRACT(EPOCH FROM (now() - s.last_seen_at))::BIGINT
-               FROM sessions s JOIN accounts a ON a.id = s.account_id
-              WHERE s.token_hash = $1 AND s.expires_at > now()
-                AND s.last_seen_at > now() - make_interval(secs => $2)
-                AND NOT a.disabled",
-        )
-        .bind(&token_hash(&token)[..])
-        .bind(idle as f64)
-        .fetch_optional(&state.db)
-        .await?;
-        let Some((id, account_id, username, sign_pk, device, since)) = row else {
-            return Err(ApiError::Unauthorized);
-        };
-        if since >= TOUCH_EVERY_SECS {
-            sqlx::query("UPDATE sessions SET last_seen_at = now() WHERE id = $1").bind(id).execute(&state.db).await?;
-            if let Some(d) = &device {
-                sqlx::query("UPDATE devices SET last_seen_at = now() WHERE account_id = $1 AND device_id = $2")
-                    .bind(account_id)
-                    .bind(d)
-                    .execute(&state.db)
-                    .await?;
-            }
-        }
-        let device: Option<[u8; 16]> = device.map(|d: Vec<u8>| d.try_into()).transpose().map_err(|_| ApiError::Internal(anyhow::anyhow!("bad device id")))?;
-        let sign_pk: [u8; 32] = sign_pk.try_into().map_err(|_| ApiError::Internal(anyhow::anyhow!("bad sign_pk")))?;
-        let s = Session { id, account_id, username, sign_pk, device };
+        let s = resolve(state, &parts.headers).await?.ok_or(ApiError::Unauthorized)?;
         parts.extensions.insert(s.clone());
         Ok(s)
     }
+}
+
+/// The live session named by the request's cookie, if any.
+pub async fn resolve(state: &AppState, headers: &HeaderMap) -> Result<Option<Session>, ApiError> {
+    let Some(token) = read_cookie(headers, cookie_name(state)) else { return Ok(None) };
+    let idle = state.cfg.session_idle().as_secs() as i64;
+    type Row = (Uuid, i64, String, Vec<u8>, Option<Vec<u8>>, i64);
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT s.id, s.account_id, a.username, a.sign_pk, s.device_id,
+                EXTRACT(EPOCH FROM (now() - s.last_seen_at))::BIGINT
+           FROM sessions s JOIN accounts a ON a.id = s.account_id
+          WHERE s.token_hash = $1 AND s.expires_at > now()
+            AND s.last_seen_at > now() - make_interval(secs => $2)
+            AND NOT a.disabled",
+    )
+    .bind(&token_hash(&token)[..])
+    .bind(idle as f64)
+    .fetch_optional(&state.db)
+    .await?;
+    let Some((id, account_id, username, sign_pk, device, since)) = row else {
+        return Ok(None);
+    };
+    if since >= TOUCH_EVERY_SECS {
+        sqlx::query("UPDATE sessions SET last_seen_at = now() WHERE id = $1").bind(id).execute(&state.db).await?;
+        if let Some(d) = &device {
+            sqlx::query("UPDATE devices SET last_seen_at = now() WHERE account_id = $1 AND device_id = $2").bind(account_id).bind(d).execute(&state.db).await?;
+        }
+    }
+    let device: Option<[u8; 16]> = device.map(|d: Vec<u8>| d.try_into()).transpose().map_err(|_| ApiError::Internal(anyhow::anyhow!("bad device id")))?;
+    let sign_pk: [u8; 32] = sign_pk.try_into().map_err(|_| ApiError::Internal(anyhow::anyhow!("bad sign_pk")))?;
+    Ok(Some(Session { id, account_id, username, sign_pk, device }))
 }
 
 /// Middleware for every /api request: state-changing methods need the CSRF

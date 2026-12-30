@@ -38,7 +38,7 @@ fn user_agent(h: &HeaderMap) -> String {
     h.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").to_string()
 }
 
-fn check_bundle(b: &SealedBundle) -> ApiResult<()> {
+pub fn check_bundle(b: &SealedBundle) -> ApiResult<()> {
     if b.0.is_empty() || b.0.len() > limits::MAX_BUNDLE {
         return Err(ApiError::BadRequest("sealed bundle size"));
     }
@@ -156,6 +156,12 @@ pub async fn signup_finish(State(state): State<AppState>, ip: ClientIp, headers:
     if req.identity.identity.username != req.username {
         return Err(ApiError::BadRequest("identity is for another username"));
     }
+    if req.identity.identity.version != 0 || !matches!(req.identity.authority, identity::Authority::Genesis) {
+        return Err(ApiError::BadRequest("sign-up needs identity version 0"));
+    }
+    if req.identity.identity.devices.len() != 1 || req.identity.identity.devices[0].device_id != req.device.device_id {
+        return Err(ApiError::BadRequest("version 0 lists exactly the signing-up device"));
+    }
     check_bundle(&req.password_wrap)?;
     check_bundle(&req.recovery_bundle)?;
     check_device(&req.device)?;
@@ -206,6 +212,7 @@ pub async fn signup_finish(State(state): State<AppState>, ip: ClientIp, headers:
     .fetch_one(&mut *tx)
     .await?;
     let account_id = account_id.0;
+    crate::identities::store_first(&mut tx, account_id, &req.identity, id_index).await?;
 
     if state.cfg.signup == SignupMode::Invite {
         let code = req.invite.as_deref().unwrap_or_default();
@@ -604,22 +611,37 @@ fn decoy_recovery(state: &AppState, username: &str) -> ApiResult<api::RecoveryCh
     let secrets =
         sealstone_core::identity::AccountSecrets::from_seeds(state.keys.prf("sealstone/v1/decoy-sign", &[u]), state.keys.prf("sealstone/v1/decoy-kem", &[u]));
     let created = u64::from_le_bytes(state.keys.prf("sealstone/v1/decoy-time", &[u])[..8].try_into().expect("8 bytes"));
-    let now = OffsetDateTime::now_utc().unix_timestamp().max(0) as u64;
-    let created_at = now.saturating_sub(created % (365 * 24 * 3600));
+    // Anchored to when this install's keys were made, never to the clock, so
+    // the decoy is as unchanging as a real record (SEAL-39).
+    let created_at = state.keys.created_at.saturating_sub(created % (365 * 24 * 3600));
     let sign_pk = sealstone_core::crypto::SigningKey::from_seed(state.keys.prf("sealstone/v1/decoy-sign", &[u])).public();
     let kem_pk = sealstone_core::crypto::KemSecret::from_seed(state.keys.prf("sealstone/v1/decoy-kem", &[u])).public().to_vec();
-    let identity = sealstone_core::identity::PublicIdentity { username: username.to_string(), sign_pk, kem_pk, created_at };
-    let acct = sealstone_core::identity::Account::from_secrets(identity, &secrets).map_err(|e| ApiError::Internal(anyhow::anyhow!("decoy: {e}")))?;
+    // A version 0 record, as a real account has until it changes keys.
+    let rseed = |label: &str| state.keys.prf(label, &[u]);
+    let recovery_sign_pk = sealstone_core::crypto::SigningKey::from_seed(rseed("sealstone/v1/decoy-recovery-sign")).public();
+    let recovery_kem_pk = sealstone_core::crypto::KemSecret::from_seed(rseed("sealstone/v1/decoy-recovery-kem")).public().to_vec();
+    let device = identity::DeviceKey {
+        device_id: rseed("sealstone/v1/decoy-device")[..16].try_into().expect("16 bytes"),
+        kem_pk: sealstone_core::crypto::KemSecret::from_seed(rseed("sealstone/v1/decoy-device-kem")).public().to_vec(),
+    };
+    let id = identity::PublicIdentity {
+        username: username.to_string(),
+        version: 0,
+        prev: [0; 32],
+        sign_pk,
+        kem_pk,
+        recovery_sign_pk,
+        recovery_kem_pk: recovery_kem_pk.clone(),
+        devices: vec![device],
+        created_at,
+    };
+    let record = identity::sign_version(id, &secrets, |_| identity::Authority::Genesis).map_err(|e| ApiError::Internal(anyhow::anyhow!("decoy: {e}")))?;
     // A real account answers with the same stored bundle every time, so the
     // decoy must be stable too: pseudo-random bytes of a real bundle's length.
-    let len = sealstone_core::account::seal_bundle(
-        &secrets,
-        &sealstone_core::crypto::SecretKey::from_bytes([0; 32]),
-        username,
-        sealstone_core::account::BundleKind::Recovery,
-    )
-    .0
-    .len();
+    let len = sealstone_core::account::seal_for_recovery(&sealstone_core::account::KeyHistory::new(secrets), &recovery_kem_pk, username)
+        .map_err(|e| ApiError::Internal(anyhow::anyhow!("decoy: {e}")))?
+        .0
+        .len();
     let mut bytes = Vec::with_capacity(len);
     let mut block = 0u32;
     while bytes.len() < len {
@@ -627,7 +649,7 @@ fn decoy_recovery(state: &AppState, username: &str) -> ApiResult<api::RecoveryCh
         block += 1;
     }
     bytes.truncate(len);
-    Ok(api::RecoveryChallenge { challenge: crypto::random(), identity: acct.record, recovery_bundle: SealedBundle(bytes) })
+    Ok(api::RecoveryChallenge { challenge: crypto::random(), identity: record, recovery_bundle: SealedBundle(bytes) })
 }
 
 pub async fn recovery_register(State(state): State<AppState>, ip: ClientIp, Pc(req): Pc<api::RecoveryRegisterStart>) -> ApiResult<Pc<api::OpaqueResponse>> {
@@ -648,13 +670,32 @@ pub async fn recovery_finish(State(state): State<AppState>, ip: ClientIp, header
     check_bundle(&req.password_wrap)?;
     check_bundle(&req.recovery_bundle)?;
     check_device(&req.device)?;
-    let (id, pk, _, _) = account_by_name(&state, &req.username).await.map_err(|_| ApiError::Forbidden)?;
-    let payload = fixed::encode(&(&req.registration_upload, &req.password_wrap, &req.recovery_bundle, &req.device));
-    api::verify_account_proof(&pk, &req.username, &req.challenge, "recovery-finish", &payload, &req.signature).map_err(|_| ApiError::Forbidden)?;
+    for b in &req.bundles {
+        check_bundle(&b.bundle)?;
+    }
+    let (id, _, _, _) = account_by_name(&state, &req.username).await.map_err(|_| ApiError::Forbidden)?;
+    // Signed by the new account key: whoever holds the recovery code made
+    // this record (its recovery signature is checked against the current
+    // version below).
+    let payload = fixed::encode(&(&req.registration_upload, &req.record, &req.password_wrap, &req.recovery_bundle, &req.device, &req.bundles));
+    api::verify_account_proof(&req.record.identity.sign_pk, &req.username, &req.challenge, "recovery-finish", &payload, &req.signature)
+        .map_err(|_| ApiError::Forbidden)?;
+    // The record lists this browser and exactly the kept devices, one bundle each.
+    let listed = &req.record.identity.devices;
+    if !listed.iter().any(|d| d.device_id == req.device.device_id)
+        || !same_devices(listed.iter().filter(|d| d.device_id != req.device.device_id).map(|d| d.device_id), &req.bundles)
+    {
+        return Err(ApiError::BadRequest("the device list and the bundles differ"));
+    }
     let upload = RegistrationUpload::<Suite>::deserialize(&req.registration_upload).map_err(opaque_err)?;
     let file = ServerRegistration::<Suite>::finish(upload).serialize().to_vec();
     let mut tx = state.db.begin().await?;
+    let prev = crate::identities::current_for_update(&mut tx, id).await?;
     find_challenge(&mut *tx, &req.challenge, "recovery", id, true).await?;
+    kept_unchanged(&prev, &req.record, &req.bundles)?;
+    keep_only_devices(&mut tx, id, &req.bundles).await?;
+    let mut log = state.log.lock(&mut tx).await?;
+    let index = crate::identities::log_successor(&mut tx, &mut log, id, &prev, &req.record, true).await?;
     sqlx::query("UPDATE accounts SET opaque_file = $2, password_wrap_sealed = $3, recovery_bundle_sealed = $4 WHERE id = $1")
         .bind(id)
         .bind(&file)
@@ -671,17 +712,97 @@ pub async fn recovery_finish(State(state): State<AppState>, ip: ClientIp, header
     audit(&mut *tx, Some(id), "recovered", &ip, "").await;
     let info = session_info(&mut tx, id, ns.id).await?;
     tx.commit().await?;
+    log.committed();
+    crate::spaces::confirmed(&state, index).await?;
     Ok(with_cookie(&state, &ns.token, info))
+}
+
+/// Do `ids` and the bundles name the same devices, each once?
+fn same_devices(ids: impl Iterator<Item = [u8; 16]>, bundles: &[api::DeviceBundle]) -> bool {
+    let mut a: Vec<[u8; 16]> = ids.collect();
+    let mut b: Vec<[u8; 16]> = bundles.iter().map(|b| b.device_id).collect();
+    a.sort_unstable();
+    b.sort_unstable();
+    let n = b.len();
+    b.dedup();
+    b.len() == n && a == b
+}
+
+/// Every kept device (one with a bundle) is a device of the current version,
+/// listed with the same key.
+fn kept_unchanged(prev: &IdentityRecord, next: &IdentityRecord, bundles: &[api::DeviceBundle]) -> ApiResult<()> {
+    for b in bundles {
+        match (prev.device(&b.device_id), next.device(&b.device_id)) {
+            (Some(p), Some(n)) if p == n => {}
+            _ => return Err(ApiError::BadRequest("only existing devices can be kept, with their keys")),
+        }
+    }
+    Ok(())
+}
+
+/// Deletes the account's devices not in `bundles` (their sessions end with
+/// them) and gives the others their new bundles. Every bundle must be for a
+/// stored device.
+async fn keep_only_devices(tx: &mut sqlx::PgConnection, account_id: i64, bundles: &[api::DeviceBundle]) -> ApiResult<()> {
+    let keep: Vec<Vec<u8>> = bundles.iter().map(|b| b.device_id.to_vec()).collect();
+    sqlx::query("DELETE FROM devices WHERE account_id = $1 AND NOT (device_id = ANY($2))").bind(account_id).bind(&keep).execute(&mut *tx).await?;
+    for b in bundles {
+        let n = sqlx::query("UPDATE devices SET bundle_sealed = $3 WHERE account_id = $1 AND device_id = $2")
+            .bind(account_id)
+            .bind(&b.device_id[..])
+            .bind(&b.bundle.0)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if n != 1 {
+            return Err(ApiError::BadRequest("bundle for an unknown device"));
+        }
+    }
+    Ok(())
+}
+
+/// POST /identity/rotate, after /reauth: new account keys and device list.
+pub async fn rotate(State(state): State<AppState>, Device(s): Device, ip: ClientIp, Pc(req): Pc<api::IdentityRotate>) -> ApiResult<Pc<api::IdentityUpdated>> {
+    check_bundle(&req.password_wrap)?;
+    check_bundle(&req.recovery_bundle)?;
+    for b in &req.bundles {
+        check_bundle(&b.bundle)?;
+    }
+    let payload = fixed::encode(&(&req.record, &req.password_wrap, &req.recovery_bundle, &req.bundles));
+    api::verify_account_proof(&req.record.identity.sign_pk, &s.username, &req.challenge, "identity-rotate", &payload, &req.signature)
+        .map_err(|_| ApiError::Forbidden)?;
+    if !same_devices(req.record.identity.devices.iter().map(|d| d.device_id), &req.bundles) {
+        return Err(ApiError::BadRequest("the device list and the bundles differ"));
+    }
+    // This device stays: removing itself would sign this session out mid-call.
+    if !req.bundles.iter().any(|b| Some(b.device_id) == s.device) {
+        return Err(ApiError::BadRequest("remove this device from another one"));
+    }
+    let mut tx = state.db.begin().await?;
+    let prev = crate::identities::current_for_update(&mut tx, s.account_id).await?;
+    // The re-entered password's challenge, for this session, used once.
+    if find_challenge(&mut *tx, &req.challenge, "password", s.account_id, true).await? != Some(s.id) {
+        return Err(ApiError::Forbidden);
+    }
+    kept_unchanged(&prev, &req.record, &req.bundles)?;
+    keep_only_devices(&mut tx, s.account_id, &req.bundles).await?;
+    let mut log = state.log.lock(&mut tx).await?;
+    let index = crate::identities::log_successor(&mut tx, &mut log, s.account_id, &prev, &req.record, false).await?;
+    sqlx::query("UPDATE accounts SET password_wrap_sealed = $2, recovery_bundle_sealed = $3 WHERE id = $1")
+        .bind(s.account_id)
+        .bind(&req.password_wrap.0)
+        .bind(&req.recovery_bundle.0)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM pending_registrations WHERE account_id = $1").bind(s.account_id).execute(&mut *tx).await?;
+    let removed = prev.identity.devices.len().saturating_sub(req.bundles.len());
+    audit(&mut *tx, Some(s.account_id), "keys_rotated", &ip, &format!("{removed} devices removed")).await;
+    tx.commit().await?;
+    log.committed();
+    crate::spaces::confirmed(&state, index).await?;
+    Ok(Pc(api::IdentityUpdated { log_index: index }))
 }
 
 // ---------------------------------------------------------------------------
 // Identities
 // ---------------------------------------------------------------------------
-
-pub async fn identity(State(state): State<AppState>, _s: Device, Path(username): Path<String>) -> ApiResult<Pc<api::IdentityLookup>> {
-    identity::check_username(&username).map_err(|_| ApiError::NotFound)?;
-    let row: Option<(Vec<u8>, i64)> =
-        sqlx::query_as("SELECT identity_record, identity_log_index FROM accounts WHERE username = $1").bind(&username).fetch_optional(&state.db).await?;
-    let (rec, idx) = row.ok_or(ApiError::NotFound)?;
-    Ok(Pc(api::IdentityLookup { record: fixed::decode(&rec).map_err(|_| ApiError::Internal(anyhow::anyhow!("stored identity")))?, log_index: idx as u64 }))
-}

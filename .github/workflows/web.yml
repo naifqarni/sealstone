@@ -1,0 +1,20 @@
+name: web
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths: ["crates/web/**", "crates/core/**", "Cargo.lock", ".github/workflows/web.yml"]
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Unit tests
+        run: cargo test -p sealstone-web --lib
+      - name: Build for the browser (dev trust policy)
+        run: cargo build -p sealstone-web --target wasm32-unknown-unknown --bins
+      - name: Release build refuses a missing trust policy
+        run: "! cargo build --release -p sealstone-web --target wasm32-unknown-unknown --bins"

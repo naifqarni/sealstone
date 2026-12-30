@@ -120,30 +120,110 @@ async fn devices_reload_password_change_and_recovery() {
     // Wrong password.
     assert!(matches!(Session::login(&srv.device(), cfg.clone(), "sara", "not the password!!", Some(&laptop)).await, Err(ClientError::WrongPassword)));
     // Weak passwords are refused before anything is sent.
-    assert!(matches!(s.change_password(&d, PW, "password123456", false).await, Err(ClientError::NotAllowed { code: "password_weak", .. })));
+    assert!(matches!(s.change_password(&d, PW, "password123456").await, Err(ClientError::NotAllowed { code: "password_weak", .. })));
     // The current password is re-checked.
-    assert!(matches!(s.change_password(&d, "wrong current password", PW2, false).await, Err(ClientError::WrongPassword)));
+    assert!(matches!(s.change_password(&d, "wrong current password", PW2).await, Err(ClientError::WrongPassword)));
     // Unknown user looks the same.
     assert!(matches!(Session::login(&srv.device(), cfg.clone(), "nobody", PW, None).await, Err(ClientError::WrongPassword)));
 
     // Password change: every device keeps working with the new password.
-    s.change_password(&d, PW, PW2, false).await.unwrap();
+    s.change_password(&d, PW, PW2).await.unwrap();
     assert!(Session::login(&srv.device(), cfg.clone(), "sara", PW, Some(&laptop)).await.is_err());
     ready(Session::login(&srv.device(), cfg.clone(), "sara", PW2, Some(&laptop)).await);
     ready(Session::login(&srv.device(), cfg.clone(), "sara", PW2, Some(&phone)).await);
 
-    // Removing the phone: it can't open the account any more.
-    s.remove_device(&d, &phone.device_id).await.unwrap();
+    // The device list is in the logged identity.
+    assert_eq!(s.account.record.identity.devices.len(), 2);
+    assert_eq!(s.account.record.identity.version, 1);
+    // This device can't remove itself.
+    assert!(s.remove_devices(&d, PW2, &[laptop.device_id]).await.is_err());
+    // Removing the phone: new account keys, logged; the phone can't
+    // open the account any more, the laptop gets the new keys.
+    let old_safety = s.safety_number();
+    s.remove_devices(&d, PW2, &[phone.device_id]).await.unwrap();
+    assert_ne!(s.safety_number(), old_safety);
+    assert_eq!(s.account.record.identity.devices.len(), 1);
     assert!(matches!(Session::login(&srv.device(), cfg.clone(), "sara", PW2, Some(&phone)).await, Ok(Login::NeedsApproval(_))));
+    let mut l2 = ready(Session::login(&srv.device(), cfg.clone(), "sara", PW2, Some(&laptop)).await);
+    assert_eq!(l2.account.record, s.account.record);
+    // A session opened before a change elsewhere notices it.
+    let dd = srv.device();
+    let mut l3 = ready(Session::login(&dd, cfg.clone(), "sara", PW2, Some(&laptop)).await);
+    l3.sync_all(&dd).await.unwrap();
+    s.rotate_keys(&d, PW2, &[]).await.unwrap();
+    assert!(matches!(l3.sync_all(&dd).await, Err(ClientError::AccountChanged { by_recovery: false }) | Err(ClientError::Server { status: 401, .. })));
+    drop(l2.sync_all(&srv.device()).await);
 
-    // Recovery with the code makes a new device; the laptop still works.
+    // Recovery with the code: new keys, new code, this browser becomes
+    // the only device (the laptop is removed).
     let d3 = srv.device();
-    let r = Session::recover(&d3, cfg.clone(), "sara", &code, PW3, "Desktop").await.unwrap();
+    let r = Session::recover(&d3, cfg.clone(), "sara", &code, PW3, "Desktop", false).await.unwrap();
     assert_ne!(r.recovery_code.display(), code);
+    assert!(matches!(r.session.account.record.authority, sealstone_core::identity::Authority::Recovery(_)));
     ready(Session::login(&srv.device(), cfg.clone(), "sara", PW3, Some(&r.device)).await);
-    ready(Session::login(&srv.device(), cfg.clone(), "sara", PW3, Some(&laptop)).await);
+    assert!(matches!(Session::login(&srv.device(), cfg.clone(), "sara", PW3, Some(&laptop)).await, Ok(Login::NeedsApproval(_))));
     // The old code no longer works.
-    assert!(Session::recover(&srv.device(), cfg.clone(), "sara", &code, PW2, "x").await.is_err());
+    assert!(Session::recover(&srv.device(), cfg.clone(), "sara", &code, PW2, "x", true).await.is_err());
+    // Keeping the other devices: they get the new keys.
+    let code2 = r.recovery_code.display();
+    let r2 = Session::recover(&srv.device(), cfg.clone(), "sara", &code2, PW, "Tablet", true).await.unwrap();
+    assert_eq!(r2.session.account.record.identity.devices.len(), 2);
+    ready(Session::login(&srv.device(), cfg.clone(), "sara", PW, Some(&r.device)).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rotation_moves_spaces_and_others_follow() {
+    let srv = TestServer::start().await;
+    let cfg = srv.cfg.clone();
+    let (sd, ad, cd) = (srv.device(), srv.device(), srv.device());
+    let (mut sara, _) = signup(&sd, &cfg, "sara").await;
+    let (mut ali, _) = signup(&ad, &cfg, "ali").await;
+    let (mut cem, cem_dev) = signup(&cd, &cfg, "cem").await;
+    let fin = sara.create_space(&sd, "Finance").await.unwrap();
+    let doc = sara.upload(&sd, &fin, None, "a.txt", "text/plain", 1, b"before").await.unwrap();
+    sara.share(&sd, &fin, "ali", Role::Editor).await.unwrap();
+    sara.share(&sd, &fin, "cem", Role::Editor).await.unwrap();
+    ali.sync_all(&ad).await.unwrap();
+    cem.sync_all(&cd).await.unwrap();
+    let old_epoch = ali.space(&fin).unwrap().epoch;
+
+    // Ali thinks his keys leaked: new keys; he moves himself in every
+    // space (and the old files stay readable).
+    let old_ali = ali.account.sign_pk();
+    ali.rotate_keys(&ad, PW, &[]).await.unwrap();
+    let v = ali.space(&fin).unwrap();
+    assert!(v.problems.is_empty(), "{:?}", v.problems);
+    assert!(v.epoch > old_epoch);
+    assert_eq!(v.role_of(&ali.account.sign_pk()), Some(Role::Editor));
+    assert_eq!(v.role_of(&old_ali), None);
+    let fv = ali.file_version(&fin, &doc, None).unwrap();
+    let mut got = Vec::new();
+    ali.download(&ad, &fin, &fv, |c| got.extend(c)).await.unwrap();
+    assert_eq!(got, b"before");
+
+    // Sara sees the change, with the new safety number to compare.
+    sara.sync_all(&sd).await.unwrap();
+    let ch = sara.key_changes().to_vec();
+    assert_eq!(ch.len(), 1, "{ch:?}");
+    assert_eq!(ch[0].username, "ali");
+    assert!(!ch[0].by_recovery);
+    assert_eq!(ch[0].new_safety_number, ali.safety_number());
+    let after = sara.upload(&sd, &fin, None, "b.txt", "text/plain", 1, b"after").await.unwrap();
+    ali.sync_space(&ad, &fin).await.unwrap();
+    assert!(ali.space(&fin).unwrap().nodes.contains_key(&after));
+
+    // Cem rotates too; Sara's next sync sees it, and his other sign-in
+    // still reads the space.
+    let old_cem = cem.account.sign_pk();
+    cem.rotate_keys(&cd, PW, &[]).await.unwrap();
+    sara.sync_all(&sd).await.unwrap();
+    let v = sara.space(&fin).unwrap();
+    assert_eq!(v.role_of(&old_cem), None);
+    assert_eq!(v.role_of(&cem.account.sign_pk()), Some(Role::Editor));
+    let d = srv.device();
+    let mut cem2 = ready(Session::login(&d, cfg.clone(), "cem", PW, Some(&cem_dev)).await);
+    cem2.sync_all(&d).await.unwrap();
+    assert!(cem2.space(&fin).unwrap().nodes.contains_key(&after));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -306,6 +306,8 @@ async fn recovery_does_not_reveal_accounts() {
     let real1: api::RecoveryChallenge = fixed::decode(&anon.post("/recovery/start", ask("sara")).await.unwrap()).unwrap();
     let real2: api::RecoveryChallenge = fixed::decode(&anon.post("/recovery/start", ask("sara")).await.unwrap()).unwrap();
     let fake1: api::RecoveryChallenge = fixed::decode(&anon.post("/recovery/start", ask("nobody")).await.unwrap()).unwrap();
+    // Across a second boundary: a decoy must not follow the clock (SEAL-39).
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     let fake2: api::RecoveryChallenge = fixed::decode(&anon.post("/recovery/start", ask("nobody")).await.unwrap()).unwrap();
     assert_eq!(real1.recovery_bundle.0, real2.recovery_bundle.0);
     assert_eq!(fake1.recovery_bundle.0, fake2.recovery_bundle.0, "decoys are stable");
@@ -505,7 +507,7 @@ async fn log_ends_on_map_roots_and_proves_absence() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn devices_need_approval_and_requests_are_private() {
     let srv = TestServer::start().await;
-    let (laptop_d, laptop, laptop_state) = user_dev(&srv, "sara").await;
+    let (laptop_d, mut laptop, laptop_state) = user_dev(&srv, "sara").await;
     srv.wait_witnessed().await;
 
     // The password alone: a session with no device. It can ask for the
@@ -515,7 +517,6 @@ async fn devices_need_approval_and_requests_are_private() {
     for path in ["/spaces", "/devices", "/devices/requests", "/sessions", "/identities/sara", "/log/leaf?index=0"] {
         assert_eq!(status(phone_d.get(path).await), 403, "{path}");
     }
-    assert_eq!(status(phone_d.delete(&format!("/devices/{}", hex(&laptop_state.device_id))).await), 403);
     let mine = laptop.personal_space;
     assert_eq!(status(phone_d.get(&format!("/spaces/{}/entries", hex(&mine))).await), 403);
 
@@ -532,20 +533,19 @@ async fn devices_need_approval_and_requests_are_private() {
     let rid = hex(&reqs[0].request_id);
     // Another session of the same account can't poll, or register with, it.
     assert_eq!(status(other.get(&format!("/devices/requests/{rid}")).await), 404);
-    // Registering before approval is refused.
-    let reg = |sig: [u8; 64]| {
-        fixed::encode(&api::DeviceRegister {
-            request_id: reqs[0].request_id,
-            device: api::DeviceRegistration { device_id: reqs[0].device_id, name: "Phone".into(), bundle: sealstone_core::account::SealedBundle(vec![1; 100]) },
-            signature: sig,
-        })
-    };
-    assert_eq!(status(phone_d.post("/devices/register", reg([0; 64])).await), 403);
+    // An approval must be the next identity version, adding exactly this
+    // device: the current version again, or another account's, is refused.
+    let bundle = sealstone_core::account::SealedBundle(vec![1; 100]);
+    let approve = |record: sealstone_core::identity::IdentityRecord| fixed::encode(&api::DeviceApproval { record, bundle: bundle.clone() });
+    let url = format!("/devices/requests/{rid}/approve");
+    assert_eq!(status(laptop_d.post(&url, approve(laptop.account.record.clone())).await), 400);
     // Someone else's device can't approve it.
-    assert_eq!(status(ali_d.post(&format!("/devices/requests/{rid}/approve"), fixed::encode(&api::DeviceApproval { sealed: vec![1; 10] })).await), 404);
+    assert_eq!(status(ali_d.post(&url, approve(laptop.account.record.clone())).await), 404);
+    // Not a device yet: the phone's own session can't approve itself.
+    assert_eq!(status(phone_d.post(&url, approve(laptop.account.record.clone())).await), 403);
     laptop.approve_device(&laptop_d, &reqs[0], &code).await.unwrap();
     // Approval works once.
-    assert_eq!(status(laptop_d.post(&format!("/devices/requests/{rid}/approve"), fixed::encode(&api::DeviceApproval { sealed: vec![1; 10] })).await), 404);
+    assert_eq!(status(laptop_d.post(&url, approve(laptop.account.record.clone())).await), 404);
     let (phone, phone_state) = pending.poll(&phone_d).await.unwrap().unwrap();
     // Collected once: a second poll finds nothing.
     assert_eq!(status(phone_d.get(&format!("/devices/requests/{rid}")).await), 404);
@@ -553,21 +553,6 @@ async fn devices_need_approval_and_requests_are_private() {
     assert_eq!(status(phone_d.get("/spaces").await), 200);
     assert_eq!(phone.devices(&phone_d).await.unwrap().devices.len(), 2);
     let _ = phone_state;
-
-    // A forged registration (no account-key signature) is refused, even
-    // with a collected approval.
-    let d4 = srv.device();
-    let Login::NeedsApproval(mut p4) = Session::login(&d4, srv.cfg.clone(), "sara", PW, None).await.unwrap() else { panic!() };
-    let code4 = p4.request_device(&d4, "Tablet").await.unwrap();
-    let r4 = laptop.pending_devices(&laptop_d).await.unwrap().remove(0);
-    laptop.approve_device(&laptop_d, &r4, &code4).await.unwrap();
-    let _: api::DeviceRequestStatus = fixed::decode(&d4.get(&format!("/devices/requests/{}", hex(&r4.request_id))).await.unwrap()).unwrap();
-    let forged = fixed::encode(&api::DeviceRegister {
-        request_id: r4.request_id,
-        device: api::DeviceRegistration { device_id: r4.device_id, name: "Tablet".into(), bundle: sealstone_core::account::SealedBundle(vec![1; 100]) },
-        signature: [7; 64],
-    });
-    assert_eq!(status(d4.post("/devices/register", forged).await), 403);
 
     // At most five pending per account; a new one evicts the oldest, so
     // the owner's new browser is never locked out (SEAL-31).
@@ -581,11 +566,70 @@ async fn devices_need_approval_and_requests_are_private() {
     assert_eq!(n, 5);
     assert!(left.iter().any(|r| r.name == "Extra 6"));
 
-    // Removing the phone signs it out.
-    laptop.remove_device(&laptop_d, &phone_state_id(&phone)).await.unwrap();
+    // Removing the phone (new account keys, logged) signs it out.
+    laptop.remove_devices(&laptop_d, PW, &[*phone.device_id()]).await.unwrap();
     assert_eq!(status(phone_d.get("/session").await), 401);
+    // The history has every version, each at its log index.
+    let h: api::IdentityHistory = fixed::decode(&laptop_d.get("/identities/sara/history?from=0").await.unwrap()).unwrap();
+    assert_eq!(h.records.iter().map(|l| l.record.identity.version).collect::<Vec<_>>(), vec![1, 2]);
+    let v1: api::IdentityLookup = fixed::decode(&laptop_d.get("/identities/sara?version=1").await.unwrap()).unwrap();
+    assert_eq!(v1.record, h.records[0].record);
+    // The old device routes are gone.
+    assert_eq!(status(laptop_d.delete(&format!("/devices/{}", hex(phone.device_id()))).await), 404);
 }
 
-fn phone_state_id(s: &Session) -> api::DeviceId {
-    *s.device_id()
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signed_in_traffic_is_limited_by_account_and_forged_cookies_buy_nothing() {
+    let srv = TestServer::start().await;
+    let (d, _s) = user(&srv, "sara").await;
+    // A busy signed-in browser goes well past the per-address limit (burst 300).
+    for i in 0..600 {
+        assert_eq!(status(d.get("/session").await), 200, "request {i}");
+    }
+    // A made-up session cookie is charged to the per-address limit, and once
+    // that is used up it is refused before any handler runs: past the limit,
+    // sign-in starts store no login attempts.
+    let forged = reqwest::Client::new();
+    let cookie = format!("{}={}", sealstone_server::session::COOKIE_DEV, "00".repeat(32));
+    let attempts = || async {
+        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM login_attempts").fetch_one(&srv.state.db).await.unwrap();
+        n
+    };
+    let mut limited = 0;
+    for _ in 0..400 {
+        let r = forged.get(d.url("/log/checkpoint")).header("cookie", &cookie).send().await.unwrap();
+        if r.status().as_u16() == 429 {
+            limited += 1;
+        }
+    }
+    assert!(limited >= 50, "forged cookies were limited only {limited} times");
+    // The bucket refills slowly while this runs, so count: every refused
+    // start must have stored nothing, every served one exactly one attempt.
+    let before = attempts().await;
+    let start = {
+        use sealstone_core::auth::{self, ActiveSuite as S};
+        let c = opaque_ke::ClientLogin::<S>::start(&mut auth::rng(), PW.as_bytes()).unwrap();
+        fixed::encode(&api::LoginStart { username: "sara".into(), credential_request: c.message.serialize().to_vec() })
+    };
+    let mut refused = 0;
+    let mut served = 0;
+    for _ in 0..40 {
+        let r = forged
+            .post(d.url("/login/start"))
+            .header("cookie", &cookie)
+            .header(api::CSRF_HEADER, api::CSRF_VALUE)
+            .header("content-type", api::CONTENT_TYPE)
+            .body(start.clone())
+            .send()
+            .await
+            .unwrap();
+        match r.status().as_u16() {
+            429 => refused += 1,
+            _ => served += 1,
+        }
+    }
+    assert!(refused >= 20, "only {refused} of 40 refused");
+    assert_eq!(attempts().await - before, served, "refused requests did work");
+    // The account's own budget is separate from that address's.
+    assert_eq!(status(d.get("/session").await), 200);
 }

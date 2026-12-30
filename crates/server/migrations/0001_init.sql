@@ -25,6 +25,17 @@ CREATE TABLE accounts (
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Every logged version of every account's identity (the current one is
+-- also in accounts.identity_record). Version 0 is made at sign-up; each
+-- later one passed identity::check_successor before it was logged.
+CREATE TABLE identity_versions (
+    account_id  BIGINT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    version     BIGINT NOT NULL CHECK (version >= 0),
+    record      BYTEA NOT NULL,
+    log_index   BIGINT NOT NULL UNIQUE,
+    PRIMARY KEY (account_id, version)
+);
+
 CREATE TABLE invites (
     code_hash   BYTEA PRIMARY KEY CHECK (length(code_hash) = 32),
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -94,14 +105,14 @@ CREATE INDEX sessions_expires ON sessions (expires_at);
 CREATE TABLE device_requests (
     id          BYTEA PRIMARY KEY CHECK (length(id) = 16),
     account_id  BIGINT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-    -- Only this session may poll and register; it ending ends the request.
+    -- Only this session may poll; it ending ends the request.
     session_id  UUID NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     device_id   BYTEA NOT NULL CHECK (length(device_id) = 16),
     name        TEXT NOT NULL,
     kem_pk      BYTEA NOT NULL,
-    -- kem_seal(kem_pk, AccountSecrets) from an approving device.
-    approval_sealed BYTEA,
-    collected   BOOLEAN NOT NULL DEFAULT FALSE,
+    -- Set once a device logged the identity version that adds this device
+    -- and bound the requesting session to it.
+    approved    BOOLEAN NOT NULL DEFAULT FALSE,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     expires_at  TIMESTAMPTZ NOT NULL
 );

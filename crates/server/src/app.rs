@@ -1,6 +1,5 @@
 //! HTTP routing and cross-cutting protections.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
@@ -17,7 +16,7 @@ use tower_http::trace::TraceLayer;
 
 use crate::config::limits;
 use crate::state::AppState;
-use crate::{auth, blobs, devices, events, limits as rate, log, session, spaces};
+use crate::{auth, blobs, devices, events, identities, limits as rate, log, session, spaces};
 
 /// Content-Security-Policy for the web app: only our own scripts, WASM
 /// allowed, nothing inline, no framing, no plugins.
@@ -48,7 +47,9 @@ pub fn router(state: AppState) -> Router {
         .route("/recovery/start", post(auth::recovery_start))
         .route("/recovery/register-start", post(auth::recovery_register))
         .route("/recovery/register-finish", post(auth::recovery_finish))
-        .route("/identities/{username}", get(auth::identity))
+        .route("/identities/{username}", get(identities::lookup))
+        .route("/identities/{username}/history", get(identities::history))
+        .route("/identity/rotate", post(auth::rotate))
         .route("/spaces", get(spaces::list))
         .route("/spaces/{space}", get(spaces::info))
         .route("/log/inclusion", post(log::inclusion))
@@ -57,9 +58,7 @@ pub fn router(state: AppState) -> Router {
         .route("/log/leaves", get(log::leaves))
         .route("/map/proofs", post(log::map_proofs))
         .route("/devices", get(devices::list))
-        .route("/devices/{id}", axum::routing::delete(devices::remove))
         .route("/devices/request", post(devices::request))
-        .route("/devices/register", post(devices::register))
         .route("/devices/requests", get(devices::pending))
         .route("/devices/requests/{id}", get(devices::status))
         .route("/devices/requests/{id}/approve", post(devices::approve))
@@ -105,7 +104,7 @@ pub fn router(state: AppState) -> Router {
             .layer(CatchPanicLayer::new())
             .layer(TraceLayer::new_for_http())
             .layer(tower::limit::ConcurrencyLimitLayer::new(limits::MAX_CONCURRENT_REQUESTS))
-            .layer(middleware::from_fn_with_state(Arc::clone(&state.limits), rate::per_ip_layer))
+            .layer(middleware::from_fn_with_state(state.clone(), rate::per_ip_layer))
             .layer(SetResponseHeaderLayer::overriding(header::STRICT_TRANSPORT_SECURITY, HeaderValue::from_static(hsts)))
             .layer(SetResponseHeaderLayer::overriding(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")))
             .layer(SetResponseHeaderLayer::overriding(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer")))
