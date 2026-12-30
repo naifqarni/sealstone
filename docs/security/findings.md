@@ -45,8 +45,9 @@ Review 2: core at `b31d840` (space logs, content, accounts, API types, Verus bui
 | SEAL-30 | Medium | server (+ core design) | fixed (server `340f801`, not merged yet) | `/log/leaf` and `/log/leaves` are public, so anyone can download every username and public key (undoes SEAL-24) |
 | SEAL-31 | Low | server | fixed (server `340f801`, not merged yet) | A password-only session can list device names and fill the pending device-request slots |
 | SEAL-32 | High | witness | fixed (witness PR 2 `c2ca14e`) | The auditing witness sent no credential, so with SEAL-30 every audit would fail and no checkpoint could verify |
-| SEAL-33 | High (availability) | web + server | open | CSP `trusted-types 'none'` blocks `new Worker()` and the worker's `importScripts`: the app is a blank page |
-| SEAL-34 | High (functional) | web | open | The worker sets `onmessage` only after async wasm init, so the page's first command is lost and the app never leaves the spinner |
+| SEAL-33 | High (availability) | web + server | fixed (web PR 5 `acb0a56`, server `79b912c`); browser re-test pending | CSP `trusted-types 'none'` blocks `new Worker()` and the worker's `importScripts`: the app is a blank page |
+| SEAL-34 | High (functional) | web | fixed (web PR 5 `acb0a56`, server `79b912c`); browser re-test pending | The worker sets `onmessage` only after async wasm init, so the page's first command is lost and the app never leaves the spinner |
+| SEAL-35 | Low | web | open | The Trusted Types default policy's HTML filter can be bypassed with entities, tabs/newlines in URLs, or a form feed/CR before an `on…` attribute |
 | SEAL-15 | Medium | web | fixed (`ed0f2ba`) | `AddMember.log_index` is not checked by the core; the app must check the identity's inclusion (and, with SEAL-01, that it is the only one) |
 
 ---
@@ -546,3 +547,20 @@ a "ready" handshake).
 
 Also: Chrome ignores `integrity` on `modulepreload` links; SRI must be
 carried by the script tags and imports themselves.
+
+### SEAL-35 (Low, web, defense in depth): `template_ok` bypasses
+The `default` Trusted Types policy (web `src/trusted.rs`) checks raw text,
+but the HTML parser normalises first. Each of these passes today and would
+run script if data ever reached `innerHTML`:
+
+```text
+<a href="java&#x61;script:alert(1)">x</a>
+<a href="java&Tab;script:alert(1)">x</a>
+<a href="java	script:alert(1)">x</a>        (a real tab)
+<img src=xonerror=alert(1)>             (a real form feed)
+<img src=xonerror=alert(1)>               (a real CR)
+```
+
+Fix: refuse `&` inside tags, treat every HTML whitespace and `/ " '` as a
+separator before `on`, strip tab/newline/CR before scheme checks; or allow
+only the attribute set Leptos templates use.
