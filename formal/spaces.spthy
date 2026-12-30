@@ -1,0 +1,122 @@
+theory SealstoneSpaceRemoval
+begin
+
+/*
+  Removing someone from a shared space while the server shows another
+  member an older, still-fresh checkpoint (DESIGN.md sections 6, 8, 9;
+  crates/core/src/client.rs: refresh_log, append; note.rs: TrustPolicy).
+
+  People: Alice (owner) and Bob (editor) are honest. Omar was a member and
+  is being removed; he works with the server, so the attacker has every key
+  Omar ever had, in particular the epoch key k0.
+
+  What the design does:
+  * Alice removes Omar: a new epoch key k1, wrapped to Alice and Bob only
+    (proven in crates/policy). The server logs it; witnesses cosign the new
+    tree.
+  * Before writing, Bob's device fetches "the newest" checkpoint. It accepts
+    any checkpoint whose witnesses' cosignatures are younger than max_age
+    (86400 s by default, crates/web/trust.dev.conf), that extends the last
+    one it saw, and checks the space's head against that checkpoint's map.
+  * Honest witnesses never cosign an older tree after a newer one (Verus-
+    proven), so once the removal is witnessed no new cosignature of the old
+    tree can appear. But cosignatures made before the removal stay valid
+    until they are max_age old.
+
+  Time is cut into periods of length max_age: Tick marks the start of a new
+  one, and a checkpoint is fresh only until the next Tick after it was
+  cosigned. That rounds max_age up to at most one period: fine for the
+  bound (no_leak_after_max_age), and the attack happens inside one period.
+
+  The membership state that matters is abstracted to 'before' and 'after'
+  the removal. Content entries don't change it.
+*/
+
+builtins: symmetric-encryption, asymmetric-encryption, signing, hashing
+
+functions: mk/1 [private]   // an honest member's key: never passed off as anything else
+
+rule Setup:
+  [ Fr(~s), Fr(~a), Fr(~b), Fr(~k0) ]
+--[ Once('setup'), Space(~s, mk(~a), mk(~b), ~k0) ]->
+  [ Out(<~s, pk(mk(~a)), pk(mk(~b))>),
+    Out(~k0),                                   // Omar is still a member: he has k0
+    !Alice(~s, mk(~a), mk(~b)),
+    !BobKey(~s, mk(~b), 'before', ~k0) ]
+
+// ---- time and witnesses
+// Tick: the start of a new period of length max_age.
+rule Tick: [ ] --[ Tick() ]-> [ ]
+
+// Witnesses cosign the tree before the removal only while it is the newest
+// (restriction No_old_cosign: never after a newer tree, the Verus-proven rule).
+rule Cosign_before:
+  [ !Alice(s, a, b), Fr(~c) ] --[ Made(~c), CosignBefore(s) ]-> [ !CP(s, 'before', ~c) ]
+
+rule Cosign_after:
+  [ !Removal(s, e), Fr(~c) ] --[ Made(~c) ]-> [ !CP(s, 'after', ~c) ]
+
+// ---- Alice removes Omar: a new key for Alice and Bob only, signed.
+rule Remove:
+  let e = <'remove', s, aenc(~k1, pk(a)), aenc(~k1, pk(b))>
+  in
+  [ !Alice(s, a, b), Fr(~k1) ]
+--[ Once('remove'), Removed(s, ~k1) ]->
+  [ Out(<e, sign(e, a)>) ]
+
+// The server logs Alice's removal (it can't forge her signature; it may
+// delay it, but then Alice is told the removal isn't confirmed).
+rule Log_removal:
+  let e = <'remove', s, w1, w2>
+  in
+  [ !Alice(s, a, b), In(<e, sign(e, a)>) ]
+--[ Once('logged'), RemovalLogged(s) ]->
+  [ !Removal(s, e) ]
+
+// ---- Bob syncs to a checkpoint showing the removal and takes k1.
+rule Bob_sync:
+  let e = <'remove', s, w1, aenc(k1, pk(b))>
+  in
+  [ !BobKey(s, b, 'before', k0), !Removal(s, e), !CP(s, 'after', c) ]
+--[ Use(c), BobSynced(s) ]->
+  [ !BobKey(s, b, 'after', k1) ]
+
+// ---- Bob writes a file. His device first fetches a checkpoint: the server
+// may hand it any fresh one for the state Bob's device is in. The file goes
+// out encrypted under that state's epoch key. (Bob may write in either state
+// at any time: more behaviour than the real device, which never goes back.)
+rule Bob_write:
+  [ !BobKey(s, b, m, k), !CP(s, m, c), Fr(~file) ]
+--[ Use(c), Write(s, m, ~file) ]->
+  [ Out(senc(~file, k)) ]
+
+restriction Once: "All x #i #j. Once(x) @ i & Once(x) @ j ==> #i = #j"
+restriction No_old_cosign: "All s #c #r. CosignBefore(s) @ c & RemovalLogged(s) @ r ==> c < r"
+// A checkpoint is fresh only within the period it was cosigned in.
+restriction Fresh_within_max_age: "All c #i #u #t. Made(c) @ i & Use(c) @ u & Tick() @ t ==> not (i < t & t < u)"
+
+// --------------------------------------------------------------- sanity
+lemma bob_can_write_after_removal: exists-trace
+  "Ex s f #i #r. Write(s, 'after', f) @ i & RemovalLogged(s) @ r & r < i"
+
+// --------------------------------------------------------------- results
+
+// The new epoch key never reaches Omar.
+lemma new_key_secret:
+  "All s k #i #j. Removed(s, k) @ i & K(k) @ j ==> F"
+
+// ATTACK: a file Bob writes AFTER Omar's removal is confirmed (and after the
+// witnesses cosigned it) can still be read by Omar: the server shows Bob a
+// checkpoint from before the removal, which is still fresh.
+lemma stale_view_leaks_new_file: exists-trace
+  "Ex s f c #r #a #w #k. RemovalLogged(s) @ r & Made(c) @ a & r < a
+     & Write(s, 'before', f) @ w & a < w & K(f) @ k
+     & not (Ex #y. BobSynced(s) @ y)"
+
+// The window is bounded: once a new period (max_age) has started after the
+// removal was logged, nothing Bob writes is readable by Omar.
+lemma no_leak_after_max_age:
+  "All s f m #r #t #w #k. RemovalLogged(s) @ r & Tick() @ t & r < t
+     & Write(s, m, f) @ w & t < w & K(f) @ k ==> F"
+
+end
