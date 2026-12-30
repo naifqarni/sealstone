@@ -281,3 +281,88 @@ fn tampered_audit_database_is_refused_at_start() {
     };
     assert!(Witness::new(WNAME, SigningKey::from_seed([9; 32]), None, vec![cfg], SqliteStore::open(&t.path).unwrap()).is_err());
 }
+
+#[test]
+fn http_leaf_source_sends_the_token_and_reads_batches() {
+    use axum::extract::{RawQuery, State};
+    use axum::http::{HeaderMap, StatusCode};
+    use sealstone_core::api::{LeafBatch, LeafBytes};
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef-token";
+    async fn leaves(State(l): State<Arc<Vec<Vec<u8>>>>, h: HeaderMap, RawQuery(q): RawQuery) -> Result<Vec<u8>, StatusCode> {
+        if h.get("authorization").and_then(|v| v.to_str().ok()) != Some(&format!("Bearer {TOKEN}")) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        let q = q.unwrap_or_default();
+        let get = |k: &str| q.split('&').find_map(|kv| kv.strip_prefix(k)?.strip_prefix('=')?.parse::<usize>().ok()).ok_or(StatusCode::BAD_REQUEST);
+        let (start, end) = (get("start")?, get("end")?);
+        // Caps batches at 4, like a server with a small limit.
+        let end = end.min(l.len()).min(start + 4);
+        let batch = LeafBatch { leaves: l[start..end].iter().map(|b| LeafBytes(b.clone())).collect() };
+        Ok(sealstone_core::fixed::encode(&batch))
+    }
+
+    let log = honest(5);
+    let h = log.hashes();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = axum::Router::new().route("/api/v1/log/leaves", axum::routing::get(leaves)).with_state(Arc::new(log.leaves.clone()));
+    rt.spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let url = format!("http://127.0.0.1:{}/api/v1/log/leaves", addr.port());
+
+    let t = setup();
+    let mk = |token: Option<&str>| {
+        let src = audit::HttpLeafSource::new(&url, token.map(|s| zeroize::Zeroizing::new(s.to_string()))).unwrap();
+        let cfg = LogConfig {
+            origin: ORIGIN.into(),
+            keys: vec![NoteVerifier::new(ORIGIN, t.log_key.public(), VerifierKind::Ed25519).unwrap()],
+            audit: Some(Arc::new(src) as Arc<dyn audit::LeafSource>),
+        };
+        Witness::new(WNAME, SigningKey::from_seed([9; 32]), None, vec![cfg], SqliteStore::open(&t.path).unwrap()).unwrap()
+    };
+    // Without the token the server says 401: "try later", nothing held
+    // against the log.
+    let w = mk(None);
+    assert_eq!(w.add_checkpoint(&t.req(0, 15, &h), 1000).status, 503);
+    drop(w);
+    let w = mk(Some(TOKEN));
+    let r = w.add_checkpoint(&t.req(0, 15, &h), 1001);
+    assert_eq!(r.status, 200, "{}", body(&r));
+    assert_eq!(audited(&w), 15);
+
+    // Tokens never go over plain http to the internet; a private network
+    // (a compose service name, a private address) is allowed.
+    assert!(audit::HttpLeafSource::new("http://drive.example.com/api/v1/log/leaves", None).is_err());
+    assert!(audit::HttpLeafSource::new("http://8.8.8.8/api/v1/log/leaves", None).is_err());
+    assert!(audit::HttpLeafSource::new("http://server:8080/api/v1/log/leaves", None).is_ok());
+    assert!(audit::HttpLeafSource::new("http://10.1.2.3:8080/api/v1/log/leaves", None).is_ok());
+    assert!(audit::HttpLeafSource::new("http://user@server/api/v1/log/leaves", None).is_err());
+    assert!(audit::HttpLeafSource::new("https://drive.example.com/api/v1/log/leaves?x=1", None).is_err());
+    assert!(audit::HttpLeafSource::new("https://drive.example.com/api/v1/log/leaves", None).is_ok());
+}
+
+#[test]
+fn audit_token_config() {
+    let log = SigningKey::from_seed([7; 32]);
+    let vkey = NoteVerifier::new(ORIGIN, log.public(), VerifierKind::Ed25519).unwrap().to_vkey();
+    let cfg = |extra: &str| {
+        format!(
+            "name = \"{WNAME}\"\nkey_file = \"k\"\ndatabase = \"d\"\n[[log]]\norigin = \"{ORIGIN}\"\nkeys = [\"{vkey}\"]\naudit_url = \"http://server:8080/api/v1/log/leaves\"\n{extra}"
+        )
+    };
+    let f = config::File::parse(&cfg("audit_token = \"0123456789abcdef0123456789abcdef\"\n")).unwrap();
+    assert!(!format!("{f:?}").contains("0123456789abcdef"), "the token is never printed");
+    assert!(f.log_configs().unwrap()[0].audit.is_some());
+    assert!(config::File::parse(&cfg("audit_token = \"short\"\n")).unwrap().log_configs().is_err());
+
+    // A config holding a token must be private.
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("w.toml");
+    std::fs::write(&p, cfg("audit_token = \"0123456789abcdef0123456789abcdef\"\n")).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(config::File::load(&p).is_err());
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(config::File::load(&p).is_ok());
+}

@@ -46,7 +46,13 @@ check the log's *content*: one identity per username, every space's entries
 in order with none hidden or forked, and every checkpoint ending on the
 correct map root. Devices only accept checkpoints cosigned by enough
 **auditing** witnesses, so run Sealstone witnesses in auditing mode: give
-each Sealstone log an `audit_url` (`https://<server>/api/v1/log/leaves`).
+each Sealstone log an `audit_url` (`https://<server>/api/v1/log/leaves`)
+and the `audit_token` the server operator gives you (one of the server's
+`SEALSTONE_AUDITOR_TOKENS`; the leaves list every username, so they are not
+public). A config file holding a token must be mode 0600. Plain `http://`
+is accepted only on this machine or a private network (such as the bundled
+witness next to the server), so the token never crosses the internet in the
+clear.
 
 The witness then downloads every new leaf (keeping them in `state.db`),
 checks they hash to the root the log signed, replays them with

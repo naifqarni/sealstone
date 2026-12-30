@@ -23,3 +23,6 @@ keys = ["drive.example.com/sealstone-log+12345678+AQ..."]
 # Auditing mode (recommended for Sealstone logs; devices require auditing
 # witnesses): check every entry against Sealstone's rules before cosigning.
 audit_url = "https://drive.example.com/api/v1/log/leaves"
+# Given by the server operator (one of SEALSTONE_AUDITOR_TOKENS). With a
+# token in it, this file must be mode 0600.
+audit_token = "replace-with-the-token-from-the-server-operator"

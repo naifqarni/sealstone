@@ -42,6 +42,30 @@ pub struct LogEntry {
     /// auditing witnesses, so set this unless you know you don't need it.
     #[serde(default)]
     pub audit_url: Option<String>,
+    /// The auditor token the server operator gave you (at least 32
+    /// characters), sent as `Authorization: Bearer` when fetching leaves.
+    /// Leaves list every username, so servers require one. When set, the
+    /// config file must be readable by its owner only.
+    #[serde(default)]
+    pub audit_token: Option<Token>,
+}
+
+/// A secret string from the config: wiped from memory when dropped and
+/// never printed.
+#[derive(Clone, Deserialize)]
+#[serde(from = "String")]
+pub struct Token(Zeroizing<String>);
+
+impl From<String> for Token {
+    fn from(s: String) -> Self {
+        Token(Zeroizing::new(s))
+    }
+}
+
+impl std::fmt::Debug for Token {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Token(redacted)")
+    }
 }
 
 fn default_listen() -> SocketAddr {
@@ -50,8 +74,12 @@ fn default_listen() -> SocketAddr {
 
 impl File {
     pub fn load(path: &Path) -> Result<Self, Error> {
-        let text = std::fs::read_to_string(path).map_err(|e| Error::Config(format!("{}: {e}", path.display())))?;
-        Self::parse(&text)
+        let text = Zeroizing::new(std::fs::read_to_string(path).map_err(|e| Error::Config(format!("{}: {e}", path.display())))?);
+        let f = Self::parse(&text)?;
+        if f.logs.iter().any(|l| l.audit_token.is_some()) {
+            check_private(path)?;
+        }
+        Ok(f)
     }
 
     pub fn parse(text: &str) -> Result<Self, Error> {
@@ -72,9 +100,16 @@ impl File {
                     .map(|k| NoteVerifier::from_vkey(k).map_err(|e| Error::Config(format!("log {}: bad key {k:?}: {e}", l.origin))))
                     .collect::<Result<Vec<_>, _>>()?;
                 let audit = match &l.audit_url {
+                    None if l.audit_token.is_some() => return Err(Error::Config(format!("log {}: audit_token needs audit_url", l.origin))),
                     None => None,
                     Some(u) => {
-                        let src = crate::audit::HttpLeafSource::new(u).map_err(|e| Error::Config(format!("log {}: {e}", l.origin)))?;
+                        let token = match &l.audit_token {
+                            Some(t) if t.0.len() < 32 || !t.0.bytes().all(|b| b.is_ascii_graphic()) => {
+                                return Err(Error::Config(format!("log {}: audit_token must be at least 32 visible characters", l.origin)));
+                            }
+                            t => t.as_ref().map(|t| t.0.clone()),
+                        };
+                        let src = crate::audit::HttpLeafSource::new(u, token).map_err(|e| Error::Config(format!("log {}: {e}", l.origin)))?;
                         Some(std::sync::Arc::new(src) as std::sync::Arc<dyn crate::audit::LeafSource>)
                     }
                 };
@@ -103,7 +138,7 @@ fn write_seed(path: &Path, header: &str, seed: &[u8; 32]) -> Result<(), Error> {
     f.write_all(text.as_bytes()).and_then(|_| f.sync_all()).map_err(|e| Error::Config(e.to_string()))
 }
 
-fn read_seed(path: &Path, header: &str) -> Result<Zeroizing<[u8; 32]>, Error> {
+fn check_private(path: &Path) -> Result<(), Error> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -112,6 +147,11 @@ fn read_seed(path: &Path, header: &str) -> Result<Zeroizing<[u8; 32]>, Error> {
             return Err(Error::Config(format!("{} must not be readable by group or others (chmod 600)", path.display())));
         }
     }
+    Ok(())
+}
+
+fn read_seed(path: &Path, header: &str) -> Result<Zeroizing<[u8; 32]>, Error> {
+    check_private(path)?;
     let text = Zeroizing::new(std::fs::read_to_string(path).map_err(|e| Error::Config(format!("{}: {e}", path.display())))?);
     let mut lines = text.lines();
     if lines.next() != Some(header) {

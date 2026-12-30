@@ -29,7 +29,26 @@ pub trait LeafSource: Send + Sync {
 /// `GET <url>?start=&end=`, answered with postcard `api::LeafBatch`.
 pub struct HttpLeafSource {
     url: String,
+    /// `Authorization` header value, when the server requires a token.
+    auth: Option<zeroize::Zeroizing<String>>,
     agent: ureq::Agent,
+}
+
+/// Hosts that are not reachable over the public internet: loopback,
+/// private and link-local addresses, and single-label names (a container
+/// network's service name, such as `server`).
+fn private_host(authority: &str) -> bool {
+    let host = match authority.strip_prefix('[') {
+        Some(r) => r.split(']').next().unwrap_or(""),
+        None => authority.rsplit_once(':').map_or(authority, |(h, _)| h),
+    };
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v) => v.is_loopback() || v.is_private() || v.is_link_local(),
+            std::net::IpAddr::V6(v) => v.is_loopback() || v.is_unique_local() || v.is_unicast_link_local(),
+        };
+    }
+    host == "localhost" || (!host.is_empty() && !host.contains('.') && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
 }
 
 /// Largest leaf batch response read.
@@ -38,9 +57,23 @@ const MAX_BATCH_BYTES: u64 = 32 * 1024 * 1024;
 const BATCH: u64 = 1000;
 
 impl HttpLeafSource {
-    pub fn new(url: &str) -> Result<Self, String> {
-        if !url.starts_with("https://") && !url.starts_with("http://") {
-            return Err("leaves URL must be http(s)".into());
+    pub fn new(url: &str, token: Option<zeroize::Zeroizing<String>>) -> Result<Self, String> {
+        if url.contains('?') || url.contains('#') {
+            return Err("leaves URL must not have a query or fragment".into());
+        }
+        let (https, rest) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
+            (Some(r), _) => (true, r),
+            (None, Some(r)) => (false, r),
+            _ => return Err("leaves URL must be https://".into()),
+        };
+        let authority = rest.split('/').next().unwrap_or("");
+        if authority.is_empty() || authority.contains('@') {
+            return Err("leaves URL must name a host, without user info".into());
+        }
+        if !https && !private_host(authority) {
+            // Leaves are authenticated against the signed root, but the token
+            // must not cross the internet in the clear.
+            return Err("leaves URL must be https:// (plain http only on this machine or a private network)".into());
         }
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(30)))
@@ -48,14 +81,19 @@ impl HttpLeafSource {
             .user_agent(concat!("sealstone-witness/", env!("CARGO_PKG_VERSION")))
             .build()
             .into();
-        Ok(HttpLeafSource { url: url.to_string(), agent })
+        let auth = token.map(|t| zeroize::Zeroizing::new(format!("Bearer {}", t.as_str())));
+        Ok(HttpLeafSource { url: url.to_string(), auth, agent })
     }
 }
 
 impl LeafSource for HttpLeafSource {
     fn fetch(&self, start: u64, end: u64) -> Result<Vec<Vec<u8>>, String> {
         let end = end.min(start.saturating_add(BATCH));
-        let mut resp = self.agent.get(&self.url).query("start", start.to_string()).query("end", end.to_string()).call().map_err(|e| e.to_string())?;
+        let mut req = self.agent.get(&self.url).query("start", start.to_string()).query("end", end.to_string());
+        if let Some(a) = &self.auth {
+            req = req.header("Authorization", a.as_str());
+        }
+        let mut resp = req.call().map_err(|e| e.to_string())?;
         let body = resp.body_mut().with_config().limit(MAX_BATCH_BYTES).read_to_vec().map_err(|e| e.to_string())?;
         let batch: LeafBatch = sealstone_core::fixed::decode(&body).map_err(|e| e.to_string())?;
         Ok(batch.leaves.into_iter().map(|l| l.0).collect())
