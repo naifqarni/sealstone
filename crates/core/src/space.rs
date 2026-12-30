@@ -541,6 +541,8 @@ pub struct SpaceView {
     /// Where each member's record is in the transparency log, as the entry
     /// that added it claims (the device proves it).
     pub log_indices: BTreeMap<[u8; 32], u64>,
+    /// Members removed so far: identity, role before, and the entry's seq.
+    pub removed_members: Vec<(PublicIdentity, Role, u64)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -580,6 +582,7 @@ impl SpaceView {
             ids: Interner::default(),
             identities: BTreeMap::new(),
             log_indices: BTreeMap::new(),
+            removed_members: Vec::new(),
         }
     }
 
@@ -1026,6 +1029,9 @@ impl SpaceView {
                 }
             }
             Op::RemoveMember { member, .. } => {
+                if let Some((p, r)) = self.members.iter().find(|(p, _)| p.sign_pk == member) {
+                    self.removed_members.push((p.clone(), *r, seq));
+                }
                 self.members.retain(|(p, _)| p.sign_pk != member);
                 if account.is_mine(&member) {
                     if self.keep_reading {
