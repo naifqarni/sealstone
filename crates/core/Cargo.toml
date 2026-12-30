@@ -33,3 +33,11 @@ rand_core_06 = { package = "rand_core", version = "0.6", features = ["getrandom"
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.4", features = ["wasm_js"] }
 getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
+
+[dev-dependencies]
+pollster = "0.4"
+serde = { workspace = true }
+
+[[test]]
+name = "client_flow"
+required-features = ["test-fast-ksf"]

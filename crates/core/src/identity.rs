@@ -109,6 +109,9 @@ impl AccountSecrets {
     pub fn generate() -> Self {
         AccountSecrets { sign_seed: crypto::random(), kem_seed: crypto::random() }
     }
+    pub fn from_seeds(sign_seed: [u8; 32], kem_seed: [u8; 32]) -> Self {
+        AccountSecrets { sign_seed, kem_seed }
+    }
 }
 
 /// Usable account keys, rebuilt from [`AccountSecrets`].
