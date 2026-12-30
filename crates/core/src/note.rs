@@ -32,6 +32,7 @@ pub enum VerifierKind {
 impl NoteVerifier {
     pub fn new(name: &str, key: [u8; SIGN_PK_LEN], kind: VerifierKind) -> Result<Self, Error> {
         check_key_name(name)?;
+        crate::crypto::check_sign_pk(&key)?;
         Ok(NoteVerifier { name: name.to_string(), key, kind })
     }
 

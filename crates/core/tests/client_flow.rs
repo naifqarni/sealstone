@@ -1,6 +1,6 @@
 //! End-to-end client flows against an in-memory reference server with a
 //! real transparency log and two witnesses. Also a reference for what the
-//! real server must do. Run: `cargo test -p sealstone-core --features test-fast-ksf`.
+//! real server must do. Run: `cargo test -p sealstone-core --features insecure-test-fast-ksf`.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -261,8 +261,31 @@ impl Device {
                 }
                 Ok(vec![])
             }
-            ("POST", ["password", "challenge"]) => {
+            ("POST", ["reauth", "start"]) => {
                 let u = self.user(&s)?;
+                let r: api::LoginStart = dec(&body)?;
+                if r.username != u {
+                    return Err(err(403, "forbidden"));
+                }
+                let req = CredentialRequest::<S>::deserialize(&r.credential_request).map_err(|_| err(400, "bad"))?;
+                let file = s.users.get(&u).map(|x| x.file.clone());
+                let params = ServerLoginParameters { context: Some(auth::CONTEXT), identifiers: auth::identifiers(&u, ORIGIN) };
+                let start = ServerLogin::start(&mut auth::rng(), &s.setup, file, req, u.as_bytes(), params).unwrap();
+                let id: [u8; 16] = crypto::random();
+                let resp = start.message.serialize().to_vec();
+                s.logins.insert(id, (u, start.state));
+                ok(&api::LoginStartResponse { login_id: id, credential_response: resp })
+            }
+            ("POST", ["reauth", "finish"]) => {
+                let u = self.user(&s)?;
+                let r: api::LoginFinish = dec(&body)?;
+                let (user, state) = s.logins.remove(&r.login_id).ok_or(err(400, "no_login"))?;
+                if user != u {
+                    return Err(err(403, "forbidden"));
+                }
+                let fin = CredentialFinalization::<S>::deserialize(&r.credential_finalization).map_err(|_| err(400, "bad"))?;
+                let params = ServerLoginParameters { context: Some(auth::CONTEXT), identifiers: auth::identifiers(&u, ORIGIN) };
+                state.finish(fin, params).map_err(|_| err(401, "wrong_password"))?;
                 let c: [u8; 32] = crypto::random();
                 s.challenges.insert(c, u);
                 ok(&api::Challenge { challenge: c })
@@ -454,7 +477,9 @@ fn run<F: std::future::Future>(f: F) -> F::Output {
     pollster::block_on(f)
 }
 
-const PW: &str = "a long enough password";
+const PW: &str = "copper lantern quietly orbits 77";
+const PW2: &str = "violet harbor dances under 9 moons";
+const PW3: &str = "seven pebbles whisper to the glacier";
 
 #[test]
 fn full_flow_two_people() {
@@ -499,7 +524,7 @@ fn full_flow_two_people() {
         assert!(sara.space(&fin).unwrap().nodes.contains_key(&folder));
 
         // Ali can't share personal space, and an editor can't add members.
-        assert!(matches!(ali.share(&ali_dev, &fin, "sara", Role::Viewer).await, Err(ClientError::NotAllowed(_))));
+        assert!(matches!(ali.share(&ali_dev, &fin, "sara", Role::Viewer).await, Err(ClientError::NotAllowed { .. })));
 
         // Sara removes Ali; Ali can't read what comes after.
         sara.remove_member(&sara_dev, &fin, "ali").await.unwrap();
@@ -529,21 +554,25 @@ fn reload_password_change_and_recovery() {
 
         // Wrong password.
         assert!(matches!(Session::login(&device(&srv), cfg.clone(), "sara", "not the password!!").await, Err(ClientError::WrongPassword)));
+        // Weak passwords are refused before anything is sent.
+        assert!(matches!(s.change_password(&d, PW, "password123456", false).await, Err(ClientError::NotAllowed { code: "password_weak", .. })));
+        // The current password is re-checked.
+        assert!(matches!(s.change_password(&d, "wrong current password", PW2, false).await, Err(ClientError::WrongPassword)));
         // Unknown user looks the same.
         assert!(matches!(Session::login(&device(&srv), cfg.clone(), "nobody", PW).await, Err(ClientError::WrongPassword)));
 
         // Password change.
-        s.change_password(&d, "a different long password", false).await.unwrap();
+        s.change_password(&d, PW, PW2, false).await.unwrap();
         assert!(Session::login(&device(&srv), cfg.clone(), "sara", PW).await.is_err());
-        Session::login(&device(&srv), cfg.clone(), "sara", "a different long password").await.unwrap();
+        Session::login(&device(&srv), cfg.clone(), "sara", PW2).await.unwrap();
 
         // Recovery with the code, then the new password works.
         let d3 = device(&srv);
-        let r = Session::recover(&d3, cfg.clone(), "sara", &code, "recovered password 123").await.unwrap();
+        let r = Session::recover(&d3, cfg.clone(), "sara", &code, PW3).await.unwrap();
         assert_ne!(r.recovery_code.display(), code);
-        Session::login(&device(&srv), cfg.clone(), "sara", "recovered password 123").await.unwrap();
+        Session::login(&device(&srv), cfg.clone(), "sara", PW3).await.unwrap();
         // The old code no longer works.
-        assert!(Session::recover(&device(&srv), cfg.clone(), "sara", &code, "another password 1234").await.is_err());
+        assert!(Session::recover(&device(&srv), cfg.clone(), "sara", &code, PW2).await.is_err());
     });
 }
 

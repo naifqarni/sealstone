@@ -8,7 +8,7 @@ every possible input; "tested" means we ran examples.
 `crates/policy` is the rulebook every device runs on every space entry.
 Verus proves, for **every** state and **every** entry, that `apply` and
 `genesis` meet their `ensures` clauses (run `scripts/verify-proofs.sh`;
-current result: 39 verified, 0 errors):
+current result: 41 verified, 0 errors):
 
 1. **Well-formedness is kept**: member ids stay unique and at least one
    owner always exists. Nobody can lock everyone out by demoting or removing
@@ -26,6 +26,8 @@ current result: 39 verified, 0 errors):
    need owner; both must use the current epoch.
 8. **Epochs never go back**, and change only through Remove or Rekey.
 9. Replaying a whole log yields a well-formed state.
+10. **Skipping** a refused entry uses up its number and changes nothing else (`skip`, `apply_or_skip`); devices use exactly this step.
+11. **Role changes and removals touch only the named member**: everyone else keeps their place and role.
 
 The script also runs **mutation checks**: it plants four realistic bugs
 (allow self-removal, skip the recipient check, let viewers write, allow
@@ -38,8 +40,7 @@ erased code faithfully. Verus was built from its main branch (snapshot of
 contributes no runtime code beyond the prelude.
 
 What the proofs do *not* cover: the glue in `crates/core/src/space.rs` that
-turns decrypted entries into policy steps (tested, see below), and the
-"skip a rejected entry" step, which only advances the sequence number.
+turns decrypted entries into policy steps and picks keys (tested, see below).
 
 ## Verified by others (we rely on it)
 
