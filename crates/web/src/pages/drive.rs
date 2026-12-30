@@ -8,12 +8,12 @@ use crate::i18n::{I18n, K, err_text, tr, use_i18n, when};
 use crate::ui::icons::{I, Icon, icon_for};
 use crate::ui::{Field, Modal, Spinner, Toasts, human_size};
 use leptos::ev;
-use wasm_bindgen::{JsCast, JsValue};
 use leptos::html;
 use leptos::prelude::*;
 use leptos_router::components::A;
 use leptos_router::hooks::{use_navigate, use_params_map};
 use std::rc::Rc;
+use wasm_bindgen::{JsCast, JsValue};
 
 #[derive(Clone, PartialEq)]
 enum Dialog {
@@ -236,7 +236,7 @@ pub fn Drive() -> impl IntoView {
                                 ListState::Failed(e) => view! { <div class="empty"><I icon=Icon::Alert/><p>{err_text(i, &e)}</p></div> }.into_any(),
                                 ListState::Ready => view! { <ItemList items=Signal::from(items_now) filter=filter/> }.into_any(),
                             }}
-                        
+
                     </div>
                     {move || open_file.get().map(|item| view! { <FilePreview item=item/> })}
                 </div>
@@ -438,36 +438,40 @@ fn ItemList(items: Signal<Vec<Item>>, filter: RwSignal<String>) -> impl IntoView
     };
     let empty = Memo::new(move |_| items.with(|v| v.is_empty()));
     let many = Memo::new(move |_| items.with(|v| v.len() > 8));
-    move || if empty.get() {
-        view! {
-            <div class="empty">
-                <div class="empty-art"><I icon=Icon::Folder/></div>
-                <h2>{tr(K::EmptyTitle)}</h2>
-                <Show when=move || ctx.can_write.get()><p class="muted">{tr(K::EmptyBody)}</p></Show>
-            </div>
+    move || {
+        if empty.get() {
+            view! {
+                <div class="empty">
+                    <div class="empty-art"><I icon=Icon::Folder/></div>
+                    <h2>{tr(K::EmptyTitle)}</h2>
+                    <Show when=move || ctx.can_write.get()><p class="muted">{tr(K::EmptyBody)}</p></Show>
+                </div>
+            }
+            .into_any()
+        } else {
+            view! {
+                <div class="list-head">
+                    <span class="col-name">{tr(K::Name)}</span>
+                    <span class="col-mod">{tr(K::Modified)}</span>
+                    <span class="col-size">{tr(K::Size)}</span>
+                    {move || many.get().then(|| view! {
+                        <label class="filter">
+                            <I icon=Icon::Search/>
+                            <input type="search" placeholder=move || i.t(K::Filter) aria-label=move || i.t(K::Filter)
+                                prop:value=move || filter.get() on:input=move |e| filter.set(event_target_value(&e))/>
+                        </label>
+                    })}
+                </div>
+                <ul class="items" role="list">
+                    <For each=shown key=|it| (it.id.clone(), it.name.clone(), it.modified.clone()) let:item>
+                        <Row item=item/>
+                    </For>
+                </ul>
+                <Show when=move || shown().is_empty()><p class="muted center pad">{tr(K::NoMatch)}</p></Show>
+            }
+            .into_any()
         }
-        .into_any()
-    } else { view! {
-        <div class="list-head">
-            <span class="col-name">{tr(K::Name)}</span>
-            <span class="col-mod">{tr(K::Modified)}</span>
-            <span class="col-size">{tr(K::Size)}</span>
-            {move || many.get().then(|| view! {
-                <label class="filter">
-                    <I icon=Icon::Search/>
-                    <input type="search" placeholder=move || i.t(K::Filter) aria-label=move || i.t(K::Filter)
-                        prop:value=move || filter.get() on:input=move |e| filter.set(event_target_value(&e))/>
-                </label>
-            })}
-        </div>
-        <ul class="items" role="list">
-            <For each=shown key=|it| (it.id.clone(), it.name.clone(), it.modified.clone()) let:item>
-                <Row item=item/>
-            </For>
-        </ul>
-        <Show when=move || shown().is_empty()><p class="muted center pad">{tr(K::NoMatch)}</p></Show>
     }
-    .into_any() }
 }
 
 #[component]
@@ -706,7 +710,9 @@ fn NameForm(item: Option<Item>) -> impl IntoView {
                     app.changed();
                     ctx.dialog.try_set(Dialog::None);
                 }
-                Err(e) => { error.try_set(Some(err_text(i, &e))); }
+                Err(e) => {
+                    error.try_set(Some(err_text(i, &e)));
+                }
             }
         });
     };

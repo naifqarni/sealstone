@@ -316,7 +316,7 @@ fn forged_or_unauthorised_replacements_are_skipped() {
 
 #[test]
 fn recovered_member_needs_an_owner_to_get_back_in() {
-    use crate::identity::{sign_change, sign_version, AccountSecrets, Authority};
+    use crate::identity::{AccountSecrets, Authority, sign_change, sign_version};
     let owner = acct("owner");
     let (rs, _, rp) = crate::identity::tests::test_recovery();
     let (bob, _) = Account::create("bob", 1, &rp, crate::identity::tests::test_device(1)).unwrap();

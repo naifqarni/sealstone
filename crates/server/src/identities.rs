@@ -37,6 +37,16 @@ pub async fn store_first(tx: &mut PgConnection, account_id: i64, record: &Identi
     Ok(())
 }
 
+/// Which key may sign a new version on a route.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Signer {
+    Account,
+    Recovery,
+    /// `/identity/rotate`: new keys (account key) or a new recovery code
+    /// (signed with the current code).
+    Either,
+}
+
 /// Checks `next` follows `prev` and was signed by the expected authority,
 /// logs it and makes it the account's current version. Returns its index.
 pub async fn log_successor(
@@ -45,10 +55,10 @@ pub async fn log_successor(
     account_id: i64,
     prev: &IdentityRecord,
     next: &IdentityRecord,
-    recovery: bool,
+    signer: Signer,
 ) -> ApiResult<u64> {
-    match (&next.authority, recovery) {
-        (Authority::Account(_), false) | (Authority::Recovery(_), true) => {}
+    match (&next.authority, signer) {
+        (Authority::Account(_), Signer::Account | Signer::Either) | (Authority::Recovery(_), Signer::Recovery | Signer::Either) => {}
         _ => return Err(ApiError::BadRequest("identity signed by the wrong key")),
     }
     identity::check_successor(prev, next).map_err(|_| ApiError::BadRequest("identity does not follow the current version"))?;

@@ -153,7 +153,7 @@ pub async fn approve(
         return Err(ApiError::BadRequest("the new version must add exactly the requested device"));
     }
     let mut log = state.log.lock(&mut tx).await?;
-    let index = crate::identities::log_successor(&mut tx, &mut log, s.account_id, &prev, &req.record, false).await?;
+    let index = crate::identities::log_successor(&mut tx, &mut log, s.account_id, &prev, &req.record, crate::identities::Signer::Account).await?;
     put_device(&mut tx, s.account_id, &api::DeviceRegistration { device_id, name, bundle: req.bundle }).await?;
     let bound = sqlx::query("UPDATE sessions SET device_id = $3 WHERE id = $1 AND account_id = $2 AND device_id IS NULL")
         .bind(session_id)

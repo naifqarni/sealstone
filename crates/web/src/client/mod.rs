@@ -12,7 +12,6 @@ pub mod worker;
 use async_trait::async_trait;
 use std::rc::Rc;
 
-
 pub use crate::protocol::*;
 
 /// Why Sealstone stopped: the server contradicted this browser's memory of
@@ -95,7 +94,7 @@ pub trait DriveClient {
     async fn sessions(&self) -> Result<Vec<Session>>;
     async fn end_session(&self, id: &str) -> Result<()>;
     /// Replaces the recovery code; returns it and the group to confirm.
-    async fn new_recovery_code(&self, password: &str) -> Result<(String, u8)>;
+    async fn new_recovery_code(&self, password: &str, current_code: &str) -> Result<(String, u8)>;
     async fn change_password(&self, old: &str, new: &str) -> Result<()>;
     /// How hard a password is to guess (0 to 4), and whether sign-up will
     /// accept it. Runs in the worker; the page never scores passwords.
@@ -109,23 +108,13 @@ pub trait DriveClient {
     async fn list(&self, space: &str, folder: Option<&str>) -> Result<Vec<Item>>;
     async fn path(&self, space: &str, folder: Option<&str>) -> Result<Vec<Crumb>>;
     async fn create_folder(&self, space: &str, parent: Option<&str>, name: &str) -> Result<Item>;
-    async fn upload(
-        &self,
-        space: &str,
-        parent: Option<&str>,
-        name: &str,
-        mime: &str,
-        bytes: Vec<u8>,
-        progress: Rc<dyn Fn(f64)>,
-    ) -> Result<Item>;
+    async fn upload(&self, space: &str, parent: Option<&str>, name: &str, mime: &str, bytes: Vec<u8>, progress: Rc<dyn Fn(f64)>) -> Result<Item>;
     /// Uploads a browser File. The real client passes the File to the
     /// worker, which reads and encrypts it chunk by chunk.
     async fn upload_file(&self, space: &str, parent: Option<&str>, file: web_sys::File, progress: Rc<dyn Fn(f64)>) -> Result<Item> {
         let name = file.name();
         let mime = crate::pages::guess_mime(&name, &file.type_());
-        let buf = wasm_bindgen_futures::JsFuture::from(file.array_buffer())
-            .await
-            .map_err(|_| ClientError::Other("could not read the file".into()))?;
+        let buf = wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await.map_err(|_| ClientError::Other("could not read the file".into()))?;
         let bytes = js_sys::Uint8Array::new(&buf).to_vec();
         self.upload(space, parent, &name, &mime, bytes, progress).await
     }

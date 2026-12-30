@@ -168,8 +168,8 @@ impl DriveClient for WorkerClient {
     async fn end_session(&self, id: &str) -> Result<()> {
         expect!(self.send(Cmd::EndSession { id: id.into() }).await, Reply::Done => ())
     }
-    async fn new_recovery_code(&self, password: &str) -> Result<(String, u8)> {
-        expect!(self.send(Cmd::NewRecoveryCode { password: password.into() }).await, Reply::CodeToConfirm(c, g) => (c, g))
+    async fn new_recovery_code(&self, password: &str, current_code: &str) -> Result<(String, u8)> {
+        expect!(self.send(Cmd::NewRecoveryCode { password: password.into(), current_code: current_code.into() }).await, Reply::CodeToConfirm(c, g) => (c, g))
     }
     async fn change_password(&self, old: &str, new: &str) -> Result<()> {
         expect!(self.send(Cmd::ChangePassword { old: old.into(), new: new.into() }).await, Reply::Done => ())

@@ -168,10 +168,7 @@ pub fn Approve() -> impl IntoView {
     let i = use_i18n();
     let toasts = expect_context::<Toasts>();
     // A scanned QR code opens /approve#CODE; the fragment never reaches the server.
-    let from_link = web_sys::window()
-        .and_then(|w| w.location().hash().ok())
-        .map(|h| h.trim_start_matches('#').to_string())
-        .unwrap_or_default();
+    let from_link = web_sys::window().and_then(|w| w.location().hash().ok()).map(|h| h.trim_start_matches('#').to_string()).unwrap_or_default();
     if !from_link.is_empty() {
         if let Some(w) = web_sys::window() {
             let _ = w.history().and_then(|h| h.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some("/approve")));
@@ -330,9 +327,11 @@ pub fn Alarm(kind: crate::client::Alarm) -> impl IntoView {
 #[component]
 fn AccountChanged(by_recovery: bool) -> impl IntoView {
     // A full reload starts a fresh worker with nothing left of this session.
-    let go = |path: &'static str| move |_| {
-        if let Some(w) = web_sys::window() {
-            let _ = w.location().assign(path);
+    let go = |path: &'static str| {
+        move |_| {
+            if let Some(w) = web_sys::window() {
+                let _ = w.location().assign(path);
+            }
         }
     };
     view! {

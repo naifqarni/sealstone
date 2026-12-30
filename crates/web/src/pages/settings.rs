@@ -92,7 +92,9 @@ fn Devices() -> impl IntoView {
                     reload.try_update(|n| *n += 1);
                     app.changed();
                 }
-                Err(crate::client::ClientError::BadCredentials) => { pw_err.try_set(Some(i.t(K::ErrWrongPassword).into())); }
+                Err(crate::client::ClientError::BadCredentials) => {
+                    pw_err.try_set(Some(i.t(K::ErrWrongPassword).into()));
+                }
                 Err(e) => {
                     toasts.push(err_text(i, &e), true);
                     removing.try_set(None);
@@ -235,7 +237,9 @@ fn PasswordCard() -> impl IntoView {
                     }
                     toasts.push(i.t(K::PasswordChanged).into(), false);
                 }
-                Err(e) => { old_err.try_set(Some(err_text(i, &e))); }
+                Err(e) => {
+                    old_err.try_set(Some(err_text(i, &e)));
+                }
             }
             busy.try_set(false);
         });
@@ -263,12 +267,14 @@ fn RecoveryCard() -> impl IntoView {
     let i = use_i18n();
     let open = RwSignal::new(false);
     let password = RwSignal::new(String::new());
+    let current = RwSignal::new(String::new());
     let error = RwSignal::new(None::<String>);
     let code = RwSignal::new(None::<(String, u8)>);
     let busy = RwSignal::new(false);
     Effect::new(move |_| {
         if !open.get() {
             password.set(String::new());
+            current.set(String::new());
             error.set(None);
             code.set(None);
             busy.set(false);
@@ -283,9 +289,13 @@ fn RecoveryCard() -> impl IntoView {
         busy.set(true);
         let app = app.clone();
         leptos::task::spawn_local(async move {
-            match app.client().new_recovery_code(&password.get_untracked()).await {
-                Ok(c) => { code.try_set(Some(c)); }
-                Err(e) => { error.try_set(Some(err_text(i, &e))); }
+            match app.client().new_recovery_code(&password.get_untracked(), &current.get_untracked()).await {
+                Ok(c) => {
+                    code.try_set(Some(c));
+                }
+                Err(e) => {
+                    error.try_set(Some(err_text(i, &e)));
+                }
             }
             busy.try_set(false);
         });
@@ -303,11 +313,12 @@ fn RecoveryCard() -> impl IntoView {
                         None => view! {
                             <form on:submit=submit.clone()>
                                 <p class="muted">{tr(K::ConfirmWithPassword)}</p>
+                                <Field label=K::RecoveryCode value=current ltr=true mono=true autocomplete="off" id="rc-current"/>
                                 <Field label=K::Password value=password kind="password" autocomplete="current-password" id="rc-pw"
                                     error=Signal::derive(move || error.get())/>
                                 <div class="actions">
                                     <button type="button" class="secondary" on:click=move |_| open.set(false)>{tr(K::Cancel)}</button>
-                                    <button type="submit" class="primary" disabled=move || busy.get() || password.get().is_empty()>{tr(K::Continue)}</button>
+                                    <button type="submit" class="primary" disabled=move || busy.get() || password.get().is_empty() || current.get().is_empty()>{tr(K::Continue)}</button>
                                 </div>
                             </form>
                         }.into_any(),
@@ -355,8 +366,12 @@ fn NewKeysCard() -> impl IntoView {
                     }
                     app.changed();
                 }
-                Err(crate::client::ClientError::BadCredentials) => { error.try_set(Some(i.t(K::ErrWrongPassword).into())); }
-                Err(e) => { error.try_set(Some(err_text(i, &e))); }
+                Err(crate::client::ClientError::BadCredentials) => {
+                    error.try_set(Some(i.t(K::ErrWrongPassword).into()));
+                }
+                Err(e) => {
+                    error.try_set(Some(err_text(i, &e)));
+                }
             }
             busy.try_set(false);
         });

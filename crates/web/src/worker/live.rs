@@ -111,7 +111,6 @@ fn retry(generation: u32) {
     });
 }
 
-
 fn mark_stale() {
     STATE.with(|st| st.borrow_mut().stale_log = true);
 }

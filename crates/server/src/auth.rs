@@ -695,7 +695,7 @@ pub async fn recovery_finish(State(state): State<AppState>, ip: ClientIp, header
     kept_unchanged(&prev, &req.record, &req.bundles)?;
     keep_only_devices(&mut tx, id, &req.bundles).await?;
     let mut log = state.log.lock(&mut tx).await?;
-    let index = crate::identities::log_successor(&mut tx, &mut log, id, &prev, &req.record, true).await?;
+    let index = crate::identities::log_successor(&mut tx, &mut log, id, &prev, &req.record, crate::identities::Signer::Recovery).await?;
     sqlx::query("UPDATE accounts SET opaque_file = $2, password_wrap_sealed = $3, recovery_bundle_sealed = $4 WHERE id = $1")
         .bind(id)
         .bind(&file)
@@ -787,7 +787,7 @@ pub async fn rotate(State(state): State<AppState>, Device(s): Device, ip: Client
     kept_unchanged(&prev, &req.record, &req.bundles)?;
     keep_only_devices(&mut tx, s.account_id, &req.bundles).await?;
     let mut log = state.log.lock(&mut tx).await?;
-    let index = crate::identities::log_successor(&mut tx, &mut log, s.account_id, &prev, &req.record, false).await?;
+    let index = crate::identities::log_successor(&mut tx, &mut log, s.account_id, &prev, &req.record, crate::identities::Signer::Either).await?;
     sqlx::query("UPDATE accounts SET password_wrap_sealed = $2, recovery_bundle_sealed = $3 WHERE id = $1")
         .bind(s.account_id)
         .bind(&req.password_wrap.0)

@@ -1,7 +1,7 @@
 use crate::app::use_app;
+use crate::client::SignedIn;
 use crate::i18n::{K, Lang, err_text, tr, use_i18n};
 use crate::ui::icons::{I, Icon};
-use crate::client::SignedIn;
 use crate::ui::{CodeBox, Field, Spinner};
 use leptos::prelude::*;
 use leptos_router::components::{A, Redirect};
@@ -251,7 +251,9 @@ pub fn SignUp() -> impl IntoView {
                             need_invite.try_set(true);
                             invite_err.try_set(Some(msg));
                         }
-                        _ => { pass_err.try_set(Some(msg)); }
+                        _ => {
+                            pass_err.try_set(Some(msg));
+                        }
                     }
                     busy.try_set(false);
                 }
@@ -329,15 +331,8 @@ pub fn RecoveryCodePanel(code: String, username: String, group: u8, on_done: Cal
     };
     let c2 = code.clone();
     let download = move |_| {
-        let body = format!(
-            "{}\n\n{}: {}\n{}: {}\n\n{}\n",
-            i.t(K::RecoveryFileHead),
-            i.t(K::Username),
-            username,
-            i.t(K::RecoveryCode),
-            c2,
-            i.t(K::RecoveryFileNote)
-        );
+        let body =
+            format!("{}\n\n{}: {}\n{}: {}\n\n{}\n", i.t(K::RecoveryFileHead), i.t(K::Username), username, i.t(K::RecoveryCode), c2, i.t(K::RecoveryFileNote));
         crate::pages::save_bytes(body.as_bytes(), "sealstone-recovery-code.txt", "text/plain;charset=utf-8");
     };
     let check = move |ev: leptos::ev::SubmitEvent| {

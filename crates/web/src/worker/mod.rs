@@ -10,11 +10,11 @@ use crate::protocol::{self as p, Cmd, Event, Reply, Request};
 use js_sys::{Array, Object, Reflect, Uint8Array};
 use sealstone_core::account::{DeviceState, RecoveryCode};
 use sealstone_core::client::{self as core, ClientConfig, Login, Pending, Session, Transport, TrustState};
-use unicode_normalization::UnicodeNormalization;
 use sealstone_core::note::{NoteVerifier, TrustPolicy};
 use sealstone_core::space::{NodeKind, Role, SpaceView};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use unicode_normalization::UnicodeNormalization;
 
 use transport::Fetch;
 use wasm_bindgen::JsCast;
@@ -212,15 +212,14 @@ fn space_summary(s: &Session, v: &SpaceView) -> p::Space {
 }
 
 fn item(s: &Session, v: &SpaceView, n: &sealstone_core::space::Node) -> p::Item {
-    let who = |k: &[u8; 32]| v.identity(k).map(|r| r.identity.username.clone()).or_else(|| s.username_of(k).map(String::from)).unwrap_or_else(|| hex::encode(&k[..4]));
+    let who = |k: &[u8; 32]| {
+        v.identity(k).map(|r| r.identity.username.clone()).or_else(|| s.username_of(k).map(String::from)).unwrap_or_else(|| hex::encode(&k[..4]))
+    };
     let (kind, modified, by) = match &n.kind {
         NodeKind::File(vs) => {
             let last = vs.last();
             (
-                p::ItemKind::File {
-                    size: last.map(|x| x.version.size).unwrap_or(0),
-                    mime: last.map(|x| x.version.mime.clone()).unwrap_or_default(),
-                },
+                p::ItemKind::File { size: last.map(|x| x.version.size).unwrap_or(0), mime: last.map(|x| x.version.mime.clone()).unwrap_or_default() },
                 last.map(|x| x.version.modified).unwrap_or(0),
                 last.map(|x| who(&x.author)).unwrap_or_else(|| who(&n.changed_by)),
             )
@@ -512,317 +511,371 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
             });
             Ok(Reply::Done)
         }
-        Cmd::Devices => with_session(async |s| {
-            let l = s.devices(t).await.map_err(map_err)?;
-            Ok(Reply::Devices(
-                l.devices
-                    .into_iter()
-                    .map(|d| p::Device { id: hex::encode(d.device_id), name: d.name, added: d.created_at, last_seen: d.last_seen, this_one: d.current })
-                    .collect(),
-            ))
-        })
-        .await,
-        Cmd::RemoveDevice { id, password } => with_session(async |s| {
-            let id = id16(&id)?;
-            if &id == s.device_id() {
-                return Err(p::ClientError::NotAllowed);
-            }
-            s.remove_devices(t, &password, &[id]).await.map_err(map_err)?;
-            Ok(Reply::Done)
-        })
-        .await,
-        Cmd::RotateKeys { password } => with_session(async |s| {
-            s.rotate_keys(t, &password, &[]).await.map_err(map_err)?;
-            Ok(Reply::Done)
-        })
-        .await,
-        Cmd::KeyChanges => with_session(async |s| {
-            Ok(Reply::KeyChanges(
-                s.key_changes()
-                    .iter()
-                    .map(|k| p::KeyChange {
-                        username: k.username.clone(),
-                        old_safety_number: k.old_safety_number.clone(),
-                        new_safety_number: k.new_safety_number.clone(),
-                        by_recovery: k.by_recovery,
-                    })
-                    .collect(),
-            ))
-        })
-        .await,
-        Cmd::ClearKeyChanges => with_session(async |s| {
-            s.clear_key_changes();
-            Ok(Reply::Done)
-        })
-        .await,
-        Cmd::DeviceRequests => with_session(async |s| {
-            let l = s.pending_devices(t).await.map_err(map_err)?;
-            Ok(Reply::DeviceRequests(
-                l.into_iter()
-                    .map(|r| p::DeviceRequest { id: hex::encode(r.request_id), name: r.name, asked: r.created_at, expires: r.expires_at })
-                    .collect(),
-            ))
-        })
-        .await,
-        Cmd::ApproveDevice { id, code } => with_session(async |s| {
-            let rid = id16(&id)?;
-            let reqs = s.pending_devices(t).await.map_err(map_err)?;
-            let req = reqs.iter().find(|r| r.request_id == rid).ok_or(p::ClientError::Refused {
-                code: "device_request_expired".into(),
-                message: "This request has expired. Ask again on the new device.".into(),
-            })?;
-            s.approve_device(t, req, &code).await.map_err(map_err)?;
-            Ok(Reply::Done)
-        })
-        .await,
-        Cmd::Sessions => with_session(async |s| {
-            let l = s.sessions(t).await.map_err(map_err)?;
-            Ok(Reply::Sessions(
-                l.sessions
-                    .into_iter()
-                    .map(|x| p::Session { id: hex::encode(x.id), label: x.user_agent, started: x.created_at, last_seen: x.last_seen, this_one: x.current })
-                    .collect(),
-            ))
-        })
-        .await,
-        Cmd::EndSession { id } => with_session(async |s| {
-            s.revoke_session(t, &id16(&id)?).await.map_err(map_err)?;
-            Ok(Reply::Done)
-        })
-        .await,
-        Cmd::NewRecoveryCode { password } => with_session(async |s| {
-            let c = s.new_recovery_code(t, &password).await.map_err(map_err)?;
-            let (code, group) = keep_code(c);
-            Ok(Reply::CodeToConfirm(code, group))
-        })
-        .await,
-        Cmd::ChangePassword { old, new } => with_session(async |s| {
-            s.change_password(t, &old, &new).await.map_err(map_err)?;
-            Ok(Reply::Done)
-        })
-        .await,
+        Cmd::Devices => {
+            with_session(async |s| {
+                let l = s.devices(t).await.map_err(map_err)?;
+                Ok(Reply::Devices(
+                    l.devices
+                        .into_iter()
+                        .map(|d| p::Device { id: hex::encode(d.device_id), name: d.name, added: d.created_at, last_seen: d.last_seen, this_one: d.current })
+                        .collect(),
+                ))
+            })
+            .await
+        }
+        Cmd::RemoveDevice { id, password } => {
+            with_session(async |s| {
+                let id = id16(&id)?;
+                if &id == s.device_id() {
+                    return Err(p::ClientError::NotAllowed);
+                }
+                s.remove_devices(t, &password, &[id]).await.map_err(map_err)?;
+                Ok(Reply::Done)
+            })
+            .await
+        }
+        Cmd::RotateKeys { password } => {
+            with_session(async |s| {
+                s.rotate_keys(t, &password, &[]).await.map_err(map_err)?;
+                Ok(Reply::Done)
+            })
+            .await
+        }
+        Cmd::KeyChanges => {
+            with_session(async |s| {
+                Ok(Reply::KeyChanges(
+                    s.key_changes()
+                        .iter()
+                        .map(|k| p::KeyChange {
+                            username: k.username.clone(),
+                            old_safety_number: k.old_safety_number.clone(),
+                            new_safety_number: k.new_safety_number.clone(),
+                            by_recovery: k.by_recovery,
+                        })
+                        .collect(),
+                ))
+            })
+            .await
+        }
+        Cmd::ClearKeyChanges => {
+            with_session(async |s| {
+                s.clear_key_changes();
+                Ok(Reply::Done)
+            })
+            .await
+        }
+        Cmd::DeviceRequests => {
+            with_session(async |s| {
+                let l = s.pending_devices(t).await.map_err(map_err)?;
+                Ok(Reply::DeviceRequests(
+                    l.into_iter()
+                        .map(|r| p::DeviceRequest { id: hex::encode(r.request_id), name: r.name, asked: r.created_at, expires: r.expires_at })
+                        .collect(),
+                ))
+            })
+            .await
+        }
+        Cmd::ApproveDevice { id, code } => {
+            with_session(async |s| {
+                let rid = id16(&id)?;
+                let reqs = s.pending_devices(t).await.map_err(map_err)?;
+                let req = reqs.iter().find(|r| r.request_id == rid).ok_or(p::ClientError::Refused {
+                    code: "device_request_expired".into(),
+                    message: "This request has expired. Ask again on the new device.".into(),
+                })?;
+                s.approve_device(t, req, &code).await.map_err(map_err)?;
+                Ok(Reply::Done)
+            })
+            .await
+        }
+        Cmd::Sessions => {
+            with_session(async |s| {
+                let l = s.sessions(t).await.map_err(map_err)?;
+                Ok(Reply::Sessions(
+                    l.sessions
+                        .into_iter()
+                        .map(|x| p::Session { id: hex::encode(x.id), label: x.user_agent, started: x.created_at, last_seen: x.last_seen, this_one: x.current })
+                        .collect(),
+                ))
+            })
+            .await
+        }
+        Cmd::EndSession { id } => {
+            with_session(async |s| {
+                s.revoke_session(t, &id16(&id)?).await.map_err(map_err)?;
+                Ok(Reply::Done)
+            })
+            .await
+        }
+        Cmd::NewRecoveryCode { password, current_code } => {
+            with_session(async |s| {
+                let c = s.new_recovery_code(t, &password, &current_code).await.map_err(map_err)?;
+                let (code, group) = keep_code(c);
+                Ok(Reply::CodeToConfirm(code, group))
+            })
+            .await
+        }
+        Cmd::ChangePassword { old, new } => {
+            with_session(async |s| {
+                s.change_password(t, &old, &new).await.map_err(map_err)?;
+                Ok(Reply::Done)
+            })
+            .await
+        }
         Cmd::CheckPassword { password, username } => {
             let score = zxcvbn::zxcvbn(&password, &[&username, "sealstone"]).score() as u8;
             Ok(Reply::Strength { score, ok: core::check_password(&password, &username).is_ok() })
         }
-        Cmd::FindPerson { username } => with_session(async |s| {
-            let u = username.trim().to_lowercase();
-            if sealstone_core::identity::check_username(&u).is_err() {
-                return Err(p::ClientError::UnknownPerson);
-            }
-            let r = s.lookup(t, &u).await.map_err(|e| match e {
-                core::ClientError::NotFound | core::ClientError::Server { status: 404, .. } => p::ClientError::UnknownPerson,
-                core::ClientError::Check(_) => p::ClientError::KeyNotProven,
-                e => map_err(e),
-            })?;
-            Ok(Reply::Person(p::Person { username: r.identity.username.clone(), safety_number: r.safety_number() }))
-        })
-        .await,
-        Cmd::Spaces => with_session(async |s| {
-            if let Err(e) = s.sync_all(t).await {
-                match e {
-                    core::ClientError::Check(_) => {} // the broken space is marked when opened
-                    e => return Err(map_err(e)),
+        Cmd::FindPerson { username } => {
+            with_session(async |s| {
+                let u = username.trim().to_lowercase();
+                if sealstone_core::identity::check_username(&u).is_err() {
+                    return Err(p::ClientError::UnknownPerson);
                 }
-            }
-            let mut v: Vec<p::Space> = s.spaces().filter(|v| v.access_ended_at.is_none()).map(|v| space_summary(s, v)).collect();
-            v.sort_by(|a, b| b.personal.cmp(&a.personal).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
-            Ok(Reply::Spaces(v))
-        })
-        .await,
-        Cmd::CreateSpace { name } => with_session(async |s| {
-            let id = s.create_space(t, &nfc(&name)).await.map_err(map_err)?;
-            let v = s.space(&id).ok_or(p::ClientError::Other("space".into()))?;
-            Ok(Reply::Space(space_summary(s, v)))
-        })
-        .await,
-        Cmd::List { space, folder } => with_session(async |s| {
-            let sid = id32(&space)?;
-            sync(t, s, &sid).await?;
-            let parent = opt16(&folder)?;
-            let v = s.space(&sid).ok_or(p::ClientError::NotAllowed)?;
-            let mut items: Vec<p::Item> = v.children(parent).filter(|n| !v.is_hidden(&n.id)).map(|n| item(s, v, n)).collect();
-            items.sort_by(|a, b| b.is_folder().cmp(&a.is_folder()).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
-            Ok(Reply::Items(items))
-        })
-        .await,
-        Cmd::Path { space, folder } => with_session(async |s| {
-            let sid = id32(&space)?;
-            let v = s.space(&sid).ok_or(p::ClientError::NotAllowed)?;
-            let mut out = vec![];
-            let mut cur = opt16(&folder)?;
-            let mut guard = 0;
-            while let Some(id) = cur {
-                let Some(n) = v.nodes.get(&id) else { break };
-                out.push(p::Crumb { id: Some(hex::encode(id)), name: n.name.clone() });
-                cur = n.parent;
-                guard += 1;
-                if guard > 256 {
-                    break;
+                let r = s.lookup(t, &u).await.map_err(|e| match e {
+                    core::ClientError::NotFound | core::ClientError::Server { status: 404, .. } => p::ClientError::UnknownPerson,
+                    core::ClientError::Check(_) => p::ClientError::KeyNotProven,
+                    e => map_err(e),
+                })?;
+                Ok(Reply::Person(p::Person { username: r.identity.username.clone(), safety_number: r.safety_number() }))
+            })
+            .await
+        }
+        Cmd::Spaces => {
+            with_session(async |s| {
+                if let Err(e) = s.sync_all(t).await {
+                    match e {
+                        core::ClientError::Check(_) => {} // the broken space is marked when opened
+                        e => return Err(map_err(e)),
+                    }
                 }
-            }
-            out.push(p::Crumb { id: None, name: if v.personal { "My files".into() } else { v.name.clone() } });
-            out.reverse();
-            Ok(Reply::Path(out))
-        })
-        .await,
-        Cmd::NewFolder { space, parent, name } => with_session(async |s| {
-            let sid = id32(&space)?;
-            let parent = opt16(&parent)?;
-            let name = nfc(&name);
-            if s.space(&sid).is_some_and(|v| v.children(parent).any(|n| !v.is_hidden(&n.id) && n.name == name)) {
-                return Err(p::ClientError::NameTaken);
-            }
-            let nid = s.new_folder(t, &sid, parent, &name).await.map_err(map_err)?;
-            let v = s.space(&sid).ok_or(p::ClientError::NotAllowed)?;
-            let n = v.nodes.get(&nid).ok_or(p::ClientError::Other("folder".into()))?;
-            Ok(Reply::Item(item(s, v, n)))
-        })
-        .await,
-        Cmd::Rename { space, node, name } => with_session(async |s| {
-            let sid = id32(&space)?;
-            let nid = id16(&node)?;
-            let name = nfc(&name);
-            if let Some(v) = s.space(&sid) {
-                let parent = v.nodes.get(&nid).and_then(|n| n.parent);
-                if v.children(parent).any(|n| n.id != nid && !v.is_hidden(&n.id) && n.name == name) {
+                let mut v: Vec<p::Space> = s.spaces().filter(|v| v.access_ended_at.is_none()).map(|v| space_summary(s, v)).collect();
+                v.sort_by(|a, b| b.personal.cmp(&a.personal).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+                Ok(Reply::Spaces(v))
+            })
+            .await
+        }
+        Cmd::CreateSpace { name } => {
+            with_session(async |s| {
+                let id = s.create_space(t, &nfc(&name)).await.map_err(map_err)?;
+                let v = s.space(&id).ok_or(p::ClientError::Other("space".into()))?;
+                Ok(Reply::Space(space_summary(s, v)))
+            })
+            .await
+        }
+        Cmd::List { space, folder } => {
+            with_session(async |s| {
+                let sid = id32(&space)?;
+                sync(t, s, &sid).await?;
+                let parent = opt16(&folder)?;
+                let v = s.space(&sid).ok_or(p::ClientError::NotAllowed)?;
+                let mut items: Vec<p::Item> = v.children(parent).filter(|n| !v.is_hidden(&n.id)).map(|n| item(s, v, n)).collect();
+                items.sort_by(|a, b| b.is_folder().cmp(&a.is_folder()).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+                Ok(Reply::Items(items))
+            })
+            .await
+        }
+        Cmd::Path { space, folder } => {
+            with_session(async |s| {
+                let sid = id32(&space)?;
+                let v = s.space(&sid).ok_or(p::ClientError::NotAllowed)?;
+                let mut out = vec![];
+                let mut cur = opt16(&folder)?;
+                let mut guard = 0;
+                while let Some(id) = cur {
+                    let Some(n) = v.nodes.get(&id) else { break };
+                    out.push(p::Crumb { id: Some(hex::encode(id)), name: n.name.clone() });
+                    cur = n.parent;
+                    guard += 1;
+                    if guard > 256 {
+                        break;
+                    }
+                }
+                out.push(p::Crumb { id: None, name: if v.personal { "My files".into() } else { v.name.clone() } });
+                out.reverse();
+                Ok(Reply::Path(out))
+            })
+            .await
+        }
+        Cmd::NewFolder { space, parent, name } => {
+            with_session(async |s| {
+                let sid = id32(&space)?;
+                let parent = opt16(&parent)?;
+                let name = nfc(&name);
+                if s.space(&sid).is_some_and(|v| v.children(parent).any(|n| !v.is_hidden(&n.id) && n.name == name)) {
                     return Err(p::ClientError::NameTaken);
                 }
-            }
-            s.rename(t, &sid, nid, &name).await.map_err(map_err)?;
-            Ok(Reply::Done)
-        })
-        .await,
-        Cmd::Move { space, node, folder } => with_session(async |s| {
-            let sid = id32(&space)?;
-            s.move_node(t, &sid, id16(&node)?, opt16(&folder)?).await.map_err(map_err)?;
-            Ok(Reply::Done)
-        })
-        .await,
-        Cmd::Trash { space, node } => with_session(async |s| {
-            let sid = id32(&space)?;
-            s.trash(t, &sid, id16(&node)?).await.map_err(map_err)?;
-            Ok(Reply::Done)
-        })
-        .await,
-        Cmd::Trashed { space } => with_session(async |s| {
-            let sid = id32(&space)?;
-            sync(t, s, &sid).await?;
-            let v = s.space(&sid).ok_or(p::ClientError::NotAllowed)?;
-            // Top-level trashed items: trashed, and nothing above them is.
-            let mut items: Vec<p::Item> = v
-                .nodes
-                .values()
-                .filter(|n| n.trashed && n.parent.is_none_or(|p| !v.is_hidden(&p)))
-                .map(|n| item(s, v, n))
-                .collect();
-            items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-            Ok(Reply::Items(items))
-        })
-        .await,
-        Cmd::Restore { space, node } => with_session(async |s| {
-            let sid = id32(&space)?;
-            let nid = id16(&node)?;
-            if let Some(v) = s.space(&sid) {
-                let Some(n) = v.nodes.get(&nid) else { return Err(p::ClientError::Other("not found".into())) };
-                // It goes back where it was, or to the top if that folder is gone.
-                let parent = n.parent.filter(|p| !v.is_hidden(p));
-                if v.children(parent).any(|o| o.id != nid && !v.is_hidden(&o.id) && o.name == n.name) {
-                    return Err(p::ClientError::NameTaken);
+                let nid = s.new_folder(t, &sid, parent, &name).await.map_err(map_err)?;
+                let v = s.space(&sid).ok_or(p::ClientError::NotAllowed)?;
+                let n = v.nodes.get(&nid).ok_or(p::ClientError::Other("folder".into()))?;
+                Ok(Reply::Item(item(s, v, n)))
+            })
+            .await
+        }
+        Cmd::Rename { space, node, name } => {
+            with_session(async |s| {
+                let sid = id32(&space)?;
+                let nid = id16(&node)?;
+                let name = nfc(&name);
+                if let Some(v) = s.space(&sid) {
+                    let parent = v.nodes.get(&nid).and_then(|n| n.parent);
+                    if v.children(parent).any(|n| n.id != nid && !v.is_hidden(&n.id) && n.name == name) {
+                        return Err(p::ClientError::NameTaken);
+                    }
                 }
-            }
-            s.restore(t, &sid, nid).await.map_err(map_err)?;
-            Ok(Reply::Done)
-        })
-        .await,
-        Cmd::Purge { space, node } => with_session(async |s| {
-            let sid = id32(&space)?;
-            s.purge(t, &sid, id16(&node)?).await.map_err(map_err)?;
-            Ok(Reply::Done)
-        })
-        .await,
-        Cmd::EnsureFolder { space, parent, name } => with_session(async |s| {
-            let sid = id32(&space)?;
-            let parent = opt16(&parent)?;
-            let name = nfc(&name);
-            sync(t, s, &sid).await?;
-            let v = s.space(&sid).ok_or(p::ClientError::NotAllowed)?;
-            if let Some(n) = v.children(parent).find(|n| !v.is_hidden(&n.id) && n.name == name) {
-                return match n.kind {
-                    NodeKind::Folder => Ok(Reply::Item(item(s, v, n))),
-                    _ => Err(p::ClientError::NameTaken),
-                };
-            }
-            let nid = s.new_folder(t, &sid, parent, &name).await.map_err(map_err)?;
-            let v = s.space(&sid).ok_or(p::ClientError::NotAllowed)?;
-            let n = v.nodes.get(&nid).ok_or(p::ClientError::Other("folder".into()))?;
-            Ok(Reply::Item(item(s, v, n)))
-        })
-        .await,
-        Cmd::Integrity { space } => with_session(async |s| {
-            let sid = id32(&space)?;
-            let broken = STATE.with(|st| st.borrow().broken.contains_key(&sid));
-            let total = s.config.trust.witnesses.len() as u32;
-            let st = s.space_status(&sid);
-            let v = s.space(&sid);
-            let refused = v
-                .map(|v| {
-                    v.problems
-                        .iter()
-                        .map(|pr| p::Refused {
-                            seq: pr.seq,
-                            author: v.identity(&pr.author).map(|r| r.identity.username.clone()).unwrap_or_else(|| hex::encode(&pr.author[..4])),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            Ok(Reply::Integrity(p::Integrity {
-                ok: !broken && st.is_some(),
-                witnesses_signed: st.as_ref().map(|x| x.witnesses.len() as u32).unwrap_or(0),
-                witnesses_total: total,
-                checked: st.as_ref().map(|x| x.witnessed_at).unwrap_or(0),
-                pending: st.as_ref().map(|x| x.pending).unwrap_or(0),
-                refused,
-            }))
-        })
-        .await,
-        Cmd::Members { space } => with_session(async |s| {
-            let sid = id32(&space)?;
-            let me = s.account.signing.public();
-            let v = s.space(&sid).ok_or(p::ClientError::NotAllowed)?;
-            let mut m: Vec<p::Member> = v
-                .members
-                .iter()
-                .map(|(id, r)| p::Member {
-                    username: id.username.clone(),
-                    safety_number: sealstone_core::identity::safety_number(id),
-                    role: role(*r),
-                    you: id.sign_pk == me,
-                })
-                .collect();
-            m.sort_by(|a, b| b.you.cmp(&a.you).then(a.username.cmp(&b.username)));
-            Ok(Reply::Members(m))
-        })
-        .await,
-        Cmd::AddMember { space, username, role: r } => with_session(async |s| {
-            let sid = id32(&space)?;
-            s.share(t, &sid, &username, core_role(r)).await.map_err(|e| match e {
-                core::ClientError::NotFound | core::ClientError::Server { status: 404, .. } => p::ClientError::UnknownPerson,
-                e => map_err(e),
-            })?;
-            Ok(Reply::Done)
-        })
-        .await,
-        Cmd::ChangeRole { space, username, role: r } => with_session(async |s| {
-            s.set_role(t, &id32(&space)?, &username, core_role(r)).await.map_err(map_err)?;
-            Ok(Reply::Done)
-        })
-        .await,
-        Cmd::RemoveMember { space, username } => with_session(async |s| {
-            s.remove_member(t, &id32(&space)?, &username).await.map_err(map_err)?;
-            Ok(Reply::Done)
-        })
-        .await,
+                s.rename(t, &sid, nid, &name).await.map_err(map_err)?;
+                Ok(Reply::Done)
+            })
+            .await
+        }
+        Cmd::Move { space, node, folder } => {
+            with_session(async |s| {
+                let sid = id32(&space)?;
+                s.move_node(t, &sid, id16(&node)?, opt16(&folder)?).await.map_err(map_err)?;
+                Ok(Reply::Done)
+            })
+            .await
+        }
+        Cmd::Trash { space, node } => {
+            with_session(async |s| {
+                let sid = id32(&space)?;
+                s.trash(t, &sid, id16(&node)?).await.map_err(map_err)?;
+                Ok(Reply::Done)
+            })
+            .await
+        }
+        Cmd::Trashed { space } => {
+            with_session(async |s| {
+                let sid = id32(&space)?;
+                sync(t, s, &sid).await?;
+                let v = s.space(&sid).ok_or(p::ClientError::NotAllowed)?;
+                // Top-level trashed items: trashed, and nothing above them is.
+                let mut items: Vec<p::Item> =
+                    v.nodes.values().filter(|n| n.trashed && n.parent.is_none_or(|p| !v.is_hidden(&p))).map(|n| item(s, v, n)).collect();
+                items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+                Ok(Reply::Items(items))
+            })
+            .await
+        }
+        Cmd::Restore { space, node } => {
+            with_session(async |s| {
+                let sid = id32(&space)?;
+                let nid = id16(&node)?;
+                if let Some(v) = s.space(&sid) {
+                    let Some(n) = v.nodes.get(&nid) else { return Err(p::ClientError::Other("not found".into())) };
+                    // It goes back where it was, or to the top if that folder is gone.
+                    let parent = n.parent.filter(|p| !v.is_hidden(p));
+                    if v.children(parent).any(|o| o.id != nid && !v.is_hidden(&o.id) && o.name == n.name) {
+                        return Err(p::ClientError::NameTaken);
+                    }
+                }
+                s.restore(t, &sid, nid).await.map_err(map_err)?;
+                Ok(Reply::Done)
+            })
+            .await
+        }
+        Cmd::Purge { space, node } => {
+            with_session(async |s| {
+                let sid = id32(&space)?;
+                s.purge(t, &sid, id16(&node)?).await.map_err(map_err)?;
+                Ok(Reply::Done)
+            })
+            .await
+        }
+        Cmd::EnsureFolder { space, parent, name } => {
+            with_session(async |s| {
+                let sid = id32(&space)?;
+                let parent = opt16(&parent)?;
+                let name = nfc(&name);
+                sync(t, s, &sid).await?;
+                let v = s.space(&sid).ok_or(p::ClientError::NotAllowed)?;
+                if let Some(n) = v.children(parent).find(|n| !v.is_hidden(&n.id) && n.name == name) {
+                    return match n.kind {
+                        NodeKind::Folder => Ok(Reply::Item(item(s, v, n))),
+                        _ => Err(p::ClientError::NameTaken),
+                    };
+                }
+                let nid = s.new_folder(t, &sid, parent, &name).await.map_err(map_err)?;
+                let v = s.space(&sid).ok_or(p::ClientError::NotAllowed)?;
+                let n = v.nodes.get(&nid).ok_or(p::ClientError::Other("folder".into()))?;
+                Ok(Reply::Item(item(s, v, n)))
+            })
+            .await
+        }
+        Cmd::Integrity { space } => {
+            with_session(async |s| {
+                let sid = id32(&space)?;
+                let broken = STATE.with(|st| st.borrow().broken.contains_key(&sid));
+                let total = s.config.trust.witnesses.len() as u32;
+                let st = s.space_status(&sid);
+                let v = s.space(&sid);
+                let refused = v
+                    .map(|v| {
+                        v.problems
+                            .iter()
+                            .map(|pr| p::Refused {
+                                seq: pr.seq,
+                                author: v.identity(&pr.author).map(|r| r.identity.username.clone()).unwrap_or_else(|| hex::encode(&pr.author[..4])),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Ok(Reply::Integrity(p::Integrity {
+                    ok: !broken && st.is_some(),
+                    witnesses_signed: st.as_ref().map(|x| x.witnesses.len() as u32).unwrap_or(0),
+                    witnesses_total: total,
+                    checked: st.as_ref().map(|x| x.witnessed_at).unwrap_or(0),
+                    pending: st.as_ref().map(|x| x.pending).unwrap_or(0),
+                    refused,
+                }))
+            })
+            .await
+        }
+        Cmd::Members { space } => {
+            with_session(async |s| {
+                let sid = id32(&space)?;
+                let me = s.account.signing.public();
+                let v = s.space(&sid).ok_or(p::ClientError::NotAllowed)?;
+                let mut m: Vec<p::Member> = v
+                    .members
+                    .iter()
+                    .map(|(id, r)| p::Member {
+                        username: id.username.clone(),
+                        safety_number: sealstone_core::identity::safety_number(id),
+                        role: role(*r),
+                        you: id.sign_pk == me,
+                    })
+                    .collect();
+                m.sort_by(|a, b| b.you.cmp(&a.you).then(a.username.cmp(&b.username)));
+                Ok(Reply::Members(m))
+            })
+            .await
+        }
+        Cmd::AddMember { space, username, role: r } => {
+            with_session(async |s| {
+                let sid = id32(&space)?;
+                s.share(t, &sid, &username, core_role(r)).await.map_err(|e| match e {
+                    core::ClientError::NotFound | core::ClientError::Server { status: 404, .. } => p::ClientError::UnknownPerson,
+                    e => map_err(e),
+                })?;
+                Ok(Reply::Done)
+            })
+            .await
+        }
+        Cmd::ChangeRole { space, username, role: r } => {
+            with_session(async |s| {
+                s.set_role(t, &id32(&space)?, &username, core_role(r)).await.map_err(map_err)?;
+                Ok(Reply::Done)
+            })
+            .await
+        }
+        Cmd::RemoveMember { space, username } => {
+            with_session(async |s| {
+                s.remove_member(t, &id32(&space)?, &username).await.map_err(map_err)?;
+                Ok(Reply::Done)
+            })
+            .await
+        }
         Cmd::Download { .. } | Cmd::Upload { .. } => Err(p::ClientError::Other("routed elsewhere".into())),
     }
 }
@@ -853,9 +906,8 @@ async fn upload(t: &Fetch, id: u32, space: &str, parent: Option<String>, name: &
         let parent = opt16(&parent)?;
         sync(t, s, &sid).await?;
         // Same name in the same folder: a new version of that file.
-        let existing = s.space(&sid).and_then(|v| {
-            v.children(parent).find(|n| !v.is_hidden(&n.id) && n.name == name && matches!(n.kind, NodeKind::File(_))).map(|n| n.id)
-        });
+        let existing =
+            s.space(&sid).and_then(|v| v.children(parent).find(|n| !v.is_hidden(&n.id) && n.name == name && matches!(n.kind, NodeKind::File(_))).map(|n| n.id));
         if s.space(&sid).is_some_and(|v| v.children(parent).any(|n| !v.is_hidden(&n.id) && n.name == name && !matches!(n.kind, NodeKind::File(_)))) {
             return Err(p::ClientError::NameTaken);
         }
