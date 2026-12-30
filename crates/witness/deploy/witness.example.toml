@@ -1,0 +1,28 @@
+# Sealstone witness configuration. See crates/witness/README.md.
+
+# Your witness's name: a URL-like string you control. It appears in every
+# cosignature; it doesn't have to be reachable.
+name = "witness.example.org/sealstone"
+
+# Created by `sealstone-witness keygen`. Mode 0600, owned by the service user.
+key_file = "/var/lib/sealstone-witness/ed25519.key"
+mldsa_key_file = "/var/lib/sealstone-witness/mldsa44.key"
+
+# Created once by `sealstone-witness init`. Never restore it from a backup.
+database = "/var/lib/sealstone-witness/state.db"
+
+# Listen on localhost and put TLS (Caddy, nginx) in front of it.
+listen = "127.0.0.1:7380"
+# prefix = "/witness"
+
+# One block per log you witness. Get the origin and key from the log's
+# operator over a channel you trust (not from the log's own website alone).
+[[log]]
+origin = "drive.example.com/sealstone-log"
+keys = ["drive.example.com/sealstone-log+12345678+AQ..."]
+# Auditing mode (recommended for Sealstone logs; devices require auditing
+# witnesses): check every entry against Sealstone's rules before cosigning.
+audit_url = "https://drive.example.com/api/v1/log/leaves"
+# Given by the server operator (one of SEALSTONE_AUDITOR_TOKENS). With a
+# token in it, this file must be mode 0600.
+audit_token = "replace-with-the-token-from-the-server-operator"

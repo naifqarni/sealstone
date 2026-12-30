@@ -55,10 +55,7 @@ pub trait NodeStore {
     async fn put_nodes(&mut self, nodes: &[(NodeId, Hash)]) -> Result<(), Error>;
 }
 
-async fn fetch<S: NodeStore>(
-    store: &mut S,
-    ids: Vec<NodeId>,
-) -> Result<BTreeMap<NodeId, Hash>, Error> {
+async fn fetch<S: NodeStore>(store: &mut S, ids: Vec<NodeId>) -> Result<BTreeMap<NodeId, Hash>, Error> {
     let mut ids = ids;
     ids.sort();
     ids.dedup();
@@ -67,10 +64,7 @@ async fn fetch<S: NodeStore>(
     }
     let hashes = store.get_nodes(&ids).await?;
     if hashes.len() != ids.len() {
-        return Err(Error::StorageMismatch {
-            want: ids.len(),
-            got: hashes.len(),
-        });
+        return Err(Error::StorageMismatch { want: ids.len(), got: hashes.len() });
     }
     Ok(ids.into_iter().zip(hashes).collect())
 }
@@ -94,11 +88,7 @@ pub async fn root<S: NodeStore>(store: &mut S, size: u64) -> Result<Hash, Error>
 /// Appends leaves (by leaf hash) to a tree of `old_size` leaves. Returns
 /// the new size and root. The caller stores both in its head record in the
 /// same transaction.
-pub async fn append<S: NodeStore>(
-    store: &mut S,
-    old_size: u64,
-    leaf_hashes: &[Hash],
-) -> Result<(u64, Hash), Error> {
+pub async fn append<S: NodeStore>(store: &mut S, old_size: u64, leaf_hashes: &[Hash]) -> Result<(u64, Hash), Error> {
     let count = leaf_hashes.len() as u64;
     let plan = tree::append_plan(old_size, count)?;
     let new_size = old_size + count;
@@ -108,14 +98,8 @@ pub async fn append<S: NodeStore>(
         let h = if id.level == 0 {
             leaf_hashes[(id.index - old_size) as usize]
         } else {
-            let l = NodeId {
-                level: id.level - 1,
-                index: 2 * id.index,
-            };
-            let r = NodeId {
-                level: id.level - 1,
-                index: 2 * id.index + 1,
-            };
+            let l = NodeId { level: id.level - 1, index: 2 * id.index };
+            let r = NodeId { level: id.level - 1, index: 2 * id.index + 1 };
             let lh = *known.get(&l).ok_or(Error::MissingNode(l))?;
             let rh = *known.get(&r).ok_or(Error::MissingNode(r))?;
             merkle::node_hash(&lh, &rh)
@@ -128,49 +112,28 @@ pub async fn append<S: NodeStore>(
     }
     // The new root only needs complete nodes at the new size; most were
     // just created, the rest are fetched.
-    let need: Vec<NodeId> = tree::root_nodes(new_size)
-        .into_iter()
-        .filter(|id| !known.contains_key(id))
-        .collect();
+    let need: Vec<NodeId> = tree::root_nodes(new_size).into_iter().filter(|id| !known.contains_key(id)).collect();
     known.extend(fetch(store, need).await?);
-    let root = if new_size == 0 {
-        merkle::root(&[])
-    } else {
-        tree::range_hash(0, new_size, &lookup(&known))?
-    };
+    let root = if new_size == 0 { merkle::root(&[]) } else { tree::range_hash(0, new_size, &lookup(&known))? };
     Ok((new_size, root))
 }
 
-async fn proof_from_ranges<S: NodeStore>(
-    store: &mut S,
-    ranges: Vec<(u64, u64)>,
-) -> Result<Vec<Hash>, Error> {
+async fn proof_from_ranges<S: NodeStore>(store: &mut S, ranges: Vec<(u64, u64)>) -> Result<Vec<Hash>, Error> {
     let mut ids = Vec::new();
     for &(a, b) in &ranges {
         tree::range_nodes(a, b, &mut ids);
     }
     let m = fetch(store, ids).await?;
-    ranges
-        .into_iter()
-        .map(|(a, b)| tree::range_hash(a, b, &lookup(&m)))
-        .collect()
+    ranges.into_iter().map(|(a, b)| tree::range_hash(a, b, &lookup(&m))).collect()
 }
 
 /// RFC 9162 inclusion proof for leaf `index` in the tree of `size` leaves.
-pub async fn inclusion_proof<S: NodeStore>(
-    store: &mut S,
-    index: u64,
-    size: u64,
-) -> Result<Vec<Hash>, Error> {
+pub async fn inclusion_proof<S: NodeStore>(store: &mut S, index: u64, size: u64) -> Result<Vec<Hash>, Error> {
     proof_from_ranges(store, tree::inclusion_ranges(index, size)?).await
 }
 
 /// RFC 9162 consistency proof from `old` to `new` leaves.
-pub async fn consistency_proof<S: NodeStore>(
-    store: &mut S,
-    old: u64,
-    new: u64,
-) -> Result<Vec<Hash>, Error> {
+pub async fn consistency_proof<S: NodeStore>(store: &mut S, old: u64, new: u64) -> Result<Vec<Hash>, Error> {
     proof_from_ranges(store, tree::consistency_ranges(old, new)?).await
 }
 

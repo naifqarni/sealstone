@@ -30,6 +30,7 @@ import (
 var (
 	witnessURL  = flag.String("witness", "http://127.0.0.1:7380", "witness submission prefix")
 	witnessVkey = flag.String("witness-vkey", "", "witness cosignature vkey")
+	witnessPQ   = flag.String("witness-pq-vkey", "", "witness ML-DSA-44 cosignature vkey (optional; then both are required)")
 	origin      = flag.String("origin", "interop.sealstone.test/go-log", "log origin")
 	seedHex     = flag.String("seed", "", "hex Ed25519 seed for the log key")
 	printVkey   = flag.Bool("print-vkey", false, "print the log vkey and exit")
@@ -124,7 +125,15 @@ func post(b []byte) (int, string, string) {
 	return resp.StatusCode, resp.Header.Get("Content-Type"), string(out)
 }
 
-var cosigner *torchwood.CosignatureVerifier
+var cosigner, pqCosigner *torchwood.CosignatureVerifier
+
+func witnessPolicy() torchwood.Policy {
+	ps := []torchwood.Policy{torchwood.OriginPolicy(*origin), torchwood.SingleVerifierPolicy(logVerifier), torchwood.SingleVerifierPolicy(cosigner)}
+	if pqCosigner != nil {
+		ps = append(ps, torchwood.SingleVerifierPolicy(pqCosigner))
+	}
+	return torchwood.ThresholdPolicy(len(ps), ps...)
+}
 var logVerifier note.Verifier
 
 // expectCosigned checks the response verifies with torchwood under a
@@ -134,7 +143,7 @@ func expectCosigned(what string, cp []byte, code int, resp string) {
 		log.Fatalf("FAIL %s: status %d: %s", what, code, resp)
 	}
 	full := append(append([]byte{}, cp...), resp...)
-	policy := torchwood.ThresholdPolicy(3, torchwood.OriginPolicy(*origin), torchwood.SingleVerifierPolicy(logVerifier), torchwood.SingleVerifierPolicy(cosigner))
+	policy := witnessPolicy()
 	c, _, err := torchwood.VerifyCheckpoint(full, policy)
 	if err != nil {
 		log.Fatalf("FAIL %s: torchwood rejects the cosigned checkpoint: %v", what, err)
@@ -176,6 +185,13 @@ func main() {
 	cosigner, err = torchwood.NewCosignatureVerifier(*witnessVkey)
 	if err != nil {
 		log.Fatal(err)
+	}
+	if *witnessPQ != "" {
+		pqCosigner, err = torchwood.NewCosignatureVerifier(*witnessPQ)
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println("requiring both Ed25519 and ML-DSA-44 cosignatures")
 	}
 
 	t := &tree{hashes: memHashes{}}
@@ -269,7 +285,7 @@ func main() {
 		log.Fatal(err)
 	}
 	mb, _ := io.ReadAll(r.Body)
-	policy := torchwood.ThresholdPolicy(3, torchwood.OriginPolicy(*origin), torchwood.SingleVerifierPolicy(logVerifier), torchwood.SingleVerifierPolicy(cosigner))
+	policy := witnessPolicy()
 	if c, _, err := torchwood.VerifyCheckpoint(mb, policy); err != nil || c.N != 1100 {
 		log.Fatalf("FAIL monitoring endpoint: %v %s", err, mb)
 	}

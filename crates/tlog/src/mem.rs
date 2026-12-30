@@ -28,9 +28,7 @@ impl MemStore {
 impl NodeStore for MemStore {
     async fn get_nodes(&mut self, ids: &[NodeId]) -> Result<Vec<Hash>, Error> {
         self.reads += ids.len();
-        ids.iter()
-            .map(|id| self.nodes.get(id).copied().ok_or(Error::MissingNode(*id)))
-            .collect()
+        ids.iter().map(|id| self.nodes.get(id).copied().ok_or(Error::MissingNode(*id))).collect()
     }
     async fn put_nodes(&mut self, nodes: &[(NodeId, Hash)]) -> Result<(), Error> {
         for (id, h) in nodes {
@@ -38,9 +36,7 @@ impl NodeStore for MemStore {
             // value would mean two different histories.
             if let Some(old) = self.nodes.insert(*id, *h) {
                 if old != *h {
-                    return Err(Error::Storage(format!(
-                        "node {id:?} rewritten with a different hash"
-                    )));
+                    return Err(Error::Storage(format!("node {id:?} rewritten with a different hash")));
                 }
             }
         }

@@ -36,7 +36,8 @@ run() {
 }
 
 LOG_VKEY="$(run /usr/local/bin/sealstone-server log-key --key-dir /data/keys --log-origin "$LOG_ORIGIN")"
-WITNESS_VKEY="$(run /usr/local/bin/sealstone-witness keygen --name "$WITNESS_NAME" --key /witness/witness.key)"
+# Ed25519 and ML-DSA-44 (post-quantum) cosigning keys; one vkey per line.
+WITNESS_VKEY="$(run /usr/local/bin/sealstone-witness keygen --name "$WITNESS_NAME" --key /witness/witness.key --mldsa-key /witness/witness-mldsa.key | tr '\n' ' ' | sed 's/ *$//')"
 
 # Lets the bundled witness read the log's leaves to audit them (SEAL-30).
 AUDITOR_TOKEN="$(openssl rand -hex 32)"
@@ -44,6 +45,7 @@ AUDITOR_TOKEN="$(openssl rand -hex 32)"
 cat > data/witness/witness.toml <<EOF
 name = "$WITNESS_NAME"
 key_file = "/witness/witness.key"
+mldsa_key_file = "/witness/witness-mldsa.key"
 database = "/witness/witness.db"
 listen = "0.0.0.0:7380"
 

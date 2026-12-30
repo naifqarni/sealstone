@@ -75,7 +75,23 @@ pub struct LeafQuery {
 /// Leaves carry usernames, so reading them needs a device session or an
 /// auditor's bearer token (SEAL-30). Checkpoints and consistency proofs
 /// stay public.
-pub struct LeafReader;
+/// `auditor`: an auditing witness, which must see the leaves of a
+/// checkpoint before it cosigns, so it may read up to the log's head.
+/// Devices read only within the served (witnessed) tree.
+pub struct LeafReader {
+    auditor: bool,
+}
+
+impl LeafReader {
+    async fn bound(&self, conn: &mut sqlx::PgConnection) -> ApiResult<u64> {
+        if self.auditor {
+            let (size,): (i64,) = sqlx::query_as("SELECT size FROM tlog_head WHERE id = 1").fetch_one(&mut *conn).await?;
+            Ok(size as u64)
+        } else {
+            tree_size(conn).await
+        }
+    }
+}
 
 impl axum::extract::FromRequestParts<AppState> for LeafReader {
     type Rejection = ApiError;
@@ -87,17 +103,17 @@ impl axum::extract::FromRequestParts<AppState> for LeafReader {
             for k in state.cfg.auditor_tokens.iter().map(|k| k.trim()).filter(|k| k.len() >= 32) {
                 ok |= subtle::ConstantTimeEq::ct_eq(&sha2::Sha256::digest(k.as_bytes())[..], &t[..]);
             }
-            return if bool::from(ok) { Ok(LeafReader) } else { Err(ApiError::Unauthorized) };
+            return if bool::from(ok) { Ok(LeafReader { auditor: true }) } else { Err(ApiError::Unauthorized) };
         }
-        Device::from_request_parts(parts, state).await.map(|_| LeafReader)
+        Device::from_request_parts(parts, state).await.map(|_| LeafReader { auditor: false })
     }
 }
 
 /// GET /log/leaf?index=: one leaf's bytes (devices fetch each checkpoint's
 /// last leaf, its MapRoot).
-pub async fn leaf(State(state): State<AppState>, _r: LeafReader, Query(q): Query<LeafQuery>) -> ApiResult<Pc<api::LeafBytes>> {
+pub async fn leaf(State(state): State<AppState>, r: LeafReader, Query(q): Query<LeafQuery>) -> ApiResult<Pc<api::LeafBytes>> {
     let mut conn = state.db.acquire().await?;
-    if q.index >= tree_size(&mut conn).await? {
+    if q.index >= r.bound(&mut conn).await? {
         return Err(ApiError::NotFound);
     }
     let (b,): (Vec<u8>,) = sqlx::query_as("SELECT leaf FROM tlog_leaves WHERE idx = $1").bind(q.index as i64).fetch_one(&mut *conn).await?;
@@ -113,9 +129,9 @@ pub struct LeavesQuery {
 }
 
 /// GET /log/leaves?start=&end= (at most 1000), within the served tree.
-pub async fn leaves(State(state): State<AppState>, _r: LeafReader, Query(q): Query<LeavesQuery>) -> ApiResult<Pc<api::LeafBatch>> {
+pub async fn leaves(State(state): State<AppState>, r: LeafReader, Query(q): Query<LeavesQuery>) -> ApiResult<Pc<api::LeafBatch>> {
     let mut conn = state.db.acquire().await?;
-    let size = tree_size(&mut conn).await?;
+    let size = r.bound(&mut conn).await?;
     if q.end < q.start || q.end - q.start > MAX_LEAVES_PER_REQUEST || q.end > size {
         return Err(ApiError::BadRequest("range out of bounds"));
     }

@@ -8,10 +8,7 @@ fn leaves(n: u64) -> Vec<Hash> {
 }
 
 fn block_on<F: std::future::Future>(f: F) -> F::Output {
-    tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap()
-        .block_on(f)
+    tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(f)
 }
 
 #[test]
@@ -25,9 +22,7 @@ fn incremental_appends_match_core_and_verify() {
         let mut batch = 1usize;
         while (size as usize) < all.len() {
             let end = (size as usize + batch).min(all.len());
-            let (n, r) = append(&mut s, size, &all[size as usize..end])
-                .await
-                .unwrap();
+            let (n, r) = append(&mut s, size, &all[size as usize..end]).await.unwrap();
             assert_eq!(n as usize, end);
             assert_eq!(r, merkle::root(&all[..end]));
             for k in size + 1..=n {
@@ -77,14 +72,8 @@ fn errors_not_panics() {
         assert!(matches!(root(&mut s, 3).await, Err(Error::MissingNode(_))));
         assert!(inclusion_proof(&mut s, 3, 3).await.is_err());
         assert!(consistency_proof(&mut s, 4, 3).await.is_err());
-        assert!(
-            append(&mut s, 5, &leaves(1)).await.is_err(),
-            "append past a gap must fail"
-        );
-        assert_eq!(
-            append(&mut s, 0, &[]).await.unwrap(),
-            (0, merkle::root(&[]))
-        );
+        assert!(append(&mut s, 5, &leaves(1)).await.is_err(), "append past a gap must fail");
+        assert_eq!(append(&mut s, 0, &[]).await.unwrap(), (0, merkle::root(&[])));
     });
 }
 

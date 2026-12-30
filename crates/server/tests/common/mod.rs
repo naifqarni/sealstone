@@ -42,12 +42,24 @@ async fn fresh_database() -> (String, String) {
     (name, url)
 }
 
-async fn start_witness(name: &str, log_key: &NoteVerifier, dir: &std::path::Path) -> (NoteVerifier, String, tokio::task::JoinHandle<()>) {
-    use sealstone_witness::{LogConfig, Witness, server, store::SqliteStore};
+/// A real witness. With `audit` (the server's leaves URL) it audits: it
+/// replays every leaf under the map rules before cosigning, and has an
+/// ML-DSA-44 key as well.
+async fn start_witness(
+    name: &str,
+    log_key: &NoteVerifier,
+    dir: &std::path::Path,
+    audit: Option<String>,
+) -> (Vec<NoteVerifier>, String, tokio::task::JoinHandle<()>) {
+    use sealstone_witness::{LogConfig, Witness, audit::HttpLeafSource, server, store::SqliteStore};
     let key = SigningKey::generate();
     let store = SqliteStore::create(&dir.join(format!("{name}.db"))).unwrap();
-    let w = Arc::new(Witness::new(name, key, vec![LogConfig { origin: ORIGIN_LOG.into(), keys: vec![log_key.clone()] }], store).unwrap());
-    let v = w.verifier();
+    let source = audit.map(|u| {
+        Arc::new(HttpLeafSource::new(&u, Some(zeroize::Zeroizing::new(AUDITOR_TOKEN.to_string()))).unwrap()) as Arc<dyn sealstone_witness::audit::LeafSource>
+    });
+    let pq = source.as_ref().map(|_| sealstone_core::crypto::MlDsa44Key::generate());
+    let w = Arc::new(Witness::new(name, key, pq, vec![LogConfig { origin: ORIGIN_LOG.into(), keys: vec![log_key.clone()], audit: source }], store).unwrap());
+    let v = w.verifiers();
     let app = server::router(w, "");
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
@@ -83,6 +95,8 @@ impl TestServer {
     }
 
     pub async fn start_with(o: Opts) -> TestServer {
+        // RUST_LOG=... shows server and witness logs when debugging a test.
+        let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_test_writer().try_init();
         let (db_name, db_url) = fresh_database().await;
         let keys = tempfile::tempdir().unwrap();
         let blobs = tempfile::tempdir().unwrap();
@@ -97,9 +111,11 @@ impl TestServer {
         let mut wverifiers = Vec::new();
         let mut handles = Vec::new();
         for i in 0..o.witnesses {
-            let (v, url, h) = start_witness(&format!("w{i}.test"), &log_key, wdir.path()).await;
-            wspecs.push(format!("{}={}", v.to_vkey(), url));
-            wverifiers.push(v);
+            let audit = (i == 0).then(|| format!("{base}/api/v1/log/leaves"));
+            let (vs, url, h) = start_witness(&format!("w{i}.test"), &log_key, wdir.path(), audit).await;
+            let keys: Vec<String> = vs.iter().map(|v| v.to_vkey()).collect();
+            wspecs.push(format!("{}={}", keys.join(" "), url));
+            wverifiers.extend(vs);
             handles.push(h);
         }
 

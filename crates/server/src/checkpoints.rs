@@ -18,15 +18,31 @@ use crate::events::{self, Event};
 use crate::state::AppState;
 use crate::tlog::PgNodes;
 
+/// Each spec is `vkey[ vkey...]=URL`: a witness's cosignature keys (its
+/// Ed25519 key and, recommended, its ML-DSA-44 key; same name), then its
+/// tlog-witness URL. Base64 keys may end in `=`, so the URL is found by its
+/// scheme.
 pub fn parse_witnesses(specs: &[String]) -> anyhow::Result<Vec<WitnessConfig>> {
     let mut out: Vec<WitnessConfig> = Vec::new();
     for spec in specs.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        let (vkey, url) = spec.split_once('=').ok_or_else(|| anyhow::anyhow!("witness {spec:?}: expected vkey=URL"))?;
-        let verifier = NoteVerifier::from_vkey(vkey).map_err(|e| anyhow::anyhow!("witness vkey {vkey:?}: {e}"))?;
-        if verifier.kind != VerifierKind::Cosignature {
-            anyhow::bail!("witness {:?} must have a cosignature/v1 key", verifier.name);
+        let at = spec.rfind("=http").ok_or_else(|| anyhow::anyhow!("witness {spec:?}: expected vkey=URL"))?;
+        let (keys, url) = (&spec[..at], &spec[at + 1..]);
+        let mut verifiers = Vec::new();
+        for vkey in keys.split_whitespace() {
+            let v = NoteVerifier::from_vkey(vkey).map_err(|e| anyhow::anyhow!("witness vkey {vkey:?}: {e}"))?;
+            if !matches!(v.kind, VerifierKind::Cosignature | VerifierKind::MlDsa44Cosignature) {
+                anyhow::bail!("witness {:?} must have cosignature keys", v.name);
+            }
+            verifiers.push(v);
         }
-        out.push(WitnessConfig { verifier, url: url.trim_end_matches('/').to_string() });
+        let name = verifiers.first().map(|v| v.name.clone()).ok_or_else(|| anyhow::anyhow!("witness {spec:?}: no key"))?;
+        if verifiers.iter().any(|v| v.name != name) || !verifiers.iter().any(|v| v.kind == VerifierKind::Cosignature) {
+            anyhow::bail!("witness {name:?}: its keys must share one name and include an Ed25519 cosignature key");
+        }
+        if out.iter().any(|w| w.name == name) {
+            anyhow::bail!("witness {name:?} listed twice");
+        }
+        out.push(WitnessConfig { name, verifiers, url: url.trim_end_matches('/').to_string() });
     }
     Ok(out)
 }
@@ -36,7 +52,7 @@ pub fn trust_policy(state: &AppState, witnesses: &[WitnessConfig]) -> anyhow::Re
     TrustPolicy::new(
         &state.cfg.log_origin,
         state.keys.log_verifier.clone(),
-        witnesses.iter().map(|w| w.verifier.clone()).collect(),
+        witnesses.iter().flat_map(|w| w.verifiers.iter().cloned()).collect(),
         state.cfg.witness_quorum,
         state.cfg.witness_max_age_secs,
     )
@@ -67,12 +83,12 @@ pub fn trust_policy_file(
     }
     // Same checks devices run.
     let auditors = clean(auditors);
-    TrustPolicy::new(origin, log.clone(), witnesses.iter().map(|w| w.verifier.clone()).collect(), quorum, max_age)
+    TrustPolicy::new(origin, log.clone(), witnesses.iter().flat_map(|w| w.verifiers.iter().cloned()).collect(), quorum, max_age)
         .and_then(|p| p.with_auditors(auditors.clone(), audit_quorum))
         .map_err(|e| anyhow::anyhow!("trust policy: {e}"))?;
     let mut out = format!("origin {origin}\nlog {}\n", log.to_vkey());
-    for w in &witnesses {
-        out.push_str(&format!("witness {}\n", w.verifier.to_vkey()));
+    for v in witnesses.iter().flat_map(|w| &w.verifiers) {
+        out.push_str(&format!("witness {}\n", v.to_vkey()));
     }
     for a in &auditors {
         out.push_str(&format!("auditor {a}\n"));
