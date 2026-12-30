@@ -1,0 +1,53 @@
+name: server
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - "crates/server/**"
+      - "crates/core/**"
+      - "crates/tlog/**"
+      - "crates/witness/**"
+      - "crates/policy/**"
+      - "deploy/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/server.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-retries 20
+    env:
+      SEALSTONE_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100"
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p sealstone-server --all-targets --no-deps -- -D warnings
+      - run: cargo test -p sealstone-server
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -f deploy/Dockerfile -t sealstone:ci .
+      - name: binaries run
+        run: |
+          docker run --rm sealstone:ci --version
+          docker run --rm --entrypoint /usr/local/bin/sealstone-witness sealstone:ci --version

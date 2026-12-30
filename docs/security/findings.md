@@ -45,9 +45,10 @@ Review 2: core at `b31d840` (space logs, content, accounts, API types, Verus bui
 | SEAL-30 | Medium | server (+ core design) | fixed (server `340f801`, not merged yet) | `/log/leaf` and `/log/leaves` are public, so anyone can download every username and public key (undoes SEAL-24) |
 | SEAL-31 | Low | server | fixed (server `340f801`, not merged yet) | A password-only session can list device names and fill the pending device-request slots |
 | SEAL-32 | High | witness | fixed (witness PR 2 `c2ca14e`) | The auditing witness sent no credential, so with SEAL-30 every audit would fail and no checkpoint could verify |
-| SEAL-33 | High (availability) | web + server | fixed (web PR 5 `acb0a56`, server `79b912c`); browser re-test pending | CSP `trusted-types 'none'` blocks `new Worker()` and the worker's `importScripts`: the app is a blank page |
-| SEAL-34 | High (functional) | web | fixed (web PR 5 `acb0a56`, server `79b912c`); browser re-test pending | The worker sets `onmessage` only after async wasm init, so the page's first command is lost and the app never leaves the spinner |
-| SEAL-35 | Low | web | open | The Trusted Types default policy's HTML filter can be bypassed with entities, tabs/newlines in URLs, or a form feed/CR before an `on…` attribute |
+| SEAL-33 | High (availability) | web + server | fixed (web PR 5 `acb0a56`, server `79b912c`); verified in headless Chromium | CSP `trusted-types 'none'` blocks `new Worker()` and the worker's `importScripts`: the app is a blank page |
+| SEAL-34 | High (functional) | web | fixed (web PR 5 `acb0a56`, server `79b912c`); verified in headless Chromium | The worker sets `onmessage` only after async wasm init, so the page's first command is lost and the app never leaves the spinner |
+| SEAL-35 | Low | web | fixed (web PR 5 `9a4879a`) | The Trusted Types default policy's HTML filter can be bypassed with entities, tabs/newlines in URLs, or a form feed/CR before an `on…` attribute |
+| SEAL-37 | Low | web | open | The template filter skips to the first `-->`, but browsers also end a comment at `<!-->`, `<!--->` and `--!>`, so markup after them is never checked |
 | SEAL-15 | Medium | web | fixed (`ed0f2ba`) | `AddMember.log_index` is not checked by the core; the app must check the identity's inclusion (and, with SEAL-01, that it is the only one) |
 
 ---
@@ -558,9 +559,31 @@ run script if data ever reached `innerHTML`:
 <a href="java&Tab;script:alert(1)">x</a>
 <a href="java	script:alert(1)">x</a>        (a real tab)
 <img src=xonerror=alert(1)>             (a real form feed)
-<img src=xonerror=alert(1)>               (a real CR)
+<img src=x
+onerror=alert(1)>               (a real CR)
 ```
 
 Fix: refuse `&` inside tags, treat every HTML whitespace and `/ " '` as a
 separator before `on`, strip tab/newline/CR before scheme checks; or allow
 only the attribute set Leptos templates use.
+
+### SEAL-37 (Low, web, defense in depth): comment endings
+
+`template_ok` treats everything from `<!--` to the next `-->` as a comment. The
+HTML tokenizer also closes a comment at `<!-->` and `<!--->` (abrupt closing of
+an empty comment) and at `--!>` (incorrectly closed comment). A string that
+starts with one of those, then an image tag with an `onerror` attribute, then
+`-->` passes the filter, and Chromium's template parsing yields the image with
+its handler (checked in headless Chromium, Dec 30). Only matters if
+attacker-controlled text ever reaches an HTML sink, which Leptos templates
+don't do; the default policy is the backstop for exactly that case.
+Fix: accept a comment only when its body holds no `>` and isn't empty or `-`.
+
+### Browser run, Dec 30 (tests/e2e/flows.js)
+
+Against server main `f2c8bd1`, an auditing witness and web `9a4879a` under the
+real CSP with Trusted Types: 20 checks pass (sign-up with recovery-code
+confirm, upload/download, shared space, identity proven before adding, the
+member decrypts, reload keeps the session, a new browser sees nothing before
+approval, approval by code, a wrong code hands over nothing, a removed member
+loses the space and never sees files added later, no console errors).
