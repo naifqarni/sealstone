@@ -263,6 +263,12 @@ pub struct TrustPolicy {
     /// A checkpoint whose quorum-th newest cosignature is older than this is
     /// refused as stale (the server may be freezing the log).
     pub max_age_secs: u64,
+    /// Witnesses (by name) that replay the whole log with `map::Auditor`
+    /// before cosigning, and how many of them must be among the cosigners.
+    /// A plain witness only proves "no fork"; an auditor also proves the map
+    /// matches the log (SEAL-29). Production builds must set at least one.
+    pub auditors: Vec<String>,
+    pub audit_quorum: usize,
 }
 
 /// A checkpoint that passed the trust policy.
@@ -280,12 +286,28 @@ pub const MAX_CLOCK_SKEW_SECS: u64 = 300;
 
 impl TrustPolicy {
     pub fn new(origin: &str, log: NoteVerifier, witnesses: Vec<NoteVerifier>, quorum: usize, max_age_secs: u64) -> Result<Self, Error> {
-        let p = TrustPolicy { origin: origin.to_string(), log, witnesses, quorum, max_age_secs };
+        let p = TrustPolicy { origin: origin.to_string(), log, witnesses, quorum, max_age_secs, auditors: Vec::new(), audit_quorum: 0 };
         p.check()?;
         Ok(p)
     }
 
+    /// Requires `audit_quorum` of the named auditing witnesses to cosign.
+    pub fn with_auditors(mut self, auditors: Vec<String>, audit_quorum: usize) -> Result<Self, Error> {
+        self.auditors = auditors;
+        self.audit_quorum = audit_quorum;
+        self.check()?;
+        Ok(self)
+    }
+
     fn check(&self) -> Result<(), Error> {
+        for (i, a) in self.auditors.iter().enumerate() {
+            if !self.witnesses.iter().any(|w| &w.name == a) || self.auditors[..i].contains(a) {
+                return Err(Error::Invalid("an auditor must be a listed witness, once"));
+            }
+        }
+        if self.audit_quorum > self.auditors.len() {
+            return Err(Error::Invalid("audit quorum is not satisfiable"));
+        }
         if self.log.kind != VerifierKind::Ed25519 {
             return Err(Error::Invalid("the log key must be a note signing key"));
         }
@@ -345,6 +367,9 @@ impl TrustPolicy {
         }
         if names.len() < self.quorum {
             return Err(Error::Proof("not enough witnesses cosigned the checkpoint"));
+        }
+        if names.iter().filter(|n| self.auditors.contains(n)).count() < self.audit_quorum {
+            return Err(Error::Proof("not enough auditing witnesses checked the log"));
         }
         // The quorum-th newest time: one colluding witness can't make an old
         // checkpoint look fresh.
@@ -454,6 +479,23 @@ mod tests {
         forged.sigs.push(cosign(&forged.text, "w0.example", &ws[0], 9_999).unwrap());
         forged.sigs.push(cosign(&forged.text, "w1.example", &ws[0], 9_999).unwrap());
         assert!(policy.verify(&forged.to_string(), now).is_err());
+    }
+
+    #[test]
+    fn auditors_are_required() {
+        let (log, ws, policy) = setup();
+        let cp = Checkpoint { origin: "example.com/log".into(), size: 7, root: [3; 32] };
+        let mut n = sign_checkpoint(&cp, "example.com/log", &log).unwrap();
+        n.sigs.push(cosign(&n.text, "w0.example", &ws[0], 9_990).unwrap());
+        n.sigs.push(cosign(&n.text, "w1.example", &ws[1], 9_990).unwrap());
+        let now = 10_000;
+        assert!(policy.verify(&n.to_string(), now).is_ok());
+        let strict = policy.clone().with_auditors(vec!["w2.example".into()], 1).unwrap();
+        assert!(strict.verify(&n.to_string(), now).is_err());
+        n.sigs.push(cosign(&n.text, "w2.example", &ws[2], 9_990).unwrap());
+        assert!(strict.verify(&n.to_string(), now).is_ok());
+        assert!(policy.clone().with_auditors(vec!["nobody.example".into()], 1).is_err());
+        assert!(policy.clone().with_auditors(vec!["w2.example".into()], 2).is_err());
     }
 
     #[test]
