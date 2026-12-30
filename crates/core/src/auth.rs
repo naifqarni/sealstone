@@ -55,6 +55,13 @@ impl CipherSuite for TestSuite {
 /// The OPAQUE context string; binds sign-ins to this product and version.
 pub const CONTEXT: &[u8] = b"sealstone/v1/opaque";
 
+/// The OPAQUE identities both sides must use. `server_id` is the
+/// deployment's log origin (e.g. `drive.example.com/sealstone-log`), so a
+/// password file from one server can't be used for another.
+pub fn identifiers<'a>(username: &'a str, server_id: &'a str) -> opaque_ke::Identifiers<'a> {
+    opaque_ke::Identifiers { client: Some(username.as_bytes()), server: Some(server_id.as_bytes()) }
+}
+
 /// Turns OPAQUE's export key into the key that seals the account's secrets.
 pub fn bundle_key_from_export(export_key: &[u8], username: &str) -> SecretKey {
     crypto::hkdf(export_key, username.as_bytes(), "sealstone/v1/bundle-key/password", &[])
@@ -63,4 +70,38 @@ pub fn bundle_key_from_export(export_key: &[u8], username: &str) -> SecretKey {
 /// Random generator for opaque-ke (rand_core 0.6 API, OS randomness).
 pub fn rng() -> rand_core_06::OsRng {
     rand_core_06::OsRng
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opaque_ke::*;
+
+    /// Full sign-up and sign-in, the way client and server must call it.
+    #[test]
+    fn opaque_signup_and_login_agree() {
+        type S = TestSuite;
+        let mut r = rng();
+        let setup = ServerSetup::<S>::new(&mut r);
+        let (user, server_id, pw) = ("sara", "drive.example.com/sealstone-log", b"correct horse".as_slice());
+
+        let c = ClientRegistration::<S>::start(&mut r, pw).unwrap();
+        let s = ServerRegistration::<S>::start(&setup, c.message, user.as_bytes()).unwrap();
+        let fin = c.state.finish(&mut r, pw, s.message, ClientRegistrationFinishParameters::new(identifiers(user, server_id), None)).unwrap();
+        let file = ServerRegistration::<S>::finish(fin.message);
+
+        let login = |pw: &[u8]| {
+            let c = ClientLogin::<S>::start(&mut rng(), pw).unwrap();
+            let params = ServerLoginParameters { context: Some(CONTEXT), identifiers: identifiers(user, server_id) };
+            let s = ServerLogin::start(&mut rng(), &setup, Some(file.clone()), c.message, user.as_bytes(), params).unwrap();
+            let cf = c.state.finish(&mut rng(), pw, s.message, ClientLoginFinishParameters::new(Some(CONTEXT), identifiers(user, server_id), None))?;
+            let params = ServerLoginParameters { context: Some(CONTEXT), identifiers: identifiers(user, server_id) };
+            let sf = s.state.finish(cf.message, params)?;
+            Ok::<_, opaque_ke::errors::ProtocolError>((cf.export_key, cf.session_key, sf.session_key))
+        };
+        let (export, ck, sk) = login(pw).unwrap();
+        assert_eq!(ck, sk);
+        assert_eq!(export, fin.export_key);
+        assert!(login(b"wrong").is_err());
+    }
 }

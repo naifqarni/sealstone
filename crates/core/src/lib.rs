@@ -4,12 +4,16 @@
 //! (compiled to WebAssembly) and in tests. The server never holds a key that
 //! can read a file, a file name or a folder.
 
+pub mod account;
+pub mod api;
 pub mod auth;
+pub mod content;
 pub mod crypto;
 pub mod fixed;
 pub mod identity;
 pub mod merkle;
 pub mod note;
+pub mod space;
 
 /// The product's display name. Change it here only.
 pub const PRODUCT_NAME: &str = "Sealstone";

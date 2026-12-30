@@ -23,6 +23,7 @@ verus! {
 
 /// A member's role in a space.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Role {
     /// Manages members and keys, and writes content.
     Owner,
@@ -159,6 +160,27 @@ fn find(ms: &Vec<Member>, id: u64) -> (r: Option<usize>)
     None
 }
 
+fn is_owner_role(r: Role) -> (b: bool)
+    ensures
+        b == (r == Role::Owner),
+{
+    match r {
+        Role::Owner => true,
+        _ => false,
+    }
+}
+
+fn is_writer_role(r: Role) -> (b: bool)
+    ensures
+        b == (r == Role::Owner || r == Role::Editor),
+{
+    match r {
+        Role::Owner => true,
+        Role::Editor => true,
+        Role::Viewer => false,
+    }
+}
+
 fn other_owner(ms: &Vec<Member>, skip: usize) -> (b: bool)
     ensures
         b <==> exists|i: int| 0 <= i < ms.len() && i != skip && ms@[i].role == Role::Owner,
@@ -170,7 +192,7 @@ fn other_owner(ms: &Vec<Member>, skip: usize) -> (b: bool)
             forall|k: int| 0 <= k < i && k != skip ==> ms@[k].role != Role::Owner,
         decreases ms.len() - i,
     {
-        if i != skip && ms[i].role == Role::Owner {
+        if i != skip && is_owner_role(ms[i].role) {
             return true;
         }
         i = i + 1;
@@ -216,98 +238,42 @@ fn check_exactly_members(recipients: &Vec<u64>, ms: &Vec<Member>) -> (ok: bool)
         }
         k = k + 1;
     }
-    // Same length, all distinct, all members: so every member is listed.
-    proof {
-        lemma_injective_covers(recipients@, ms@);
-    }
-    true
-}
-
-/// A list of `n` distinct members' ids, taken from `n` distinct members,
-/// names every one of them (pigeonhole).
-proof fn lemma_injective_covers(r: Seq<u64>, ms: Seq<Member>)
-    requires
-        r.len() == ms.len(),
-        unique_u64(r),
-        unique_ids(ms),
-        forall|k: int| 0 <= k < r.len() ==> has_id(ms, #[trigger] r[k]),
-    ensures
-        forall|i: int| 0 <= i < ms.len() ==> r.contains(#[trigger] ms[i].id),
-    decreases ms.len(),
-{
-    assert forall|i: int| 0 <= i < ms.len() implies r.contains(#[trigger] ms[i].id) by {
-        if !r.contains(ms[i].id) {
-            // Map each r[k] to the member index holding it; that index is
-            // never i, so n distinct values land in n-1 slots.
-            let f = |k: int| choose|j: int| 0 <= j < ms.len() && ms[j].id == r[k];
-            assert forall|k: int| 0 <= k < r.len() implies {
-                let j = #[trigger] f(k);
-                0 <= j < ms.len() && ms[j].id == r[k] && j != i
-            } by {
-                assert(has_id(ms, r[k]));
-                let j = f(k);
-                if j == i {
-                    assert(r[k] == ms[i].id);
-                    assert(r.contains(ms[i].id));
+    // And every member is listed. (Implied by the above by counting, but
+    // checking it directly keeps the proof short.)
+    let mut i: usize = 0;
+    while i < ms.len()
+        invariant
+            i <= ms.len(),
+            forall|x: int| 0 <= x < i ==> recipients@.contains(#[trigger] ms@[x].id),
+        decreases ms.len() - i,
+    {
+        let mut k2: usize = 0;
+        let mut found = false;
+        while k2 < recipients.len()
+            invariant
+                k2 <= recipients.len(),
+                i < ms.len(),
+                found ==> recipients@.contains(ms@[i as int].id),
+                !found ==> forall|y: int| 0 <= y < k2 ==> recipients@[y] != ms@[i as int].id,
+            decreases recipients.len() - k2,
+        {
+            if recipients[k2] == ms[i].id {
+                found = true;
+                proof {
+                    assert(recipients@[k2 as int] == ms@[i as int].id);
                 }
             }
-            lemma_pigeonhole(f, r.len() as nat, ms.len() as nat, i, r, ms);
+            k2 = k2 + 1;
         }
-    }
-}
-
-proof fn lemma_pigeonhole(f: spec_fn(int) -> int, n: nat, m: nat, hole: int, r: Seq<u64>, ms: Seq<Member>)
-    requires
-        n == m,
-        r.len() == n,
-        ms.len() == m,
-        0 <= hole < m,
-        unique_u64(r),
-        forall|k: int| 0 <= k < n ==> {
-            let j = #[trigger] f(k);
-            0 <= j < m && ms[j].id == r[k] && j != hole
-        },
-    ensures
-        false,
-{
-    // f is injective on [0, n): f(a) == f(b) gives r[a] == ms[f(a)].id == r[b].
-    assert forall|a: int, b: int| 0 <= a < n && 0 <= b < n && a != b implies f(a) != f(b) by {
-        if f(a) == f(b) {
-            assert(r[a] == ms[f(a)].id);
-            assert(r[b] == ms[f(b)].id);
+        if !found {
+            proof {
+                assert(!recipients@.contains(ms@[i as int].id));
+            }
+            return false;
         }
+        i = i + 1;
     }
-    // An injective map from n values into m-1 values cannot exist.
-    let dom = Set::new(|k: int| 0 <= k < n);
-    let cod = Set::new(|j: int| 0 <= j < m && j != hole);
-    lemma_int_range_finite_len(n as int);
-    lemma_int_range_minus_finite_len(m as int, hole);
-    vstd::set_lib::lemma_map_size(dom, cod, f);
-}
-
-proof fn lemma_int_range_finite_len(n: int)
-    requires
-        n >= 0,
-    ensures
-        Set::new(|k: int| 0 <= k < n).finite(),
-        Set::new(|k: int| 0 <= k < n).len() == n,
-    decreases n,
-{
-    vstd::set_lib::lemma_int_range(0, n);
-    assert(Set::new(|k: int| 0 <= k < n) =~= vstd::set_lib::set_int_range(0, n));
-}
-
-proof fn lemma_int_range_minus_finite_len(m: int, hole: int)
-    requires
-        0 <= hole < m,
-    ensures
-        Set::new(|j: int| 0 <= j < m && j != hole).finite(),
-        Set::new(|j: int| 0 <= j < m && j != hole).len() == m - 1,
-{
-    vstd::set_lib::lemma_int_range(0, m);
-    let full = vstd::set_lib::set_int_range(0, m);
-    assert(full.contains(hole));
-    assert(Set::new(|j: int| 0 <= j < m && j != hole) =~= full.remove(hole));
+    true
 }
 
 fn clone_members(ms: &Vec<Member>) -> (out: Vec<Member>)
@@ -450,7 +416,7 @@ pub fn apply(s: &SpaceState, step: &Step) -> (r: Result<SpaceState, Reject>)
         None => return Err(Reject::NotMember),
     };
     let author_role = s.members[a].role;
-    let is_owner = author_role == Role::Owner;
+    let is_owner = is_owner_role(author_role);
     let next_seq = s.next_seq + 1;
     proof {
         assert(is_owner ==> role_of(s.members@, step.author, Role::Owner));
@@ -510,7 +476,7 @@ pub fn apply(s: &SpaceState, step: &Step) -> (r: Result<SpaceState, Reject>)
                 None => return Err(Reject::NoSuchMember),
             };
             let current = s.members[m].role;
-            if current == Role::Owner && *role != Role::Owner && !other_owner(&s.members, m) {
+            if is_owner_role(current) && !is_owner_role(*role) && !other_owner(&s.members, m) {
                 return Err(Reject::LastOwner);
             }
             let mut members = clone_members(&s.members);
@@ -560,7 +526,7 @@ pub fn apply(s: &SpaceState, step: &Step) -> (r: Result<SpaceState, Reject>)
                 return Err(Reject::BadEpoch);
             }
             let mut members = clone_members(&s.members);
-            let removed = members.remove(m);
+            let _removed = members.remove(m);
             proof {
                 let old = s.members@;
                 let new = members@;
@@ -624,7 +590,7 @@ pub fn apply(s: &SpaceState, step: &Step) -> (r: Result<SpaceState, Reject>)
             Ok(SpaceState { members, epoch: *new_epoch, next_seq })
         },
         Action::Content { epoch } => {
-            if !(author_role == Role::Owner || author_role == Role::Editor) {
+            if !is_writer_role(author_role) {
                 return Err(Reject::NotWriter);
             }
             if *epoch != s.epoch {

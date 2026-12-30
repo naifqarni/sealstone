@@ -1,0 +1,860 @@
+//! Spaces: shared folder trees whose whole state is a signed, encrypted,
+//! hash-chained log. Devices replay the log to build what they show.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use sealstone_policy as policy;
+pub use sealstone_policy::Role;
+
+use crate::Error;
+use crate::crypto::{self, Hash, SIG_LEN, SecretKey};
+use crate::fixed;
+use crate::identity::{Account, IdentityRecord, PublicIdentity};
+
+pub type SpaceId = [u8; 32];
+pub type NodeId = [u8; 16];
+
+pub const ENTRY_VERSION: u8 = 1;
+/// Upper bound on an entry's encoded size (a large member list plus wraps).
+pub const MAX_ENTRY_BYTES: usize = 4 << 20;
+pub const MAX_NAME_BYTES: usize = 255;
+
+const ENTRY_SIG_LABEL: &str = "sealstone/v1/entry";
+
+// ---------------------------------------------------------------------------
+// Wire format
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct EntryHeader {
+    pub version: u8,
+    #[serde(with = "fixed")]
+    pub space: SpaceId,
+    pub seq: u64,
+    #[serde(with = "fixed")]
+    pub prev: Hash,
+    #[serde(with = "fixed")]
+    pub author: [u8; 32],
+    pub epoch: u64,
+    /// Commitment to the epoch key, so every member provably holds the same
+    /// key (XChaCha20-Poly1305 alone does not commit to its key).
+    #[serde(with = "fixed")]
+    pub key_commit: Hash,
+    pub wraps: Vec<Wrap>,
+    #[serde(with = "fixed::vec")]
+    pub body: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct Wrap(#[serde(with = "fixed::vec")] pub Vec<u8>);
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct SignedEntry {
+    pub header: EntryHeader,
+    #[serde(with = "fixed")]
+    pub sig: [u8; SIG_LEN],
+}
+
+impl SignedEntry {
+    pub fn encode(&self) -> Vec<u8> {
+        fixed::encode(self)
+    }
+    pub fn decode(b: &[u8]) -> Result<Self, Error> {
+        if b.len() > MAX_ENTRY_BYTES {
+            return Err(Error::Malformed("entry too large"));
+        }
+        fixed::decode(b)
+    }
+    pub fn hash(&self) -> Hash {
+        entry_hash(&self.encode())
+    }
+    pub fn verify_signature(&self) -> Result<(), Error> {
+        crypto::verify(&self.header.author, ENTRY_SIG_LABEL, &fixed::encode(&self.header), &self.sig)
+    }
+}
+
+pub fn entry_hash(encoded: &[u8]) -> Hash {
+    crypto::sha256_parts("sealstone/v1/entry", &[encoded])
+}
+
+/// What the server needs to know about a space's current end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpaceHead {
+    pub space: SpaceId,
+    /// The seq the next entry must have (0 for a space that doesn't exist yet).
+    pub next_seq: u64,
+    /// Hash of the last entry (zeros for a new space).
+    pub head: Hash,
+}
+
+/// Server-side checks before accepting an entry. The server cannot read the
+/// body, so this is format, signature and position only; devices enforce
+/// the rules.
+pub fn check_append(head: &SpaceHead, entry_bytes: &[u8], author_pk: &[u8; 32]) -> Result<(SignedEntry, Hash), Error> {
+    let e = SignedEntry::decode(entry_bytes)?;
+    let h = &e.header;
+    if h.version != ENTRY_VERSION {
+        return Err(Error::Malformed("entry version"));
+    }
+    if h.space != head.space {
+        return Err(Error::Invalid("entry is for another space"));
+    }
+    if h.seq != head.next_seq || h.prev != head.head {
+        return Err(Error::Invalid("entry does not follow the current head"));
+    }
+    if &h.author != author_pk {
+        return Err(Error::Invalid("entry author is not the signed-in account"));
+    }
+    if h.seq == 0 && h.prev != [0; 32] {
+        return Err(Error::Malformed("first entry must have a zero prev"));
+    }
+    if h.wraps.len() > policy_max_members() {
+        return Err(Error::Malformed("too many wraps"));
+    }
+    e.verify_signature()?;
+    Ok((e, entry_hash(entry_bytes)))
+}
+
+const fn policy_max_members() -> usize {
+    1000
+}
+
+// ---------------------------------------------------------------------------
+// Ops (encrypted inside the body)
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub enum Op {
+    Create { name: String, owner: IdentityRecord, personal: bool },
+    AddMember { member: IdentityRecord, role: Role, log_index: u64 },
+    SetRole { #[serde(with = "fixed")] member: [u8; 32], role: Role },
+    RemoveMember { #[serde(with = "fixed")] member: [u8; 32], recipients: Vec<Recipient> },
+    Rekey { recipients: Vec<Recipient> },
+    Rename { name: String },
+    Content(ContentOp),
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
+pub struct Recipient(#[serde(with = "fixed")] pub [u8; 32]);
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub enum ContentOp {
+    NewFolder { #[serde(with = "fixed")] id: NodeId, parent: Option<Parent>, name: String },
+    /// A new file, or a new version of `id` if it exists.
+    PutFile { #[serde(with = "fixed")] id: NodeId, parent: Option<Parent>, name: String, version: FileVersion },
+    Rename { #[serde(with = "fixed")] id: NodeId, name: String },
+    Move { #[serde(with = "fixed")] id: NodeId, parent: Option<Parent> },
+    Trash { #[serde(with = "fixed")] id: NodeId },
+    Restore { #[serde(with = "fixed")] id: NodeId },
+    /// Permanently remove a trashed node (and its subtree).
+    Purge { #[serde(with = "fixed")] id: NodeId },
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord, Hash)]
+pub struct Parent(#[serde(with = "fixed")] pub NodeId);
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct FileVersion {
+    pub size: u64,
+    pub mime: String,
+    /// When the file was last changed, as claimed by the uploader (seconds).
+    pub modified: u64,
+    pub chunks: Vec<ChunkRef>,
+    #[serde(with = "fixed")]
+    pub key: [u8; 32],
+    /// SHA-256 of the whole plaintext.
+    #[serde(with = "fixed")]
+    pub sha256: Hash,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct ChunkRef {
+    /// Blob id: SHA-256 of the encrypted chunk.
+    #[serde(with = "fixed")]
+    pub blob: Hash,
+    /// Plaintext length.
+    pub size: u32,
+}
+
+// ---------------------------------------------------------------------------
+// Keyring
+// ---------------------------------------------------------------------------
+
+/// All epoch keys of a space up to some epoch; index = epoch.
+#[derive(Clone, Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct Keyring(Vec<KeyBytes>);
+
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+struct KeyBytes(#[serde(with = "fixed")] [u8; 32]);
+
+impl core::fmt::Debug for KeyBytes {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Key(..)")
+    }
+}
+
+impl core::fmt::Debug for Keyring {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "Keyring({} epochs)", self.0.len())
+    }
+}
+
+impl Keyring {
+    pub fn epochs(&self) -> u64 {
+        self.0.len() as u64
+    }
+    fn key(&self, epoch: u64) -> Option<SecretKey> {
+        self.0.get(usize::try_from(epoch).ok()?).map(|k| SecretKey::from_bytes(k.0))
+    }
+    fn push(&mut self, k: &SecretKey) {
+        self.0.push(KeyBytes(*k.as_bytes()));
+    }
+}
+
+fn body_key(epoch_key: &SecretKey, space: &SpaceId) -> SecretKey {
+    epoch_key.derive("sealstone/v1/entry-body", &[space])
+}
+
+fn body_aad(h: &EntryHeader) -> Hash {
+    let wraps = fixed::encode(&h.wraps);
+    crypto::sha256_parts(
+        "sealstone/v1/entry-aad",
+        &[&[h.version], &h.space, &h.seq.to_be_bytes(), &h.prev, &h.author, &h.epoch.to_be_bytes(), &h.key_commit, &crypto::sha256(&wraps)],
+    )
+}
+
+fn key_commit(space: &SpaceId, epoch: u64, key: &SecretKey) -> Hash {
+    crypto::sha256_parts("sealstone/v1/key-commit", &[space, &epoch.to_be_bytes(), key.as_bytes()])
+}
+
+fn wrap_context(space: &SpaceId, seq: u64, prev: &Hash, author: &[u8; 32], recipient: &[u8; 32]) -> Hash {
+    crypto::sha256_parts("sealstone/v1/wrap", &[space, &seq.to_be_bytes(), prev, author, recipient])
+}
+
+// ---------------------------------------------------------------------------
+// Building entries
+// ---------------------------------------------------------------------------
+
+/// Everything needed to write the next entry.
+pub struct Writer<'a> {
+    pub account: &'a Account,
+    pub space: SpaceId,
+    pub next_seq: u64,
+    pub head: Hash,
+    pub epoch: u64,
+    pub keyring: &'a Keyring,
+}
+
+fn build(
+    account: &Account,
+    space: SpaceId,
+    seq: u64,
+    prev: Hash,
+    epoch: u64,
+    keyring: &Keyring,
+    wrap_to: &[&PublicIdentity],
+    op: &Op,
+) -> Result<SignedEntry, Error> {
+    let author = account.sign_pk();
+    let ring_bytes = fixed::encode(keyring);
+    let mut wraps = Vec::with_capacity(wrap_to.len());
+    for r in wrap_to {
+        let ctx = wrap_context(&space, seq, &prev, &author, &r.sign_pk);
+        wraps.push(Wrap(crypto::kem_seal(&r.kem_pk, &ring_bytes, &ctx)?));
+    }
+    let key = keyring.key(epoch).ok_or(Error::Invalid("no key for this epoch"))?;
+    let key_commit = key_commit(&space, epoch, &key);
+    let mut header = EntryHeader { version: ENTRY_VERSION, space, seq, prev, author, epoch, key_commit, wraps, body: Vec::new() };
+    header.body = crypto::seal(&body_key(&key, &space), &fixed::encode(op), &body_aad(&header));
+    let sig = account.signing.sign(ENTRY_SIG_LABEL, &fixed::encode(&header));
+    Ok(SignedEntry { header, sig })
+}
+
+/// Creates a new space. Returns its first entry and the space's keyring.
+pub fn create_space(account: &Account, name: &str, personal: bool) -> Result<(SignedEntry, Keyring), Error> {
+    check_name(name)?;
+    let space: SpaceId = crypto::random();
+    let mut ring = Keyring::default();
+    ring.push(&SecretKey::generate());
+    let op = Op::Create { name: name.to_string(), owner: account.record.clone(), personal };
+    let e = build(account, space, 0, [0; 32], 0, &ring, &[account.identity()], &op)?;
+    Ok((e, ring))
+}
+
+impl Writer<'_> {
+    /// Content and rename entries: no wraps, current epoch.
+    pub fn op(&self, op: &Op) -> Result<SignedEntry, Error> {
+        build(self.account, self.space, self.next_seq, self.head, self.epoch, self.keyring, &[], op)
+    }
+
+    /// Adds a member: wraps the current keyring to them.
+    pub fn add_member(&self, member: &IdentityRecord, role: Role, log_index: u64) -> Result<SignedEntry, Error> {
+        member.verify()?;
+        let op = Op::AddMember { member: member.clone(), role, log_index };
+        build(self.account, self.space, self.next_seq, self.head, self.epoch, self.keyring, &[&member.identity], &op)
+    }
+
+    /// Removes a member and moves everyone else to a fresh key. `remaining`
+    /// must be every other member (the rules reject anything else).
+    pub fn remove_member(&self, member: &[u8; 32], remaining: &[&PublicIdentity]) -> Result<(SignedEntry, Keyring), Error> {
+        self.rotate(Some(*member), remaining)
+    }
+
+    pub fn rekey(&self, members: &[&PublicIdentity]) -> Result<(SignedEntry, Keyring), Error> {
+        self.rotate(None, members)
+    }
+
+    fn rotate(&self, removed: Option<[u8; 32]>, to: &[&PublicIdentity]) -> Result<(SignedEntry, Keyring), Error> {
+        let mut ring = self.keyring.clone();
+        if ring.epochs() != self.epoch + 1 {
+            return Err(Error::Invalid("keyring does not match the current epoch"));
+        }
+        ring.push(&SecretKey::generate());
+        let recipients: Vec<Recipient> = to.iter().map(|p| Recipient(p.sign_pk)).collect();
+        let op = match removed {
+            Some(member) => Op::RemoveMember { member, recipients },
+            None => Op::Rekey { recipients },
+        };
+        let e = build(self.account, self.space, self.next_seq, self.head, self.epoch + 1, &ring, to, &op)?;
+        Ok((e, ring))
+    }
+}
+
+pub fn check_name(name: &str) -> Result<(), Error> {
+    if name.is_empty() || name.len() > MAX_NAME_BYTES {
+        return Err(Error::Invalid("a name has 1 to 255 bytes"));
+    }
+    if name == "." || name == ".." || name.contains('/') || name.contains('\\') || name.chars().any(char::is_control) {
+        return Err(Error::Invalid("a name may not contain slashes or control characters"));
+    }
+    if name.trim() != name {
+        return Err(Error::Invalid("a name may not start or end with spaces"));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Replaying a space
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Node {
+    pub id: NodeId,
+    pub parent: Option<NodeId>,
+    pub name: String,
+    pub kind: NodeKind,
+    pub trashed: bool,
+    pub created_by: [u8; 32],
+    pub created_seq: u64,
+    pub changed_by: [u8; 32],
+    pub changed_seq: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NodeKind {
+    Folder,
+    /// Versions, oldest first.
+    File(Vec<VersionInfo>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VersionInfo {
+    pub version: FileVersion,
+    pub author: [u8; 32],
+    pub seq: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Problem {
+    pub seq: u64,
+    pub author: [u8; 32],
+    pub reason: String,
+}
+
+/// A space as one device sees it after checking every entry.
+#[derive(Clone, Debug)]
+pub struct SpaceView {
+    pub id: SpaceId,
+    pub name: String,
+    pub personal: bool,
+    pub members: Vec<(PublicIdentity, Role)>,
+    pub epoch: u64,
+    pub next_seq: u64,
+    pub head: Hash,
+    pub nodes: BTreeMap<NodeId, Node>,
+    /// Entries that were skipped and why.
+    pub problems: Vec<Problem>,
+    /// True if this account was removed: entries after that can't be read.
+    pub access_ended_at: Option<u64>,
+    /// Entries already checked, with their hashes (for transparency checks).
+    pub entry_hashes: Vec<Hash>,
+    /// Keys whose commitment matched a signed entry, by epoch.
+    verified: BTreeMap<u64, KeyBytes>,
+    /// Keys received in wraps but not yet matched to a commitment.
+    candidates: BTreeMap<u64, Vec<KeyBytes>>,
+    policy: Option<policy::SpaceState>,
+    ids: Interner,
+    /// Identity records of current and past members, by signing key.
+    identities: BTreeMap<[u8; 32], IdentityRecord>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Interner {
+    by_key: BTreeMap<[u8; 32], u64>,
+}
+
+impl Interner {
+    fn id(&mut self, k: &[u8; 32]) -> u64 {
+        let next = self.by_key.len() as u64 + 1;
+        *self.by_key.entry(*k).or_insert(next)
+    }
+}
+
+impl SpaceView {
+    pub fn new(id: SpaceId) -> Self {
+        SpaceView {
+            id,
+            name: String::new(),
+            personal: false,
+            members: Vec::new(),
+            epoch: 0,
+            next_seq: 0,
+            head: [0; 32],
+            nodes: BTreeMap::new(),
+            problems: Vec::new(),
+            access_ended_at: None,
+            entry_hashes: Vec::new(),
+            verified: BTreeMap::new(),
+            candidates: BTreeMap::new(),
+            policy: None,
+            ids: Interner::default(),
+            identities: BTreeMap::new(),
+        }
+    }
+
+    /// The verified keyring for epochs 0..=current, if this device has all of it.
+    pub fn keyring(&self) -> Option<Keyring> {
+        let mut r = Keyring::default();
+        for e in 0..=self.epoch {
+            r.0.push(self.verified.get(&e)?.clone());
+        }
+        Some(r)
+    }
+
+    pub fn role_of(&self, key: &[u8; 32]) -> Option<Role> {
+        self.members.iter().find(|(p, _)| &p.sign_pk == key).map(|(_, r)| *r)
+    }
+
+    pub fn identity(&self, key: &[u8; 32]) -> Option<&IdentityRecord> {
+        self.identities.get(key)
+    }
+
+    /// A writer for the next entry, if this account may still write.
+    pub fn writer<'a>(&self, account: &'a Account, keyring: &'a Keyring) -> Writer<'a> {
+        Writer { account, space: self.id, next_seq: self.next_seq, head: self.head, epoch: self.epoch, keyring }
+    }
+
+    /// Children of a folder (None = the space's top level), trashed or not.
+    pub fn children(&self, parent: Option<NodeId>) -> impl Iterator<Item = &Node> {
+        self.nodes.values().filter(move |n| n.parent == parent)
+    }
+
+    /// True if `id` or any of its ancestors is trashed.
+    pub fn is_hidden(&self, id: &NodeId) -> bool {
+        let mut cur = Some(*id);
+        let mut steps = 0;
+        while let Some(c) = cur {
+            let Some(n) = self.nodes.get(&c) else { return true };
+            if n.trashed {
+                return true;
+            }
+            cur = n.parent;
+            steps += 1;
+            if steps > self.nodes.len() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Checks and applies new entries, in order. `account` is the reader.
+    /// Stops at the first entry that breaks the chain (the server is lying);
+    /// skips entries that break the rules (a member misbehaved).
+    pub fn apply_entries(&mut self, account: &Account, entries: &[Vec<u8>]) -> Result<(), Error> {
+        // First pick up any keyring wrapped to us in this batch, so entries
+        // from before we joined can be read.
+        for raw in entries {
+            if let Ok(e) = SignedEntry::decode(raw) {
+                self.try_take_keyring(account, &e);
+            }
+        }
+        for raw in entries {
+            self.apply_one(account, raw)?;
+        }
+        Ok(())
+    }
+
+    fn try_take_keyring(&mut self, account: &Account, e: &SignedEntry) {
+        let h = &e.header;
+        if h.space != self.id {
+            return;
+        }
+        let me = account.sign_pk();
+        let ctx = wrap_context(&h.space, h.seq, &h.prev, &h.author, &me);
+        for w in &h.wraps {
+            let Ok(bytes) = crypto::kem_open(&account.kem, &w.0, &ctx) else { continue };
+            let Ok(ring) = fixed::decode::<Keyring>(&bytes) else { continue };
+            for (epoch, k) in ring.0.iter().enumerate() {
+                let list = self.candidates.entry(epoch as u64).or_default();
+                if !list.iter().any(|c| crypto::ct_eq(&c.0, &k.0)) && list.len() < 16 {
+                    list.push(k.clone());
+                }
+            }
+        }
+    }
+
+    /// The key for `epoch` that matches the entry's commitment, if we have it.
+    fn key_for(&mut self, space: &SpaceId, epoch: u64, commit: &Hash) -> Option<SecretKey> {
+        if let Some(k) = self.verified.get(&epoch) {
+            let k = SecretKey::from_bytes(k.0);
+            return if key_commit(space, epoch, &k) == *commit { Some(k) } else { None };
+        }
+        let found = self.candidates.get(&epoch)?.iter().find(|c| key_commit(space, epoch, &SecretKey::from_bytes(c.0)) == *commit)?.clone();
+        self.verified.insert(epoch, found.clone());
+        Some(SecretKey::from_bytes(found.0))
+    }
+
+    fn apply_one(&mut self, account: &Account, raw: &[u8]) -> Result<(), Error> {
+        let e = SignedEntry::decode(raw).map_err(|_| Error::Proof("the server sent a malformed entry"))?;
+        let h = &e.header;
+        if h.space != self.id || h.seq != self.next_seq || h.prev != self.head || h.version != ENTRY_VERSION {
+            return Err(Error::Proof("the space's history does not chain: entries are missing, reordered or changed"));
+        }
+        if h.seq == 0 && h.prev != [0; 32] {
+            return Err(Error::Proof("bad first entry"));
+        }
+        let hash = entry_hash(raw);
+        let seq = h.seq;
+        let author = h.author;
+        // From here on the chain is intact, so the entry counts as seen.
+        self.next_seq = seq + 1;
+        self.head = hash;
+        self.entry_hashes.push(hash);
+        if self.access_ended_at.is_some() {
+            return Ok(());
+        }
+        match self.check_and_apply(account, &e) {
+            Ok(()) => {}
+            Err(Skip::NoKey) => {
+                self.access_ended_at = Some(seq);
+            }
+            Err(Skip::Bad(reason)) => {
+                if seq == 0 {
+                    return Err(Error::Policy(format!("the space's first entry is invalid: {reason}")));
+                }
+                self.problems.push(Problem { seq, author, reason });
+                if let Some(p) = &mut self.policy {
+                    p.next_seq = seq + 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_and_apply(&mut self, account: &Account, e: &SignedEntry) -> Result<(), Skip> {
+        let h = &e.header;
+        e.verify_signature().map_err(|_| Skip::Bad("signature does not verify".into()))?;
+        let key = self.key_for(&h.space, h.epoch, &h.key_commit).ok_or(Skip::NoKey)?;
+        let plain = crypto::open(&body_key(&key, &h.space), &h.body, &body_aad(h)).map_err(|_| Skip::Bad("cannot decrypt".into()))?;
+        let op: Op = fixed::decode(&plain).map_err(|_| Skip::Bad("malformed operation".into()))?;
+        let author_id = self.ids.id(&h.author);
+        let action = self.to_action(h, &op)?;
+        let step = policy::Step { seq: h.seq, author: author_id, action };
+        let next = match &self.policy {
+            None => policy::genesis(&step),
+            Some(s) => policy::apply(s, &step),
+        }
+        .map_err(|r| Skip::Bad(format!("not allowed: {r:?}")))?;
+        // Content checks happen before anything is committed.
+        if let Op::Content(c) = &op {
+            self.check_content(c, h)?;
+        }
+        if let Op::Rename { name } | Op::Create { name, .. } = &op {
+            check_name(name).map_err(|e| Skip::Bad(e.to_string()))?;
+        }
+        self.policy = Some(next);
+        self.epoch = self.policy.as_ref().map(|p| p.epoch).unwrap_or(0);
+        self.commit(account, h, op);
+        Ok(())
+    }
+
+    /// Maps an op to what the rules check, and checks the header agrees.
+    fn to_action(&mut self, h: &EntryHeader, op: &Op) -> Result<policy::Action, Skip> {
+        let bad = |s: &str| Skip::Bad(s.to_string());
+        let cur = self.epoch;
+        match op {
+            Op::Create { owner, .. } => {
+                owner.verify().map_err(|_| bad("owner identity does not verify"))?;
+                if owner.identity.sign_pk != h.author || h.epoch != 0 || h.wraps.len() != 1 {
+                    return Err(bad("bad first entry"));
+                }
+                Ok(policy::Action::Create)
+            }
+            Op::AddMember { member, role, .. } => {
+                member.verify().map_err(|_| bad("member identity does not verify"))?;
+                if h.epoch != cur || h.wraps.len() != 1 {
+                    return Err(bad("adding a member must wrap the current keys to them alone"));
+                }
+                let id = self.ids.id(&member.identity.sign_pk);
+                Ok(policy::Action::AddMember { member: id, role: *role, recipients: vec![id] })
+            }
+            Op::SetRole { member, role } => {
+                if h.epoch != cur || !h.wraps.is_empty() {
+                    return Err(bad("unexpected keys in a role change"));
+                }
+                Ok(policy::Action::SetRole { member: self.ids.id(member), role: *role })
+            }
+            Op::RemoveMember { member, recipients } => {
+                self.check_wraps(h, recipients)?;
+                let ids = recipients.iter().map(|r| self.ids.id(&r.0)).collect();
+                Ok(policy::Action::RemoveMember { member: self.ids.id(member), new_epoch: h.epoch, recipients: ids })
+            }
+            Op::Rekey { recipients } => {
+                self.check_wraps(h, recipients)?;
+                let ids = recipients.iter().map(|r| self.ids.id(&r.0)).collect();
+                Ok(policy::Action::Rekey { new_epoch: h.epoch, recipients: ids })
+            }
+            Op::Rename { .. } => {
+                if !h.wraps.is_empty() {
+                    return Err(bad("unexpected keys"));
+                }
+                Ok(policy::Action::Settings { epoch: h.epoch })
+            }
+            Op::Content(_) => {
+                if !h.wraps.is_empty() {
+                    return Err(bad("unexpected keys"));
+                }
+                Ok(policy::Action::Content { epoch: h.epoch })
+            }
+        }
+    }
+
+    fn check_wraps(&self, h: &EntryHeader, recipients: &[Recipient]) -> Result<(), Skip> {
+        if h.wraps.len() != recipients.len() {
+            return Err(Skip::Bad("one key wrap per recipient is required".into()));
+        }
+        Ok(())
+    }
+
+    fn check_content(&self, c: &ContentOp, h: &EntryHeader) -> Result<(), Skip> {
+        let bad = |s: &str| Err(Skip::Bad(s.to_string()));
+        let parent_ok = |p: &Option<Parent>| -> bool {
+            match p {
+                None => true,
+                Some(Parent(pid)) => matches!(self.nodes.get(pid), Some(n) if n.kind == NodeKind::Folder && !self.is_hidden(pid)),
+            }
+        };
+        let name_free = |parent: Option<NodeId>, name: &str, except: Option<NodeId>| -> bool {
+            !self.children(parent).any(|n| Some(n.id) != except && !n.trashed && n.name.to_lowercase() == name.to_lowercase())
+        };
+        match c {
+            ContentOp::NewFolder { id, parent, name } => {
+                if self.nodes.contains_key(id) {
+                    return bad("node id already used");
+                }
+                if check_name(name).is_err() || !parent_ok(parent) || !name_free(parent.map(|p| p.0), name, None) {
+                    return bad("bad folder name or place");
+                }
+            }
+            ContentOp::PutFile { id, parent, name, version } => {
+                check_version(version).map_err(|e| Skip::Bad(e.to_string()))?;
+                match self.nodes.get(id) {
+                    Some(n) => {
+                        if !matches!(n.kind, NodeKind::File(_)) || n.trashed || n.parent != parent.map(|p| p.0) || &n.name != name {
+                            return bad("a new version must keep the file's place and name");
+                        }
+                    }
+                    None => {
+                        if check_name(name).is_err() || !parent_ok(parent) || !name_free(parent.map(|p| p.0), name, None) {
+                            return bad("bad file name or place");
+                        }
+                    }
+                }
+            }
+            ContentOp::Rename { id, name } => {
+                let Some(n) = self.nodes.get(id) else { return bad("no such item") };
+                if n.trashed || check_name(name).is_err() || !name_free(n.parent, name, Some(*id)) {
+                    return bad("bad name");
+                }
+            }
+            ContentOp::Move { id, parent } => {
+                let Some(n) = self.nodes.get(id) else { return bad("no such item") };
+                if n.trashed || !parent_ok(parent) || !name_free(parent.map(|p| p.0), &n.name, Some(*id)) {
+                    return bad("cannot move there");
+                }
+                // No folder may move into itself or below itself.
+                let mut cur = parent.map(|p| p.0);
+                while let Some(c) = cur {
+                    if &c == id {
+                        return bad("cannot move a folder into itself");
+                    }
+                    cur = self.nodes.get(&c).and_then(|n| n.parent);
+                }
+            }
+            ContentOp::Trash { id } => {
+                if !matches!(self.nodes.get(id), Some(n) if !n.trashed) {
+                    return bad("nothing to trash");
+                }
+            }
+            ContentOp::Restore { id } => {
+                let Some(n) = self.nodes.get(id) else { return bad("no such item") };
+                if !n.trashed || !name_free(n.parent, &n.name, Some(*id)) {
+                    return bad("cannot restore");
+                }
+            }
+            ContentOp::Purge { id } => {
+                if !matches!(self.nodes.get(id), Some(n) if n.trashed) {
+                    return bad("only items in the trash can be deleted for good");
+                }
+            }
+        }
+        let _ = h;
+        Ok(())
+    }
+
+    fn commit(&mut self, account: &Account, h: &EntryHeader, op: Op) {
+        let (seq, author) = (h.seq, h.author);
+        match op {
+            Op::Create { name, owner, personal } => {
+                self.name = name;
+                self.personal = personal;
+                self.identities.insert(owner.identity.sign_pk, owner.clone());
+                self.members = vec![(owner.identity, Role::Owner)];
+            }
+            Op::AddMember { member, role, .. } => {
+                self.identities.insert(member.identity.sign_pk, member.clone());
+                self.members.push((member.identity, role));
+            }
+            Op::SetRole { member, role } => {
+                for (p, r) in &mut self.members {
+                    if p.sign_pk == member {
+                        *r = role;
+                    }
+                }
+            }
+            Op::RemoveMember { member, .. } => {
+                self.members.retain(|(p, _)| p.sign_pk != member);
+                if member == account.sign_pk() {
+                    self.access_ended_at = Some(seq);
+                }
+            }
+            Op::Rekey { .. } => {}
+            Op::Rename { name } => self.name = name,
+            Op::Content(c) => self.commit_content(c, seq, author),
+        }
+    }
+
+    fn commit_content(&mut self, c: ContentOp, seq: u64, by: [u8; 32]) {
+        let mk = |id, parent: Option<Parent>, name, kind| Node {
+            id,
+            parent: parent.map(|p| p.0),
+            name,
+            kind,
+            trashed: false,
+            created_by: by,
+            created_seq: seq,
+            changed_by: by,
+            changed_seq: seq,
+        };
+        match c {
+            ContentOp::NewFolder { id, parent, name } => {
+                self.nodes.insert(id, mk(id, parent, name, NodeKind::Folder));
+            }
+            ContentOp::PutFile { id, parent, name, version } => {
+                let v = VersionInfo { version, author: by, seq };
+                if let Some(n) = self.nodes.get_mut(&id) {
+                    if let NodeKind::File(vs) = &mut n.kind {
+                        vs.push(v);
+                    }
+                    n.changed_by = by;
+                    n.changed_seq = seq;
+                } else {
+                    self.nodes.insert(id, mk(id, parent, name, NodeKind::File(vec![v])));
+                }
+            }
+            ContentOp::Rename { id, name } => self.touch(&id, seq, by, |n| n.name = name),
+            ContentOp::Move { id, parent } => self.touch(&id, seq, by, |n| n.parent = parent.map(|p| p.0)),
+            ContentOp::Trash { id } => self.touch(&id, seq, by, |n| n.trashed = true),
+            ContentOp::Restore { id } => {
+                let parent_hidden = self.nodes.get(&id).and_then(|n| n.parent).map(|p| self.is_hidden(&p)).unwrap_or(false);
+                self.touch(&id, seq, by, |n| {
+                    n.trashed = false;
+                    if parent_hidden {
+                        n.parent = None;
+                    }
+                });
+            }
+            ContentOp::Purge { id } => {
+                let mut doomed = vec![id];
+                let mut i = 0;
+                while i < doomed.len() {
+                    let d = doomed[i];
+                    doomed.extend(self.nodes.values().filter(|n| n.parent == Some(d)).map(|n| n.id));
+                    i += 1;
+                }
+                for d in doomed {
+                    self.nodes.remove(&d);
+                }
+            }
+        }
+    }
+
+    fn touch(&mut self, id: &NodeId, seq: u64, by: [u8; 32], f: impl FnOnce(&mut Node)) {
+        if let Some(n) = self.nodes.get_mut(id) {
+            f(n);
+            n.changed_by = by;
+            n.changed_seq = seq;
+        }
+    }
+
+    /// Blob ids no longer referenced by any node (after a purge), so an
+    /// owner can delete them from the server.
+    pub fn live_blobs(&self) -> std::collections::BTreeSet<Hash> {
+        let mut s = std::collections::BTreeSet::new();
+        for n in self.nodes.values() {
+            if let NodeKind::File(vs) = &n.kind {
+                for v in vs {
+                    for c in &v.version.chunks {
+                        s.insert(c.blob);
+                    }
+                }
+            }
+        }
+        s
+    }
+}
+
+enum Skip {
+    NoKey,
+    Bad(String),
+}
+
+pub fn check_version(v: &FileVersion) -> Result<(), Error> {
+    let total: u64 = v.chunks.iter().map(|c| u64::from(c.size)).sum();
+    if total != v.size {
+        return Err(Error::Invalid("chunk sizes do not add up to the file size"));
+    }
+    if v.chunks.iter().any(|c| c.size as usize > crate::content::CHUNK_SIZE || c.size == 0) {
+        return Err(Error::Invalid("bad chunk size"));
+    }
+    if v.mime.len() > 255 || v.mime.chars().any(char::is_control) {
+        return Err(Error::Invalid("bad media type"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

@@ -114,7 +114,9 @@ broken hash chain stops the space ("history was tampered with").
 
 ## 7. Server API [draft: shapes settle with the server thread]
 
-Base path `/api/v1`. All state-changing requests need header
+Base path `/api/v1`. **The Rust types are now in `crates/core/src/api.rs`
+[settled names; fields may still grow]; where this table and api.rs differ,
+api.rs wins.** All state-changing requests need header
 `X-Sealstone: 1` (CSRF; forces a CORS preflight) and the session cookie
 `__Host-sealstone` (HttpOnly, Secure, SameSite=Strict, Path=/). Request and
 response bodies are postcard of `sealstone_core::api::*` types (being added
@@ -162,6 +164,28 @@ devices never trust it.
   from the server. Devices keep their last checkpoint and require a
   consistency proof to the next one, and an inclusion proof for every
   entry and identity they use.
+
+## 8a. When rights are checked [settled]
+
+Each space has one total order (seq, hash-chained through `prev`). An
+entry's author must hold the needed role in the state after entries
+`0..seq-1`, as computed by `sealstone_policy::apply`. There are no parents
+or DAGs. An entry that fails is skipped by every device the same way (its
+seq is consumed, nothing else changes). Entries a device can't decrypt
+because it lacks the epoch key stop that device's view of the space at that
+point (it was removed, or was given a bad key).
+
+Every entry header carries `key_commit = H(space, epoch, key)`. A device
+uses an epoch key only if it matches, so an owner can't give two members
+different keys that decrypt one ciphertext to two different things
+(XChaCha20-Poly1305 does not commit to its key).
+
+## 8b. Where trust comes from [settled]
+
+* Log key, witness keys and quorum: compiled into the web bundle at build
+  time from the deployment config. Never fetched at runtime.
+* OPAQUE server identity: the log origin string (`auth::identifiers`).
+* The web bundle itself: served by the server (section 9).
 
 ## 9. Known limits [settled; to be repeated in the README]
 
