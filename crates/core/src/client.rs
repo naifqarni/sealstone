@@ -1292,14 +1292,21 @@ impl Session {
             if self.held.iter().any(|h| h.space == id && h.old_sign_pk == old) {
                 continue;
             }
-            match self.replace_member_in(t, &id, old, false).await? {
+            // One member's broken history must not stop the owner's sync
+            // (SEAL-47): leave them stale and try again next time.
+            let Ok(r) = self.replace_member_in(t, &id, old, false).await else {
+                continue;
+            };
+            match r {
                 Some(new_safety_number) => {
                     // Suspend: the old keys came with the recovery bundle, so
                     // whoever used the code holds them too. Take them out
                     // (new epoch to everyone else) until an owner lets the
                     // person back in (SEAL-44).
                     let role = self.spaces[&id].view.role_of(&old).unwrap_or(Role::Viewer);
-                    self.suspend(t, &id, old, &user).await?;
+                    if self.suspend(t, &id, old, &user).await.is_err() {
+                        continue;
+                    }
                     self.held.push(HeldReplacement { space: id, username: user, old_sign_pk: old, new_safety_number, role });
                 }
                 None => {
