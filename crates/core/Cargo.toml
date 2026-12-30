@@ -7,7 +7,7 @@ version.workspace = true
 
 [features]
 # Only for tests of other crates: OPAQUE without Argon2.
-test-fast-ksf = []
+insecure-test-fast-ksf = []
 
 [dependencies]
 sealstone-policy = { workspace = true, features = ["serde"] }
@@ -24,6 +24,8 @@ libcrux-chacha20poly1305 = "=0.0.12"
 libcrux-hkdf = "=0.0.11"
 libcrux-sha2 = "=0.0.11"
 getrandom = "0.4"
+# Password strength estimate (Dropbox's zxcvbn).
+zxcvbn = "3"
 # OPAQUE (RFC 9807) password authentication: the server never sees the password.
 opaque-ke = { version = "4.0.1", features = ["argon2", "ristretto255"] }
 argon2 = "0.5"
@@ -40,4 +42,4 @@ serde = { workspace = true }
 
 [[test]]
 name = "client_flow"
-required-features = ["test-fast-ksf"]
+required-features = ["insecure-test-fast-ksf"]

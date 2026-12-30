@@ -220,3 +220,13 @@ fn server_append_checks() {
     trailing.push(0);
     assert!(check_append(&head, &trailing, &owner.sign_pk()).is_err());
 }
+
+#[test]
+fn names_refuse_disguises() {
+    for bad in ["report\u{202E}fdp.exe", "a\u{200B}b", "", " lead", "trail ", "a/b", "..", "\u{FEFF}x"] {
+        assert!(check_name(bad).is_err(), "{bad:?}");
+    }
+    for good in ["تقرير ٢٠٢٦.pdf", "Q4 report.xlsx", "naïve résumé.docx"] {
+        check_name(good).unwrap();
+    }
+}

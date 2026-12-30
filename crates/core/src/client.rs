@@ -41,8 +41,9 @@ pub enum ClientError {
     KeyChanged { username: String },
     /// Wrong password (or unknown user: OPAQUE does not say which).
     WrongPassword,
-    /// Not allowed by the space's rules (checked locally before sending).
-    NotAllowed(&'static str),
+    /// Not allowed (checked locally before sending). `code` is stable for
+    /// translations; `message` is the English text.
+    NotAllowed { code: &'static str, message: &'static str },
     /// The item does not exist (or is not visible).
     NotFound,
 }
@@ -61,7 +62,7 @@ impl core::fmt::Display for ClientError {
             ClientError::Check(e) => write!(f, "A security check failed: {e}"),
             ClientError::KeyChanged { username } => write!(f, "{username}'s security keys changed. Check their safety number before you share."),
             ClientError::WrongPassword => f.write_str("That username and password don't match."),
-            ClientError::NotAllowed(m) => f.write_str(m),
+            ClientError::NotAllowed { message, .. } => f.write_str(message),
             ClientError::NotFound => f.write_str("Not found."),
         }
     }
@@ -172,7 +173,7 @@ impl Session {
     // ----- sign-up, sign-in, resume -------------------------------------
 
     pub async fn signup<T: Transport>(t: &T, config: ClientConfig, username: &str, password: &str, invite: Option<String>, now: u64) -> Result<Signup> {
-        check_password(password)?;
+        check_password(password, username)?;
         let (acct, secrets) = Account::create(username, now)?;
         let mut rng = auth::rng();
         let start = ClientRegistration::<Suite>::start(&mut rng, password.as_bytes()).map_err(|_| Error::Invalid("password could not be processed"))?;
@@ -296,10 +297,10 @@ impl Session {
 
     /// Changes the password (keys stay the same). With `new_recovery`, also
     /// replaces the recovery code and returns the new one.
-    pub async fn change_password<T: Transport>(&mut self, t: &T, new_password: &str, new_recovery: bool) -> Result<Option<RecoveryCode>> {
-        check_password(new_password)?;
+    pub async fn change_password<T: Transport>(&mut self, t: &T, current_password: &str, new_password: &str, new_recovery: bool) -> Result<Option<RecoveryCode>> {
+        check_password(new_password, &self.account.username)?;
         let user = self.account.username.clone();
-        let api::Challenge { challenge } = call(t, "/password/challenge", &()).await?;
+        let challenge = self.reauth(t, current_password).await?;
         let (upload, export) = self.register(t, &user, new_password, &challenge, "password-start", "/password/start").await?;
         let bundle_key = auth::bundle_key_from_export(&export, &user);
         let secrets = self.secrets();
@@ -314,6 +315,23 @@ impl Session {
         let _: () = call(t, "/password/finish", &api::PasswordFinish { challenge, registration_upload: upload, password_bundle, recovery_bundle, signature }).await?;
         self.bundle_key = bundle_key;
         Ok(code)
+    }
+
+    /// Re-checks the current password (OPAQUE, no new session) and returns
+    /// a single-use challenge for a sensitive change.
+    pub async fn reauth<T: Transport>(&self, t: &T, password: &str) -> Result<[u8; 32]> {
+        let user = &self.account.username;
+        let mut rng = auth::rng();
+        let start = ClientLogin::<Suite>::start(&mut rng, password.as_bytes()).map_err(|_| Error::Invalid("password could not be processed"))?;
+        let resp: api::LoginStartResponse = call(t, "/reauth/start", &api::LoginStart { username: user.clone(), credential_request: start.message.serialize().to_vec() }).await?;
+        let cr = CredentialResponse::<Suite>::deserialize(&resp.credential_response).map_err(|_| Error::Malformed("credential response"))?;
+        let fin = start
+            .state
+            .finish(&mut rng, password.as_bytes(), cr, ClientLoginFinishParameters::new(Some(auth::CONTEXT), auth::identifiers(user, self.config.server_id()), None))
+            .map_err(|_| ClientError::WrongPassword)?;
+        let api::Challenge { challenge } =
+            call(t, "/reauth/finish", &api::LoginFinish { login_id: resp.login_id, credential_finalization: fin.message.serialize().to_vec() }).await?;
+        Ok(challenge)
     }
 
     async fn register<T: Transport>(&self, t: &T, user: &str, password: &str, challenge: &[u8; 32], step: &str, path: &str) -> Result<(Vec<u8>, Vec<u8>)> {
@@ -341,14 +359,14 @@ impl Session {
     /// Lost password: opens the account with the recovery code, sets a new
     /// password and a new recovery code. Every other session is signed out.
     pub async fn recover<T: Transport>(t: &T, config: ClientConfig, username: &str, code: &str, new_password: &str) -> Result<Signup> {
-        check_password(new_password)?;
+        check_password(new_password, username)?;
         let code = RecoveryCode::parse(code)?;
         let ch: api::RecoveryChallenge = call(t, "/recovery/start", &api::RecoveryStart { username: username.into() }).await?;
         if ch.identity.identity.username != username {
             return Err(Error::Invalid("the server returned someone else's account").into());
         }
         let secrets = account::open_bundle(&ch.recovery_bundle, &code.bundle_key(username)?, username, BundleKind::Recovery)
-            .map_err(|_| ClientError::NotAllowed("That recovery code doesn't open this account."))?;
+            .map_err(|_| ClientError::NotAllowed { code: "recovery_code_wrong", message: "That recovery code doesn't open this account." })?;
         let acct = Account::from_secrets(ch.identity.identity.clone(), &secrets)?;
         // A throwaway session object, only to reuse the registration code.
         let tmp = Session::from_info(
@@ -595,7 +613,7 @@ impl Session {
             self.sync_space(t, id).await?;
             let view = &self.spaces[id].view;
             if view.access_ended_at.is_some() {
-                return Err(ClientError::NotAllowed("You no longer have access to this space."));
+                return Err(ClientError::NotAllowed { code: "access_ended", message: "You no longer have access to this space." });
             }
             let (entry, acl) = make(view, &self.account)?;
             let seq = entry.header.seq;
@@ -621,15 +639,16 @@ impl Session {
     }
 
     fn keyring(view: &SpaceView) -> Result<space::Keyring> {
-        view.keyring().ok_or(ClientError::NotAllowed("This device doesn't have this space's keys."))
+        view.keyring().ok_or(ClientError::NotAllowed { code: "no_keys", message: "This device doesn't have this space's keys." })
     }
 
     fn require(view: &SpaceView, me: &[u8; 32], need_owner: bool) -> Result<()> {
         match view.role_of(me) {
             Some(Role::Owner) => Ok(()),
             Some(Role::Editor) if !need_owner => Ok(()),
-            Some(_) => Err(ClientError::NotAllowed(if need_owner { "Only owners can do that." } else { "You can only view this space." })),
-            None => Err(ClientError::NotAllowed("You are not a member of this space.")),
+            Some(_) if need_owner => Err(ClientError::NotAllowed { code: "owner_only", message: "Only owners can do that." }),
+            Some(_) => Err(ClientError::NotAllowed { code: "view_only", message: "You can only view this space." }),
+            None => Err(ClientError::NotAllowed { code: "not_member", message: "You are not a member of this space." }),
         }
     }
 
@@ -757,7 +776,7 @@ impl Session {
 
     pub async fn share<T: Transport>(&mut self, t: &T, id: &SpaceId, username: &str, role: Role) -> Result<()> {
         if self.space(id).is_some_and(|v| v.personal) {
-            return Err(ClientError::NotAllowed("Your personal space can't be shared. Make a shared space instead."));
+            return Err(ClientError::NotAllowed { code: "personal_not_shareable", message: "Your personal space can't be shared. Make a shared space instead." });
         }
         let rec = self.lookup(t, username).await?;
         let l: api::IdentityLookup = fetch(t, &format!("/identities/{username}")).await?;
@@ -769,7 +788,7 @@ impl Session {
         self.append(t, id, |v, a| {
             Self::require(v, &a.sign_pk(), true)?;
             if v.role_of(&rec.identity.sign_pk).is_some() {
-                return Err(ClientError::NotAllowed("They are already a member."));
+                return Err(ClientError::NotAllowed { code: "already_member", message: "They are already a member." });
             }
             let ring = Self::keyring(v)?;
             let e = v.writer(a, &ring).add_member(&rec, role, log_index)?;
@@ -799,7 +818,7 @@ impl Session {
             Self::require(v, &a.sign_pk(), true)?;
             let (gone, _) = v.members.iter().find(|(p, _)| p.username == user).ok_or(ClientError::NotFound)?;
             if gone.sign_pk == a.sign_pk() {
-                return Err(ClientError::NotAllowed("Ask another owner to remove you."));
+                return Err(ClientError::NotAllowed { code: "no_self_removal", message: "Ask another owner to remove you." });
             }
             let rest: Vec<&PublicIdentity> = v.members.iter().filter(|(p, _)| p.sign_pk != gone.sign_pk).map(|(p, _)| p).collect();
             let ring = Self::keyring(v)?;
@@ -833,14 +852,19 @@ impl Session {
     }
 }
 
-/// Minimum password rules: long enough, not obviously weak. OPAQUE and
-/// Argon2 protect the rest.
-pub fn check_password(p: &str) -> Result<()> {
+/// Password rules. Whoever runs the server holds what's needed to guess
+/// passwords offline (as with any password-based end-to-end encryption),
+/// so a password must resist that: at least 12 characters and an estimated
+/// 10^10 guesses or more (zxcvbn score 4), with Argon2id (64 MiB) per guess.
+pub fn check_password(p: &str, username: &str) -> Result<()> {
     if p.chars().count() < 12 {
-        return Err(ClientError::NotAllowed("Use at least 12 characters. A short sentence works well."));
+        return Err(ClientError::NotAllowed { code: "password_too_short", message: "Use at least 12 characters. A short sentence works well." });
     }
     if p.len() > 1024 {
-        return Err(ClientError::NotAllowed("That password is too long."));
+        return Err(ClientError::NotAllowed { code: "password_too_long", message: "That password is too long." });
+    }
+    if zxcvbn::zxcvbn(p, &[username, "sealstone"]).score() < zxcvbn::Score::Four {
+        return Err(ClientError::NotAllowed { code: "password_weak", message: "That password is too easy to guess. Add a few uncommon words." });
     }
     Ok(())
 }
