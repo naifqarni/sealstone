@@ -34,8 +34,11 @@ trap 'rm -rf "$tmp"' EXIT
 for m in "${mutations[@]}"; do
   sed "$m" "$src" > "$tmp/lib.rs"
   if cmp -s "$src" "$tmp/lib.rs"; then echo "mutation did not apply: $m"; exit 1; fi
-  if verus "$tmp/lib.rs" --crate-type=lib --triggers-mode silent >/dev/null 2>&1; then
-    echo "mutation was NOT caught by the proofs: $m"; exit 1
+  # Caught means the mutant still compiles and Verus reports at least one
+  # failed proof; a compile error or crash proves nothing.
+  mout=$(verus "$tmp/lib.rs" --crate-type=lib --triggers-mode silent 2>&1 || true)
+  if ! echo "$mout" | grep -Eq "^verification results:: [0-9]+ verified, [1-9][0-9]* errors?"; then
+    echo "mutation was NOT caught by the proofs (or did not compile): $m"; echo "$mout" | tail -20; exit 1
   fi
 done
 echo "all ${#mutations[@]} mutations caught"
