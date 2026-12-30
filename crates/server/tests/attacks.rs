@@ -600,9 +600,15 @@ async fn signed_in_traffic_is_limited_by_account_and_forged_cookies_buy_nothing(
     for i in 0..600 {
         assert_eq!(status(d.get("/session").await), 200, "request {i}");
     }
-    // A made-up session cookie is charged to the per-address limit.
+    // A made-up session cookie is charged to the per-address limit, and once
+    // that is used up it is refused before any handler runs: past the limit,
+    // sign-in starts store no login attempts.
     let forged = reqwest::Client::new();
     let cookie = format!("{}={}", sealstone_server::session::COOKIE_DEV, "00".repeat(32));
+    let attempts = || async {
+        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM login_attempts").fetch_one(&srv.state.db).await.unwrap();
+        n
+    };
     let mut limited = 0;
     for _ in 0..400 {
         let r = forged.get(d.url("/log/checkpoint")).header("cookie", &cookie).send().await.unwrap();
@@ -611,6 +617,21 @@ async fn signed_in_traffic_is_limited_by_account_and_forged_cookies_buy_nothing(
         }
     }
     assert!(limited >= 50, "forged cookies were limited only {limited} times");
+    let before = attempts().await;
+    let start = fixed::encode(&api::LoginStart { username: "sara".into(), credential_request: vec![0; 96] });
+    for _ in 0..20 {
+        let r = forged
+            .post(d.url("/login/start"))
+            .header("cookie", &cookie)
+            .header(api::CSRF_HEADER, api::CSRF_VALUE)
+            .header("content-type", api::CONTENT_TYPE)
+            .body(start.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 429);
+    }
+    assert_eq!(attempts().await, before, "refused requests did work");
     // The account's own budget is separate from that address's.
     assert_eq!(status(d.get("/session").await), 200);
 }

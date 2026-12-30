@@ -1,6 +1,5 @@
 //! HTTP routing and cross-cutting protections.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
@@ -105,7 +104,7 @@ pub fn router(state: AppState) -> Router {
             .layer(CatchPanicLayer::new())
             .layer(TraceLayer::new_for_http())
             .layer(tower::limit::ConcurrencyLimitLayer::new(limits::MAX_CONCURRENT_REQUESTS))
-            .layer(middleware::from_fn_with_state(Arc::clone(&state.limits), rate::per_ip_layer))
+            .layer(middleware::from_fn_with_state(state.clone(), rate::per_ip_layer))
             .layer(SetResponseHeaderLayer::overriding(header::STRICT_TRANSPORT_SECURITY, HeaderValue::from_static(hsts)))
             .layer(SetResponseHeaderLayer::overriding(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")))
             .layer(SetResponseHeaderLayer::overriding(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer")))

@@ -5,7 +5,6 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU32;
-use std::sync::Arc;
 
 use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::request::Parts;
@@ -220,56 +219,44 @@ impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
     }
 }
 
-/// Set by the session extractor once a request's session checks out (and
-/// its account's limit allows it).
-#[derive(Clone, Default)]
-pub struct SignedIn(Arc<std::sync::atomic::AtomicBool>);
-
-impl SignedIn {
-    pub fn set(&self) {
-        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-    fn get(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Relaxed)
-    }
-}
-
-/// Middleware: resolve the client address, then apply the limits. Requests
-/// without a session cookie use the per-address limit. Requests with one
-/// pass a much higher per-address ceiling first; the session extractor
-/// then counts them by account. If no valid session turned up (a forged or
-/// expired cookie, or a route that needs none), the request is charged to
-/// the per-address limit afterwards, so a made-up cookie buys nothing once
-/// that limit runs out.
+/// Middleware: resolve the client address, then apply the limits before
+/// any handler runs. Requests without a session cookie use the per-address
+/// limit. Requests with one pass a much higher per-address ceiling, then the
+/// session is looked up (one indexed query, reused by the extractor): a
+/// live session is counted by account, anything else (a forged or expired
+/// cookie) by the per-address limit, so a made-up cookie buys nothing.
 pub async fn per_ip_layer(
-    axum::extract::State(lim): axum::extract::State<Arc<Limiters>>,
+    axum::extract::State(state): axum::extract::State<crate::state::AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
+    let lim = &state.limits;
     let xff = req.headers().get("x-forwarded-for").and_then(|v| v.to_str().ok());
     let ip = lim.client_ip(peer.ip(), xff);
     let key = rate_key(ip);
     req.extensions_mut().insert(ClientIp(ip));
-    if !lim.has_session_cookie(req.headers()) {
-        if let Err(e) = check(&lim.per_ip, &key) {
-            return e.into_response();
+    let charged = if !lim.has_session_cookie(req.headers()) {
+        check(&lim.per_ip, &key)
+    } else {
+        match check(&lim.per_ip_signed_in, &key) {
+            Err(e) => Err(e),
+            Ok(()) => match crate::session::resolve(&state, req.headers()).await {
+                Err(e) => Err(e),
+                Ok(Some(s)) => {
+                    let r = check(&lim.per_account, &s.account_id);
+                    req.extensions_mut().insert(s);
+                    r
+                }
+                Ok(None) => check(&lim.per_ip, &key),
+            },
         }
-        return next.run(req).await;
-    }
-    if let Err(e) = check(&lim.per_ip_signed_in, &key) {
+    };
+    if let Err(e) = charged {
         return e.into_response();
     }
-    let signed_in = SignedIn::default();
-    req.extensions_mut().insert(signed_in.clone());
-    let resp = next.run(req).await;
-    if !signed_in.get()
-        && let Err(e) = check(&lim.per_ip, &key)
-    {
-        return e.into_response();
-    }
-    resp
+    next.run(req).await
 }
 
 #[cfg(test)]
