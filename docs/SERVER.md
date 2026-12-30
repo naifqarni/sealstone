@@ -110,6 +110,9 @@ throttling and the audit log all use that address. So:
   trusted. Caddy, for one, drops an incoming `X-Forwarded-For` unless its
   `trusted_proxies` names the proxy in front of it. Without that, Sealstone
   sees only nginx's address, and all clients share one rate limit.
+- Each entry in the header must be a bare IP address (no `:port`, no
+  `[brackets]`). If the server can't read an entry it stops at the last
+  trusted hop, and then every client shares one rate limit.
 - Never trust an address or range that outside clients can connect from.
   Otherwise they could pick their own address and get around the sign-in
   limits.
@@ -120,6 +123,11 @@ There are two ways to connect, depending on where the proxy runs:
 |---|---|---|
 | On the host itself (a package nginx or Caddy) | `http://127.0.0.1:8088`, with `SEALSTONE_BEHIND_PROXY=8088` | `172.31.250.1/32` (written by `install.sh`): loopback connections arrive from the Docker network's gateway |
 | In a Docker container | Install with `SEALSTONE_BEHIND_PROXY=container`. Attach that container to the `sealstone_edge` network (`networks: { sealstone_edge: { external: true } }` in its compose file) and proxy to `http://server:8080`. | the default `172.31.250.0/24`. Only the server and the proxies you attach are on that network. |
+
+The loopback mode needs Docker 28 or later. Older Docker could let another
+machine on the same network reach ports published on `127.0.0.1`. Those
+connections would arrive from the trusted gateway and could set their own
+address.
 
 A container cannot reach the host's `127.0.0.1`, so the first way doesn't
 work for a containerised proxy. Don't publish the port on `0.0.0.0` to get
