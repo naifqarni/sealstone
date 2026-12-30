@@ -133,6 +133,12 @@ pub enum ClientError {
     KeyChanged(String),
     #[error("your session has ended")]
     SignedOut,
+    #[error("an invite code is needed")]
+    InviteNeeded,
+    /// What this browser remembered about the server contradicts what the
+    /// server shows now: a rollback or a swapped key. Never retried.
+    #[error("the server's history contradicts what this browser saw before")]
+    TrustConflict,
     /// Refused by the core's rules or the server, with a stable code. The
     /// message is the core's own compiled-in English text, or empty when
     /// the refusal came from the server (whose words are never shown).
@@ -145,13 +151,53 @@ pub enum ClientError {
 pub type Result<T> = std::result::Result<T, ClientError>;
 
 
+/// A device holding this account's keys.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Device {
+    pub id: Id,
+    pub name: String,
+    pub added: u64,
+    pub last_seen: u64,
+    pub this_one: bool,
+}
+
+/// A new browser asking for this account's keys.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceRequest {
+    pub id: Id,
+    pub name: String,
+    pub asked: u64,
+    pub expires: u64,
+}
+
+/// What signing in led to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SignedIn {
+    Ready(Account),
+    /// The password was right, but this browser holds no keys yet.
+    NeedsApproval { username: String },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Cmd {
     Current,
-    Signup { username: String, password: String },
+    Signup { username: String, password: String, invite: Option<String> },
+    /// Checks one group of the recovery code just shown (1-based).
+    ConfirmCode { group: u8, typed: String },
     Login { username: String, password: String },
+    /// On a browser waiting for approval: ask, and get the code to show.
+    RequestDevice,
+    /// On a browser waiting for approval: has another device said yes?
+    PollDevice,
+    CancelPending,
     Recover { username: String, code: String, new_password: String },
-    Logout,
+    /// `forget` also deletes this browser's device keys.
+    Logout { forget: bool },
+    Devices,
+    RemoveDevice { id: Id },
+    DeviceRequests,
+    /// Approves the request whose code matches what the person typed.
+    ApproveDevice { id: Id, code: String },
     Sessions,
     EndSession { id: Id },
     NewRecoveryCode { password: String },
@@ -181,8 +227,15 @@ pub enum Cmd {
 pub enum Reply {
     Done,
     Account(Option<Account>),
-    AccountAndCode(Account, String),
-    Code(String),
+    SignedIn(SignedIn),
+    /// The account, and the recovery code to show once, with the group the
+    /// person must type back.
+    AccountAndCode(Account, String, u8),
+    Confirmed(bool),
+    ApprovalCode { code: String, expires: u64 },
+    Devices(Vec<Device>),
+    DeviceRequests(Vec<DeviceRequest>),
+    CodeToConfirm(String, u8),
     Sessions(Vec<Session>),
     Person(Person),
     Strength { score: u8, ok: bool },

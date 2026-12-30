@@ -33,6 +33,8 @@ struct State {
     spaces: Vec<SpaceRec>,
     next: u64,
     sessions: Vec<Session>,
+    last_code: Option<String>,
+    pending: Option<(String, u32)>,
 }
 
 #[derive(Default)]
@@ -204,28 +206,90 @@ impl DriveClient for FakeClient {
         Some(Account { username: me.clone(), safety_number: a.safety.clone() })
     }
 
-    async fn create_account(&self, username: &str, password: &str) -> Result<(Account, String)> {
+    async fn create_account(&self, username: &str, password: &str, _invite: Option<&str>) -> Result<(Account, String, u8)> {
         self.wait().await;
         check_username(username)?;
         if self.st.borrow().accounts.contains_key(username) {
             return Err(ClientError::UsernameTaken);
         }
-        let out = self.make_account(username, password);
+        let (a, c) = self.make_account(username, password);
         self.start_session(username);
-        Ok(out)
+        self.st.borrow_mut().last_code = Some(c.clone());
+        Ok((a, c, 3))
     }
 
-    async fn sign_in(&self, username: &str, password: &str) -> Result<Account> {
+    async fn confirm_code(&self, group: u8, typed: &str) -> bool {
+        let st = self.st.borrow();
+        let Some(c) = st.last_code.as_ref() else { return false };
+        c.split('-').nth(group as usize - 1).is_some_and(|g| normalize_code(g) == normalize_code(typed))
+    }
+
+    async fn sign_in(&self, username: &str, password: &str) -> Result<SignedIn> {
         self.wait().await;
         let ok = self.st.borrow().accounts.get(username).is_some_and(|a| a.password == password);
         if !ok {
             return Err(ClientError::BadCredentials);
         }
+        if username.starts_with("new") {
+            self.st.borrow_mut().pending = Some((username.to_string(), 0));
+            return Ok(SignedIn::NeedsApproval { username: username.into() });
+        }
         self.start_session(username);
-        Ok(self.current().await.unwrap())
+        Ok(SignedIn::Ready(self.current().await.unwrap()))
     }
 
-    async fn recover(&self, username: &str, code: &str, new_password: &str) -> Result<(Account, String)> {
+    async fn request_device(&self) -> Result<(String, u64)> {
+        self.wait().await;
+        Ok(("7QK4-M2XD-9HBT-WC3N-ZR6P-JF8V-KA".into(), now() + 600))
+    }
+
+    async fn poll_device(&self) -> Result<Option<Account>> {
+        let user = {
+            let mut st = self.st.borrow_mut();
+            let Some((u, n)) = st.pending.as_mut() else { return Err(ClientError::SignedOut) };
+            *n += 1;
+            if *n < 4 {
+                return Ok(None);
+            }
+            u.clone()
+        };
+        self.st.borrow_mut().pending = None;
+        self.start_session(&user);
+        Ok(self.current().await)
+    }
+
+    async fn cancel_pending(&self) {
+        self.st.borrow_mut().pending = None;
+    }
+
+    async fn devices(&self) -> Result<Vec<Device>> {
+        self.wait().await;
+        Ok(vec![
+            Device { id: "d1".into(), name: "Chrome · Linux".into(), added: now() - 3600, last_seen: now(), this_one: true },
+            Device { id: "d2".into(), name: "Safari · iPhone".into(), added: now() - 86_400 * 9, last_seen: now() - 86_400, this_one: false },
+        ])
+    }
+
+    async fn remove_device(&self, _id: &str) -> Result<()> {
+        self.wait().await;
+        Ok(())
+    }
+
+    async fn device_requests(&self) -> Result<Vec<DeviceRequest>> {
+        self.wait().await;
+        Ok(vec![DeviceRequest { id: "r1".into(), name: "Firefox · Windows".into(), asked: now() - 40, expires: now() + 560 }])
+    }
+
+    async fn approve_device(&self, _id: &str, code: &str) -> Result<()> {
+        self.wait().await;
+        if normalize_code(code) == normalize_code("7QK4-M2XD-9HBT-WC3N-ZR6P-JF8V-KA") {
+            Ok(())
+        } else {
+            Err(ClientError::Refused { code: "device_code_mismatch".into(), message: "That code doesn't match this request. Don't approve it.".into() })
+        }
+    }
+
+    async fn recover(&self, username: &str, code: &str, new_password: &str) -> Result<(Account, String, u8)> {
         self.wait().await;
         let fresh = {
             let mut st = self.st.borrow_mut();
@@ -242,10 +306,11 @@ impl DriveClient for FakeClient {
             a.recovery = normalize_code(&fresh);
         }
         self.start_session(username);
-        Ok((self.current().await.unwrap(), fresh))
+        self.st.borrow_mut().last_code = Some(fresh.clone());
+        Ok((self.current().await.unwrap(), fresh, 5))
     }
 
-    async fn sign_out(&self) {
+    async fn sign_out(&self, _forget: bool) {
         let mut st = self.st.borrow_mut();
         st.me = None;
         st.sessions.clear();
@@ -263,7 +328,7 @@ impl DriveClient for FakeClient {
         Ok(())
     }
 
-    async fn new_recovery_code(&self, password: &str) -> Result<String> {
+    async fn new_recovery_code(&self, password: &str) -> Result<(String, u8)> {
         self.wait().await;
         let me = self.me()?;
         let fresh = {
@@ -277,7 +342,9 @@ impl DriveClient for FakeClient {
             return Err(ClientError::BadCredentials);
         }
         a.recovery = normalize_code(&fresh);
-        Ok(fresh)
+        drop(st);
+        self.st.borrow_mut().last_code = Some(fresh.clone());
+        Ok((fresh, 2))
     }
 
     async fn change_password(&self, old: &str, new: &str) -> Result<()> {

@@ -217,6 +217,44 @@ strings! {
     Strength3 => "Almost there: add another word", "اقتربت: أضف كلمة أخرى";
     Strength4 => "Strong", "قوية";
     ErrMessage => "The server refused this request.", "رفض الخادم هذا الطلب.";
+    InviteCode => "Invite code", "رمز الدعوة";
+    InviteHint => "This server only lets people with an invite create accounts.", "يسمح هذا الخادم بإنشاء الحسابات لمن لديهم دعوة فقط.";
+    ErrInviteNeeded => "Enter a valid invite code from your administrator.", "أدخل رمز دعوة صالحًا من المسؤول.";
+    ErrTrustConflict => "The server's history contradicts what this browser saw before.", "يتعارض سجل الخادم مع ما رآه هذا المتصفح سابقًا.";
+    ConfirmTitle => "Check you kept it", "تأكد من أنك حفظته";
+    ConfirmBody => "Type group {} of your recovery code, from where you stored it.", "اكتب المجموعة رقم {} من رمز الاسترداد، من المكان الذي حفظته فيه.";
+    GroupLabel => "Group", "المجموعة";
+    GroupWrong => "That doesn't match. Check the code you stored.", "غير مطابق. تحقق من الرمز الذي حفظته.";
+    ApproveThisTitle => "Approve this browser", "اعتمد هذا المتصفح";
+    ApproveThisBody => "Your password is right. This browser doesn't hold your keys yet, so a device you already use has to hand them over.", "كلمة المرور صحيحة. هذا المتصفح لا يحمل مفاتيحك بعد، لذا يجب أن يسلّمها جهاز تستخدمه بالفعل.";
+    ApproveStep1 => "On a device where you're signed in, open Settings.", "على جهاز سجّلت الدخول فيه، افتح الإعدادات.";
+    ApproveStep2 => "Under Devices, choose Approve a new device.", "ضمن الأجهزة، اختر «اعتماد جهاز جديد».";
+    ApproveStep3 => "Scan this code, or type the letters below.", "امسح هذا الرمز، أو اكتب الأحرف أدناه.";
+    WaitingUntil => "Waiting for approval. The code works until {}.", "بانتظار الاعتماد. يعمل الرمز حتى {}.";
+    AskAgain => "Ask again", "اطلب مجددًا";
+    NoOtherDevice => "No other device? Use your recovery code", "لا يوجد جهاز آخر؟ استخدم رمز الاسترداد";
+    ApproveTitle => "Approve a new device", "اعتماد جهاز جديد";
+    ApproveWarning => "Only enter a code shown on a device you're holding right now. Anyone you approve can open all your files.", "لا تُدخل إلا رمزًا ظاهرًا على جهاز تمسكه الآن. من تعتمده يستطيع فتح كل ملفاتك.";
+    NoRequests => "No device is asking right now. Sign in on the new device first; its request shows here.", "لا يوجد جهاز يطلب الآن. سجّل الدخول على الجهاز الجديد أولًا؛ سيظهر طلبه هنا.";
+    AskedAt => "Asked {}", "طلب {}";
+    TheirCode => "Code shown on the new device", "الرمز الظاهر على الجهاز الجديد";
+    TheirCodeHint => "26 letters and digits. Dashes and spaces don't matter.", "٢٦ حرفًا ورقمًا. لا تهم الشرطات والمسافات.";
+    ApproveButton => "Approve", "اعتماد";
+    Approved => "Device approved", "تم اعتماد الجهاز";
+    ApprovedName => "{} is approved", "تم اعتماد {}";
+    ApprovedBody => "It is opening your files now. You can remove it any time under Devices.", "إنه يفتح ملفاتك الآن. يمكنك إزالته في أي وقت من قسم الأجهزة.";
+    AlarmTitle => "Sealstone stopped to protect you", "توقف Sealstone لحمايتك";
+    AlarmBody => "The server is showing this browser an older or different history than it saw before. That can mean the server was tampered with.", "يعرض الخادم على هذا المتصفح سجلًا أقدم أو مختلفًا عمّا رآه سابقًا. قد يعني ذلك أن الخادم تعرّض للعبث.";
+    AlarmWhat => "Nothing was changed. Don't sign in again from this browser; tell your administrator, and include the time this happened.", "لم يتغير شيء. لا تسجّل الدخول مجددًا من هذا المتصفح؛ أبلغ المسؤول واذكر وقت حدوث ذلك.";
+    Devices => "Devices", "الأجهزة";
+    DevicesHelp => "Browsers that hold your keys. Remove any you don't recognise. A device stolen while it was unlocked keeps the keys it already has.", "المتصفحات التي تحمل مفاتيحك. أزل أي جهاز لا تعرفه. الجهاز المسروق وهو مفتوح يحتفظ بالمفاتيح التي لديه.";
+    ApproveNew => "Approve a new device", "اعتماد جهاز جديد";
+    Added => "Added {}", "أُضيف {}";
+    RemoveDeviceTitle => "Remove {}?", "إزالة {}؟";
+    RemoveDeviceBody => "It's signed out and its copy of your keys is deleted from the server. If it was stolen while unlocked, it keeps what it already had.", "سيُسجَّل خروجه وتُحذف نسخة مفاتيحه من الخادم. إذا سُرق وهو مفتوح، يحتفظ بما لديه.";
+    SignOutForget => "Sign out and forget this browser", "تسجيل الخروج ونسيان هذا المتصفح";
+    ErrDeviceCode => "That code doesn't match this request. Don't approve it.", "الرمز لا يطابق هذا الطلب. لا تعتمده.";
+    ErrDeviceExpired => "This request has expired. Ask again on the new device.", "انتهت صلاحية هذا الطلب. اطلب مجددًا على الجهاز الجديد.";
     NotFoundTitle => "This page doesn't exist", "هذه الصفحة غير موجودة";
     GoHome => "Go to my files", "اذهب إلى ملفاتي";
 }
@@ -274,6 +312,8 @@ pub fn err_key(e: &crate::client::ClientError) -> K {
         Offline => K::ErrOffline,
         KeyChanged(_) => K::ErrKeyChanged,
         SignedOut => K::ErrSignedOut,
+        InviteNeeded => K::ErrInviteNeeded,
+        TrustConflict => K::ErrTrustConflict,
         Refused { code, .. } => code_key(code),
         Other(_) => K::ErrOther,
     }
@@ -297,6 +337,8 @@ fn code_key(code: &str) -> K {
         "rate_limited" => K::ErrRateLimited,
         "quota_exceeded" => K::ErrQuota,
         "username_taken" => K::ErrUsernameTaken,
+        "device_code_mismatch" => K::ErrDeviceCode,
+        "device_request_expired" => K::ErrDeviceExpired,
         _ => K::ErrMessage,
     }
 }

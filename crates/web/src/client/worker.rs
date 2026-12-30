@@ -111,18 +111,43 @@ impl DriveClient for WorkerClient {
             _ => None,
         }
     }
-    async fn create_account(&self, username: &str, password: &str) -> Result<(Account, String)> {
-        expect!(self.send(Cmd::Signup { username: username.into(), password: password.into() }).await, Reply::AccountAndCode(a, c) => (a, c))
+    async fn create_account(&self, username: &str, password: &str, invite: Option<&str>) -> Result<(Account, String, u8)> {
+        expect!(self.send(Cmd::Signup { username: username.into(), password: password.into(), invite: invite.map(Into::into) }).await,
+            Reply::AccountAndCode(a, c, g) => (a, c, g))
     }
-    async fn sign_in(&self, username: &str, password: &str) -> Result<Account> {
-        expect!(self.send(Cmd::Login { username: username.into(), password: password.into() }).await, Reply::Account(Some(a)) => a)
+    async fn confirm_code(&self, group: u8, typed: &str) -> bool {
+        matches!(self.send(Cmd::ConfirmCode { group, typed: typed.into() }).await, Ok(Reply::Confirmed(true)))
     }
-    async fn recover(&self, username: &str, code: &str, new_password: &str) -> Result<(Account, String)> {
+    async fn sign_in(&self, username: &str, password: &str) -> Result<SignedIn> {
+        expect!(self.send(Cmd::Login { username: username.into(), password: password.into() }).await, Reply::SignedIn(s) => s)
+    }
+    async fn request_device(&self) -> Result<(String, u64)> {
+        expect!(self.send(Cmd::RequestDevice).await, Reply::ApprovalCode { code, expires } => (code, expires))
+    }
+    async fn poll_device(&self) -> Result<Option<Account>> {
+        expect!(self.send(Cmd::PollDevice).await, Reply::Account(a) => a)
+    }
+    async fn cancel_pending(&self) {
+        let _ = self.send(Cmd::CancelPending).await;
+    }
+    async fn recover(&self, username: &str, code: &str, new_password: &str) -> Result<(Account, String, u8)> {
         expect!(self.send(Cmd::Recover { username: username.into(), code: code.into(), new_password: new_password.into() }).await,
-            Reply::AccountAndCode(a, c) => (a, c))
+            Reply::AccountAndCode(a, c, g) => (a, c, g))
     }
-    async fn sign_out(&self) {
-        let _ = self.send(Cmd::Logout).await;
+    async fn sign_out(&self, forget: bool) {
+        let _ = self.send(Cmd::Logout { forget }).await;
+    }
+    async fn devices(&self) -> Result<Vec<Device>> {
+        expect!(self.send(Cmd::Devices).await, Reply::Devices(v) => v)
+    }
+    async fn remove_device(&self, id: &str) -> Result<()> {
+        expect!(self.send(Cmd::RemoveDevice { id: id.into() }).await, Reply::Done => ())
+    }
+    async fn device_requests(&self) -> Result<Vec<DeviceRequest>> {
+        expect!(self.send(Cmd::DeviceRequests).await, Reply::DeviceRequests(v) => v)
+    }
+    async fn approve_device(&self, id: &str, code: &str) -> Result<()> {
+        expect!(self.send(Cmd::ApproveDevice { id: id.into(), code: code.into() }).await, Reply::Done => ())
     }
     async fn sessions(&self) -> Result<Vec<Session>> {
         expect!(self.send(Cmd::Sessions).await, Reply::Sessions(v) => v)
@@ -130,8 +155,8 @@ impl DriveClient for WorkerClient {
     async fn end_session(&self, id: &str) -> Result<()> {
         expect!(self.send(Cmd::EndSession { id: id.into() }).await, Reply::Done => ())
     }
-    async fn new_recovery_code(&self, password: &str) -> Result<String> {
-        expect!(self.send(Cmd::NewRecoveryCode { password: password.into() }).await, Reply::Code(c) => c)
+    async fn new_recovery_code(&self, password: &str) -> Result<(String, u8)> {
+        expect!(self.send(Cmd::NewRecoveryCode { password: password.into() }).await, Reply::CodeToConfirm(c, g) => (c, g))
     }
     async fn change_password(&self, old: &str, new: &str) -> Result<()> {
         expect!(self.send(Cmd::ChangePassword { old: old.into(), new: new.into() }).await, Reply::Done => ())

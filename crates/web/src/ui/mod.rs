@@ -137,11 +137,11 @@ pub fn Modal(
 
 /// A recovery code, shown in groups, always left to right.
 #[component]
-pub fn CodeBox(code: String) -> impl IntoView {
+pub fn CodeBox(code: String, #[prop(optional)] highlight: usize) -> impl IntoView {
     let groups: Vec<String> = code.split('-').map(String::from).collect();
     view! {
         <div class="codebox" dir="ltr" translate="no" aria-label=code.clone()>
-            {groups.into_iter().map(|g| view! { <span>{g}</span> }).collect_view()}
+            {groups.into_iter().enumerate().map(|(n, g)| view! { <span class:hl=n + 1 == highlight>{g}</span> }).collect_view()}
         </div>
     }
 }

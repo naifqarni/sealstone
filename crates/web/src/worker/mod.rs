@@ -7,7 +7,9 @@ mod transport;
 
 use crate::protocol::{self as p, Cmd, Event, Reply, Request};
 use js_sys::{Array, Object, Reflect, Uint8Array};
-use sealstone_core::client::{self as core, ClientConfig, Session};
+use sealstone_core::account::{DeviceState, RecoveryCode};
+use sealstone_core::client::{self as core, ClientConfig, Login, Pending, Session, Transport, TrustState};
+use unicode_normalization::UnicodeNormalization;
 use sealstone_core::note::{NoteVerifier, TrustPolicy};
 use sealstone_core::space::{NodeKind, Role, SpaceView};
 use std::cell::RefCell;
@@ -26,6 +28,7 @@ fn now() -> u64 {
 
 pub fn parse_trust(text: &str) -> Result<TrustPolicy, String> {
     let (mut origin, mut log, mut witnesses, mut quorum, mut max_age) = (None, None, vec![], None, 86_400u64);
+    let (mut auditors, mut audit_quorum) = (Vec::new(), None::<usize>);
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         let (k, v) = line.split_once(' ').ok_or("bad line")?;
         let v = v.trim();
@@ -35,11 +38,22 @@ pub fn parse_trust(text: &str) -> Result<TrustPolicy, String> {
             "witness" => witnesses.push(NoteVerifier::from_vkey(v).map_err(|e| e.to_string())?),
             "quorum" => quorum = Some(v.parse().map_err(|_| "bad quorum")?),
             "max-age" => max_age = v.parse().map_err(|_| "bad max-age")?,
+            "auditor" => auditors.push(v.to_string()),
+            "audit-quorum" => audit_quorum = Some(v.parse().map_err(|_| "bad audit-quorum")?),
             _ => return Err(format!("unknown key {k}")),
         }
     }
     let origin = origin.ok_or("no origin")?;
-    TrustPolicy::new(&origin, log.ok_or("no log key")?, witnesses, quorum.ok_or("no quorum")?, max_age).map_err(|e| e.to_string())
+    let audit_quorum = audit_quorum.ok_or("no audit-quorum")?;
+    // An auditing witness replays the whole log, so the map of usernames
+    // and space heads is proven, not just "no fork" (SEAL-29). Only a
+    // development build may run without one.
+    if audit_quorum == 0 && !cfg!(debug_assertions) {
+        return Err("a release build needs at least one auditing witness".into());
+    }
+    TrustPolicy::new(&origin, log.ok_or("no log key")?, witnesses, quorum.ok_or("no quorum")?, max_age)
+        .and_then(|p| p.with_auditors(auditors, audit_quorum))
+        .map_err(|e| e.to_string())
 }
 
 fn config() -> Result<ClientConfig, p::ClientError> {
@@ -49,12 +63,17 @@ fn config() -> Result<ClientConfig, p::ClientError> {
 
 struct State {
     session: Option<Session>,
+    /// Signed in with the password, waiting for another device's approval.
+    pending: Option<Pending>,
+    /// The recovery code just shown, until the person confirms a group.
+    shown_code: Option<(RecoveryCode, u8)>,
     /// Spaces whose history failed a check, with the reason.
     broken: BTreeMap<[u8; 32], String>,
 }
 
 thread_local! {
-    static STATE: RefCell<State> = const { RefCell::new(State { session: None, broken: BTreeMap::new() }) };
+    static STATE: RefCell<State> =
+        const { RefCell::new(State { session: None, pending: None, shown_code: None, broken: BTreeMap::new() }) };
 }
 
 /// One command at a time: the core's session is not shared across awaits.
@@ -235,12 +254,70 @@ fn put(s: Session) {
 async fn with_session<R>(f: impl AsyncFnOnce(&mut Session) -> Result<R, p::ClientError>) -> Result<R, p::ClientError> {
     let mut s = take()?;
     let r = f(&mut s).await;
-    if !matches!(r, Err(p::ClientError::SignedOut)) {
-        put(s);
-    } else {
-        let _ = store::clear().await;
+    if matches!(r, Err(p::ClientError::SignedOut)) {
+        let _ = store::delete("reload").await;
+        return r;
     }
+    // Remember what this device has now seen, so it can't be rolled back.
+    let _ = store::put(&format!("trust/{}", s.username()), &s.export_trust().encode()).await;
+    put(s);
     r
+}
+
+/// NFC, as the core requires for every name.
+fn nfc(s: &str) -> String {
+    s.trim().nfc().collect()
+}
+
+fn device_label() -> String {
+    let scope: web_sys::WorkerGlobalScope = js_sys::global().unchecked_into();
+    crate::pages::agent::label(&scope.navigator().user_agent().unwrap_or_default())
+}
+
+async fn load_device(username: &str) -> Option<DeviceState> {
+    let b = store::get(&format!("device/{username}")).await.ok()??;
+    DeviceState::decode(&b).ok()
+}
+
+async fn save_device(d: &DeviceState) {
+    let _ = store::put(&format!("device/{}", d.username), &d.encode()).await;
+}
+
+/// The account is open on this device: load what it remembered, keep the
+/// reload key for this browser session, and hold the session.
+async fn opened(mut s: Session, fresh_device: bool) -> Result<p::Account, p::ClientError> {
+    let user = s.username().to_string();
+    if !fresh_device {
+        if let Ok(Some(b)) = store::get(&format!("trust/{user}")).await {
+            let state = TrustState::decode(&b).map_err(|_| p::ClientError::TrustConflict)?;
+            s.import_trust(&state).map_err(|_| p::ClientError::TrustConflict)?;
+        }
+    }
+    let mut rec = user.as_bytes().to_vec();
+    rec.push(0);
+    rec.extend_from_slice(&s.reload_key());
+    let _ = store::put("reload", &rec).await;
+    rec.iter_mut().for_each(|b| *b = 0);
+    let a = account(&s);
+    put(s);
+    Ok(a)
+}
+
+fn keep_code(code: RecoveryCode) -> (String, u8) {
+    let mut b = [0u8; 1];
+    let _ = getrandom_byte(&mut b);
+    let group = 1 + b[0] % 8;
+    let shown = code.display();
+    STATE.with(|st| st.borrow_mut().shown_code = Some((code, group)));
+    (shown, group)
+}
+
+fn getrandom_byte(b: &mut [u8; 1]) -> Option<()> {
+    let scope: web_sys::WorkerGlobalScope = js_sys::global().unchecked_into();
+    let arr = Uint8Array::new_with_length(1);
+    scope.crypto().ok()?.get_random_values_with_array_buffer_view(&arr).ok()?;
+    b[0] = arr.get_index(0);
+    Some(())
 }
 
 async fn sync(t: &Fetch, s: &mut Session, space: &[u8; 32]) -> Result<(), p::ClientError> {
@@ -257,61 +334,167 @@ async fn sync(t: &Fetch, s: &mut Session, space: &[u8; 32]) -> Result<(), p::Cli
     }
 }
 
-async fn signed_in(s: Session) -> p::Account {
-    let a = account(&s);
-    let _ = store::save(&s.local_unlock()).await;
-    put(s);
-    a
-}
-
 async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
     match cmd {
         Cmd::Current => {
             if let Some(a) = STATE.with(|s| s.borrow().session.as_ref().map(account)) {
                 return Ok(Reply::Account(Some(a)));
             }
-            let Ok(Some(local)) = store::load().await else { return Ok(Reply::Account(None)) };
-            match Session::resume(t, config()?, &local).await {
-                Ok(s) => {
-                    let a = account(&s);
-                    put(s);
-                    Ok(Reply::Account(Some(a)))
-                }
+            let Ok(Some(rec)) = store::get("reload").await else { return Ok(Reply::Account(None)) };
+            let Some(split) = rec.iter().position(|&b| b == 0) else { return Ok(Reply::Account(None)) };
+            let user = String::from_utf8_lossy(&rec[..split]).into_owned();
+            let Ok(key) = <[u8; 32]>::try_from(&rec[split + 1..]) else { return Ok(Reply::Account(None)) };
+            let Some(device) = load_device(&user).await else { return Ok(Reply::Account(None)) };
+            match Session::resume(t, config()?, &device, &key).await {
+                Ok(s) => Ok(Reply::Account(Some(opened(s, false).await?))),
                 Err(_) => {
-                    let _ = store::clear().await;
+                    let _ = store::delete("reload").await;
                     Ok(Reply::Account(None))
                 }
             }
         }
-        Cmd::Signup { username, password } => {
+        Cmd::Signup { username, password, invite } => {
             sealstone_core::identity::check_username(&username).map_err(|_| p::ClientError::BadUsername)?;
-            let r = Session::signup(t, config()?, &username, &password, None, now()).await.map_err(map_err)?;
-            let code = r.recovery_code.display();
-            Ok(Reply::AccountAndCode(signed_in(r.session).await, code))
+            let invite = invite.map(|i| i.trim().to_string()).filter(|i| !i.is_empty());
+            let r = Session::signup(t, config()?, &username, &password, invite, &device_label(), now()).await.map_err(|e| match e {
+                core::ClientError::Server { code, .. } if code == "invite_required" || code == "invite_invalid" || code == "bad_invite" => {
+                    p::ClientError::InviteNeeded
+                }
+                e => map_err(e),
+            })?;
+            save_device(&r.device).await;
+            let a = opened(r.session, true).await?;
+            let (code, group) = keep_code(r.recovery_code);
+            Ok(Reply::AccountAndCode(a, code, group))
+        }
+        Cmd::ConfirmCode { group, typed } => {
+            let ok = STATE.with(|st| {
+                let mut st = st.borrow_mut();
+                let ok = st.shown_code.as_ref().is_some_and(|(c, g)| *g == group && c.confirm_group(group as usize, &typed));
+                if ok {
+                    st.shown_code = None;
+                }
+                ok
+            });
+            Ok(Reply::Confirmed(ok))
         }
         Cmd::Login { username, password } => {
+            let username = username.trim().to_lowercase();
             if sealstone_core::identity::check_username(&username).is_err() {
                 return Err(p::ClientError::BadCredentials);
             }
-            let s = Session::login(t, config()?, &username, &password).await.map_err(map_err)?;
-            Ok(Reply::Account(Some(signed_in(s).await)))
+            let device = load_device(&username).await;
+            match Session::login(t, config()?, &username, &password, device.as_ref()).await.map_err(map_err)? {
+                Login::Ready(s) => Ok(Reply::SignedIn(p::SignedIn::Ready(opened(s, false).await?))),
+                Login::NeedsApproval(pending) => {
+                    STATE.with(|st| st.borrow_mut().pending = Some(pending));
+                    Ok(Reply::SignedIn(p::SignedIn::NeedsApproval { username }))
+                }
+            }
+        }
+        Cmd::RequestDevice => {
+            let mut pending = STATE.with(|st| st.borrow_mut().pending.take()).ok_or(p::ClientError::SignedOut)?;
+            let r = pending.request_device(t, &device_label()).await;
+            let expires = pending.code().map(|(_, e)| e).unwrap_or(0);
+            STATE.with(|st| st.borrow_mut().pending = Some(pending));
+            Ok(Reply::ApprovalCode { code: r.map_err(map_err)?, expires })
+        }
+        Cmd::PollDevice => {
+            let mut pending = STATE.with(|st| st.borrow_mut().pending.take()).ok_or(p::ClientError::SignedOut)?;
+            match pending.poll(t).await {
+                Ok(Some((s, device))) => {
+                    save_device(&device).await;
+                    Ok(Reply::Account(Some(opened(s, true).await?)))
+                }
+                Ok(None) => {
+                    STATE.with(|st| st.borrow_mut().pending = Some(pending));
+                    Ok(Reply::Account(None))
+                }
+                Err(e) => {
+                    // Keep waiting through network blips; give up on anything else.
+                    if matches!(e, core::ClientError::Network(_)) {
+                        STATE.with(|st| st.borrow_mut().pending = Some(pending));
+                    }
+                    Err(map_err(e))
+                }
+            }
+        }
+        Cmd::CancelPending => {
+            STATE.with(|st| st.borrow_mut().pending = None);
+            let _ = t.post("/logout", Vec::new()).await;
+            Ok(Reply::Done)
         }
         Cmd::Recover { username, code, new_password } => {
-            let r = Session::recover(t, config()?, &username, &code, &new_password).await.map_err(|e| match e {
+            let username = username.trim().to_lowercase();
+            let r = Session::recover(t, config()?, &username, &code, &new_password, &device_label()).await.map_err(|e| match e {
                 core::ClientError::WrongPassword | core::ClientError::NotFound => p::ClientError::BadCode,
                 e => map_err(e),
             })?;
-            let code = r.recovery_code.display();
-            Ok(Reply::AccountAndCode(signed_in(r.session).await, code))
+            save_device(&r.device).await;
+            let a = opened(r.session, false).await?;
+            let (code, group) = keep_code(r.recovery_code);
+            Ok(Reply::AccountAndCode(a, code, group))
         }
-        Cmd::Logout => {
+        Cmd::Logout { forget } => {
+            STATE.with(|st| st.borrow_mut().pending = None);
             if let Ok(s) = take() {
+                let user = s.username().to_string();
+                let _ = store::put(&format!("trust/{user}"), &s.export_trust().encode()).await;
+                if forget {
+                    let id = *s.device_id();
+                    let _ = s.remove_device(t, &id).await;
+                    let _ = store::delete(&format!("device/{user}")).await;
+                    let _ = store::delete(&format!("trust/{user}")).await;
+                }
                 let _ = s.logout(t).await;
             }
-            let _ = store::clear().await;
-            STATE.with(|st| st.borrow_mut().broken.clear());
+            let _ = store::delete("reload").await;
+            STATE.with(|st| {
+                let mut st = st.borrow_mut();
+                st.broken.clear();
+                st.shown_code = None;
+            });
             Ok(Reply::Done)
         }
+        Cmd::Devices => with_session(async |s| {
+            let l = s.devices(t).await.map_err(map_err)?;
+            Ok(Reply::Devices(
+                l.devices
+                    .into_iter()
+                    .map(|d| p::Device { id: hex::encode(d.device_id), name: d.name, added: d.created_at, last_seen: d.last_seen, this_one: d.current })
+                    .collect(),
+            ))
+        })
+        .await,
+        Cmd::RemoveDevice { id } => with_session(async |s| {
+            let id = id16(&id)?;
+            if &id == s.device_id() {
+                return Err(p::ClientError::NotAllowed);
+            }
+            s.remove_device(t, &id).await.map_err(map_err)?;
+            Ok(Reply::Done)
+        })
+        .await,
+        Cmd::DeviceRequests => with_session(async |s| {
+            let l = s.pending_devices(t).await.map_err(map_err)?;
+            Ok(Reply::DeviceRequests(
+                l.into_iter()
+                    .map(|r| p::DeviceRequest { id: hex::encode(r.request_id), name: r.name, asked: r.created_at, expires: r.expires_at })
+                    .collect(),
+            ))
+        })
+        .await,
+        Cmd::ApproveDevice { id, code } => with_session(async |s| {
+            let rid = id16(&id)?;
+            let reqs = s.pending_devices(t).await.map_err(map_err)?;
+            let req = reqs.iter().find(|r| r.request_id == rid).ok_or(p::ClientError::Refused {
+                code: "device_request_expired".into(),
+                message: "This request has expired. Ask again on the new device.".into(),
+            })?;
+            s.approve_device(t, req, &code).await.map_err(map_err)?;
+            Ok(Reply::Done)
+        })
+        .await,
         Cmd::Sessions => with_session(async |s| {
             let l = s.sessions(t).await.map_err(map_err)?;
             Ok(Reply::Sessions(
@@ -329,15 +512,12 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
         .await,
         Cmd::NewRecoveryCode { password } => with_session(async |s| {
             let c = s.change_password(t, &password, &password, true).await.map_err(map_err)?;
-            let c = c.ok_or(p::ClientError::Other("no code".into()))?.display();
-            let local = s.local_unlock();
-            let _ = store::save(&local).await;
-            Ok(Reply::Code(c))
+            let (code, group) = keep_code(c.ok_or(p::ClientError::Other("no code".into()))?);
+            Ok(Reply::CodeToConfirm(code, group))
         })
         .await,
         Cmd::ChangePassword { old, new } => with_session(async |s| {
             s.change_password(t, &old, &new, false).await.map_err(map_err)?;
-            let _ = store::save(&s.local_unlock()).await;
             Ok(Reply::Done)
         })
         .await,
@@ -371,7 +551,7 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
         })
         .await,
         Cmd::CreateSpace { name } => with_session(async |s| {
-            let id = s.create_space(t, name.trim()).await.map_err(map_err)?;
+            let id = s.create_space(t, &nfc(&name)).await.map_err(map_err)?;
             let v = s.space(&id).ok_or(p::ClientError::Other("space".into()))?;
             Ok(Reply::Space(space_summary(s, v)))
         })
@@ -409,7 +589,7 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
         Cmd::NewFolder { space, parent, name } => with_session(async |s| {
             let sid = id32(&space)?;
             let parent = opt16(&parent)?;
-            let name = name.trim().to_string();
+            let name = nfc(&name);
             if s.space(&sid).is_some_and(|v| v.children(parent).any(|n| !v.is_hidden(&n.id) && n.name == name)) {
                 return Err(p::ClientError::NameTaken);
             }
@@ -422,7 +602,7 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
         Cmd::Rename { space, node, name } => with_session(async |s| {
             let sid = id32(&space)?;
             let nid = id16(&node)?;
-            let name = name.trim().to_string();
+            let name = nfc(&name);
             if let Some(v) = s.space(&sid) {
                 let parent = v.nodes.get(&nid).and_then(|n| n.parent);
                 if v.children(parent).any(|n| n.id != nid && !v.is_hidden(&n.id) && n.name == name) {
@@ -533,7 +713,7 @@ async fn download(t: &Fetch, space: &str, node: &str) -> Result<js_sys::ArrayBuf
 #[allow(clippy::too_many_arguments)]
 async fn upload(t: &Fetch, id: u32, space: &str, parent: Option<String>, name: &str, mime: &str, modified: u64, file: JsValue) -> p::Result<Reply> {
     let file: web_sys::Blob = file.dyn_into().map_err(|_| p::ClientError::Other("no file".into()))?;
-    let name = name.to_string();
+    let name = nfc(name);
     with_session(async |s| {
         let sid = id32(space)?;
         let parent = opt16(&parent)?;

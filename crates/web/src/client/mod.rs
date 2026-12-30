@@ -19,16 +19,29 @@ pub use crate::protocol::*;
 pub trait DriveClient {
     // Account
     async fn current(&self) -> Option<Account>;
-    /// Creates the account. Returns the recovery code, shown once.
-    async fn create_account(&self, username: &str, password: &str) -> Result<(Account, String)>;
-    async fn sign_in(&self, username: &str, password: &str) -> Result<Account>;
+    /// Creates the account and makes this browser its first device.
+    /// Returns the recovery code, shown once, and which group (1 to 8) the
+    /// person must type back to show they kept it.
+    async fn create_account(&self, username: &str, password: &str, invite: Option<&str>) -> Result<(Account, String, u8)>;
+    async fn confirm_code(&self, group: u8, typed: &str) -> bool;
+    async fn sign_in(&self, username: &str, password: &str) -> Result<SignedIn>;
+    /// For a browser waiting for approval: the code to show, and when it expires.
+    async fn request_device(&self) -> Result<(String, u64)>;
+    async fn poll_device(&self) -> Result<Option<Account>>;
+    async fn cancel_pending(&self);
     /// Opens the account with the recovery code and sets a new password.
-    /// Returns the new recovery code; the old one stops working.
-    async fn recover(&self, username: &str, code: &str, new_password: &str) -> Result<(Account, String)>;
-    async fn sign_out(&self);
+    /// Returns a new recovery code (the old one stops working) to confirm.
+    async fn recover(&self, username: &str, code: &str, new_password: &str) -> Result<(Account, String, u8)>;
+    /// `forget` also deletes this browser's keys, so it must be approved again.
+    async fn sign_out(&self, forget: bool);
+    async fn devices(&self) -> Result<Vec<Device>>;
+    async fn remove_device(&self, id: &str) -> Result<()>;
+    async fn device_requests(&self) -> Result<Vec<DeviceRequest>>;
+    async fn approve_device(&self, id: &str, code: &str) -> Result<()>;
     async fn sessions(&self) -> Result<Vec<Session>>;
     async fn end_session(&self, id: &str) -> Result<()>;
-    async fn new_recovery_code(&self, password: &str) -> Result<String>;
+    /// Replaces the recovery code; returns it and the group to confirm.
+    async fn new_recovery_code(&self, password: &str) -> Result<(String, u8)>;
     async fn change_password(&self, old: &str, new: &str) -> Result<()>;
     /// How hard a password is to guess (0 to 4), and whether sign-up will
     /// accept it. Runs in the worker; the page never scores passwords.

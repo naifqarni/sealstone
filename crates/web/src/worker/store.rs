@@ -1,8 +1,15 @@
-//! Keeps the core's `local_unlock` bytes across page reloads, in
-//! IndexedDB, sealed with a non-extractable AES-GCM key that also lives
-//! in IndexedDB. The page can't read either; script can only use the key
-//! through WebCrypto. The bytes are useless without the server-held
-//! unlock secret of a live session, and are deleted on sign-out.
+//! What this browser keeps between visits, in IndexedDB, each record
+//! sealed with a non-extractable AES-GCM key that also lives in IndexedDB
+//! (script can use it through WebCrypto but never read it):
+//!
+//! * `device/<username>`: the core's DeviceState (this browser's device
+//!   secret). Kept across sign-outs unless the person picks "forget".
+//! * `trust/<username>`: the core's TrustState (log position, pinned
+//!   people, space heads), so a server can't roll anything back between
+//!   visits.
+//! * `reload`: the username and the session's reload key, so a page reload
+//!   doesn't ask for the password again. Useless without the session
+//!   cookie and the device record; deleted on sign-out.
 
 use js_sys::{Array, Object, Promise, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
@@ -87,22 +94,26 @@ async fn key() -> Result<web_sys::CryptoKey, JsValue> {
     k.dyn_into()
 }
 
-pub async fn save(bytes: &[u8]) -> Result<(), JsValue> {
+/// Seals `bytes` with the non-extractable key and keeps them under `name`.
+pub async fn put(name: &str, bytes: &[u8]) -> Result<(), JsValue> {
     let k = key().await?;
     let iv = Uint8Array::new_with_length(12);
     scope().crypto()?.get_random_values_with_array_buffer_view(&iv)?;
     let params = aes();
     let _ = Reflect::set(&params, &"iv".into(), &iv);
+    // The record name is bound in as associated data, so records can't be swapped.
+    let _ = Reflect::set(&params, &"additionalData".into(), &Uint8Array::from(name.as_bytes()));
     let mut data = bytes.to_vec();
     let ct = JsFuture::from(subtle()?.encrypt_with_object_and_u8_array(&params, &k, &mut data)?).await?;
+    data.iter_mut().for_each(|b| *b = 0);
     let rec = Object::new();
     let _ = Reflect::set(&rec, &"iv".into(), &iv);
     let _ = Reflect::set(&rec, &"ct".into(), &ct);
-    tx_put("local", &rec).await
+    tx_put(name, &rec).await
 }
 
-pub async fn load() -> Result<Option<Vec<u8>>, JsValue> {
-    let rec = tx_get("local").await?;
+pub async fn get(name: &str) -> Result<Option<Vec<u8>>, JsValue> {
+    let rec = tx_get(name).await?;
     if rec.is_undefined() || rec.is_null() {
         return Ok(None);
     }
@@ -111,15 +122,15 @@ pub async fn load() -> Result<Option<Vec<u8>>, JsValue> {
     let ct: js_sys::ArrayBuffer = Reflect::get(&rec, &"ct".into())?.dyn_into()?;
     let params = aes();
     let _ = Reflect::set(&params, &"iv".into(), &iv);
+    let _ = Reflect::set(&params, &"additionalData".into(), &Uint8Array::from(name.as_bytes()));
     let pt = JsFuture::from(subtle()?.decrypt_with_object_and_buffer_source(&params, &k, &ct)?).await?;
     Ok(Some(Uint8Array::new(&pt).to_vec()))
 }
 
-/// Forgets the sealed bytes and the key that sealed them.
-pub async fn clear() -> Result<(), JsValue> {
+pub async fn delete(name: &str) -> Result<(), JsValue> {
     let db = open().await?;
     let tx = db.transaction_with_str_and_mode(STORE, web_sys::IdbTransactionMode::Readwrite)?;
-    let r = tx.object_store(STORE)?.clear()?;
+    let r = tx.object_store(STORE)?.delete(&name.into())?;
     JsFuture::from(request(&r)).await?;
     Ok(())
 }

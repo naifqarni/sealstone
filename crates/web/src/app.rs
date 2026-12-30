@@ -30,8 +30,13 @@ pub struct AppState {
     pub theme: RwSignal<Theme>,
     /// Bumped after any change, so open lists reload.
     pub changes: RwSignal<u64>,
-    /// The recovery code waiting to be shown once, after sign-up or recovery.
-    pub pending_code: RwSignal<Option<String>>,
+    /// The recovery code waiting to be shown once, after sign-up or
+    /// recovery, and the group the person must type back.
+    pub pending_code: RwSignal<Option<(String, u8)>>,
+    /// Signed in with the password, waiting for another device's approval.
+    pub waiting: RwSignal<Option<String>>,
+    /// This browser caught the server contradicting what it saw before.
+    pub alarm: RwSignal<bool>,
 }
 
 impl AppState {
@@ -85,6 +90,8 @@ pub fn App(client: Client) -> impl IntoView {
         theme: RwSignal::new(initial_theme()),
         changes: RwSignal::new(0),
         pending_code: RwSignal::new(None),
+        waiting: RwSignal::new(None),
+        alarm: RwSignal::new(false),
     };
     provide_context(state.clone());
     provide_context(Toasts::new());
@@ -109,6 +116,7 @@ pub fn App(client: Client) -> impl IntoView {
 
     // Restore a session that is still unlocked (the core keeps it).
     let ready = RwSignal::new(false);
+    let alarm = state.alarm;
     {
         let state = state.clone();
         leptos::task::spawn_local(async move {
@@ -120,6 +128,7 @@ pub fn App(client: Client) -> impl IntoView {
 
     view! {
         <Router>
+            <Show when=move || !alarm.get() fallback=|| view! { <pages::device::Alarm/> }>
             <Show when=move || ready.get() fallback=|| view! { <div class="boot"><crate::ui::Spinner/></div> }>
                 <Routes fallback=|| view! { <NotFound/> }>
                     <Route path=path!("/") view=|| view! { <Home/> }/>
@@ -127,10 +136,13 @@ pub fn App(client: Client) -> impl IntoView {
                     <Route path=path!("/signup") view=pages::auth::SignUp/>
                     <Route path=path!("/recover") view=pages::auth::Recover/>
                     <Route path=path!("/recovery-code") view=pages::auth::ShowRecoveryCode/>
+                    <Route path=path!("/new-device") view=pages::device::NewDevice/>
+                    <Route path=path!("/approve") view=|| view! { <Guard><pages::device::Approve/></Guard> }/>
                     <Route path=path!("/s/:space") view=|| view! { <Guard><pages::drive::Drive/></Guard> }/>
                     <Route path=path!("/s/:space/:folder") view=|| view! { <Guard><pages::drive::Drive/></Guard> }/>
                     <Route path=path!("/settings") view=|| view! { <Guard><pages::settings::Settings/></Guard> }/>
                 </Routes>
+            </Show>
             </Show>
             <ToastStack/>
         </Router>

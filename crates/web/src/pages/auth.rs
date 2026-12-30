@@ -1,10 +1,11 @@
 use crate::app::use_app;
 use crate::i18n::{K, Lang, err_text, tr, use_i18n};
 use crate::ui::icons::{I, Icon};
+use crate::client::SignedIn;
 use crate::ui::{CodeBox, Field, Spinner};
 use leptos::prelude::*;
 use leptos_router::components::{A, Redirect};
-use leptos_router::hooks::use_navigate;
+use leptos_router::hooks::{use_navigate, use_query_map};
 
 pub const MIN_PASSWORD: usize = 12;
 
@@ -99,10 +100,15 @@ pub fn SignIn() -> impl IntoView {
         let navigate = navigate.clone();
         leptos::task::spawn_local(async move {
             match app.client().sign_in(&u, &p).await {
-                Ok(a) => {
+                Ok(SignedIn::Ready(a)) => {
                     app.account.set(Some(a));
                     navigate("/", Default::default());
                 }
+                Ok(SignedIn::NeedsApproval { username }) => {
+                    app.waiting.set(Some(username));
+                    navigate("/new-device", Default::default());
+                }
+                Err(crate::client::ClientError::TrustConflict) => app.alarm.set(true),
                 Err(e) => {
                     error.try_set(Some(friendly(i, &e)));
                     busy.try_set(false);
@@ -201,12 +207,19 @@ pub fn SignUp() -> impl IntoView {
     let user_err = RwSignal::new(None::<String>);
     let pass_err = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    // An invite link carries ?invite=…; otherwise the field appears if the server asks.
+    let query = use_query_map();
+    let invite = RwSignal::new(query.with_untracked(|q| q.get("invite")).unwrap_or_default());
+    let need_invite = RwSignal::new(!invite.get_untracked().is_empty());
+    let invite_err = RwSignal::new(None::<String>);
     let navigate = use_navigate();
     let submit = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
         if busy.get_untracked() {
             return;
         }
+        invite_err.set(None);
+        let inv = invite.get_untracked();
         let u = username.get_untracked().trim().to_string();
         let p = password.get_untracked();
         user_err.set(None);
@@ -221,9 +234,10 @@ pub fn SignUp() -> impl IntoView {
         let app = app.clone();
         let navigate = navigate.clone();
         leptos::task::spawn_local(async move {
-            match app.client().create_account(&u, &p).await {
-                Ok((acct, code)) => {
-                    app.pending_code.set(Some(code));
+            let inv = Some(inv.trim()).filter(|v| !v.is_empty());
+            match app.client().create_account(&u, &p, inv).await {
+                Ok((acct, code, group)) => {
+                    app.pending_code.set(Some((code, group)));
                     app.account.set(Some(acct));
                     navigate("/recovery-code", Default::default());
                 }
@@ -232,6 +246,10 @@ pub fn SignUp() -> impl IntoView {
                     match e {
                         crate::client::ClientError::UsernameTaken | crate::client::ClientError::BadUsername => {
                             user_err.try_set(Some(msg));
+                        }
+                        crate::client::ClientError::InviteNeeded => {
+                            need_invite.try_set(true);
+                            invite_err.try_set(Some(msg));
                         }
                         _ => { pass_err.try_set(Some(msg)); }
                     }
@@ -250,6 +268,10 @@ pub fn SignUp() -> impl IntoView {
                 <Strength password=password username=Signal::derive(move || username.get())/>
                 <Field label=K::RepeatPassword value=repeat kind="password" autocomplete="new-password" id="repeat"
                     error=Signal::derive(move || pass_err.get())/>
+                <Show when=move || need_invite.get()>
+                    <Field label=K::InviteCode value=invite hint=K::InviteHint ltr=true mono=true autocomplete="off" id="invite"
+                        error=Signal::derive(move || invite_err.get())/>
+                </Show>
                 <button class="primary block" type="submit" disabled=move || busy.get()>
                     {move || if busy.get() { view! { <Spinner/>{i.t(K::Creating)} }.into_any() } else { i.t(K::SignUp).into_any() }}
                 </button>
@@ -263,36 +285,41 @@ pub fn SignUp() -> impl IntoView {
     .into_any()
 }
 
-/// Shown once after sign-up, recovery or making a new code.
+/// Shown once after sign-up or recovery.
 #[component]
 pub fn ShowRecoveryCode() -> impl IntoView {
     let app = use_app();
-    let Some(code) = app.pending_code.get_untracked() else {
+    let Some((code, group)) = app.pending_code.get_untracked() else {
         return view! { <Redirect path="/"/> }.into_any();
     };
-    let saved = RwSignal::new(false);
     let navigate = use_navigate();
     let done = {
         let app = app.clone();
-        move |_| {
+        Callback::new(move |_| {
             app.pending_code.set(None);
             navigate("/", Default::default());
-        }
+        })
     };
     view! {
         <AuthShell>
-            <RecoveryCodePanel code=code.clone() username=app.account.get_untracked().map(|a| a.username).unwrap_or_default() saved=saved/>
-            <button class="primary block" disabled=move || !saved.get() on:click=done>{tr(K::Continue)}</button>
+            <RecoveryCodePanel code=code username=app.account.get_untracked().map(|a| a.username).unwrap_or_default() group=group on_done=done/>
         </AuthShell>
     }
     .into_any()
 }
 
-/// The code, ways to keep it, and the "I've saved it" check.
+/// The code, ways to keep it, then one group typed back to show it was
+/// kept (the core requires this step).
 #[component]
-pub fn RecoveryCodePanel(code: String, username: String, saved: RwSignal<bool>) -> impl IntoView {
+pub fn RecoveryCodePanel(code: String, username: String, group: u8, on_done: Callback<()>) -> impl IntoView {
     let i = use_i18n();
+    let app = use_app();
     let copied = RwSignal::new(false);
+    let saved = RwSignal::new(false);
+    let checking = RwSignal::new(false);
+    let typed = RwSignal::new(String::new());
+    let wrong = RwSignal::new(None::<String>);
+    let busy = RwSignal::new(false);
     let c1 = code.clone();
     let copy = move |_| {
         if let Some(w) = web_sys::window() {
@@ -313,23 +340,56 @@ pub fn RecoveryCodePanel(code: String, username: String, saved: RwSignal<bool>) 
         );
         crate::pages::save_bytes(body.as_bytes(), "sealstone-recovery-code.txt", "text/plain;charset=utf-8");
     };
+    let check = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        if busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        let app = app.clone();
+        leptos::task::spawn_local(async move {
+            let ok = app.client().confirm_code(group, &typed.get_untracked()).await;
+            busy.try_set(false);
+            if ok {
+                on_done.run(());
+            } else {
+                wrong.try_set(Some(i.t(K::GroupWrong).into()));
+            }
+        });
+    };
+    let ordinal = move || crate::i18n::digits(i.lang.get(), &group.to_string());
     view! {
         <div class="recovery">
-            <div class="recovery-icon"><I icon=Icon::Key/></div>
-            <h1>{tr(K::RecoveryTitle)}</h1>
-            <p class="muted">{tr(K::RecoveryBody)}</p>
-            <CodeBox code=code/>
-            <div class="hstack">
-                <button class="secondary" on:click=copy>
-                    {move || if copied.get() { view! { <I icon=Icon::Check/>{i.t(K::Copied)} }.into_any() }
-                             else { view! { <I icon=Icon::Copy/>{i.t(K::Copy)} }.into_any() }}
-                </button>
-                <button class="secondary" on:click=download><I icon=Icon::Download/>{tr(K::DownloadFile)}</button>
-            </div>
-            <label class="check">
-                <input type="checkbox" prop:checked=move || saved.get() on:change=move |e| saved.set(event_target_checked(&e))/>
-                <span>{tr(K::SavedCheck)}</span>
-            </label>
+            <Show when=move || !checking.get() fallback=move || view! {
+                <div class="recovery-icon"><I icon=Icon::Check/></div>
+                <h1>{tr(K::ConfirmTitle)}</h1>
+                <p class="muted">{move || i.f(K::ConfirmBody, &[&ordinal()])}</p>
+                <form on:submit=check.clone() novalidate>
+                    <Field label=K::GroupLabel value=typed ltr=true mono=true autocomplete="off" autofocus=true id="group"
+                        error=Signal::derive(move || wrong.get())/>
+                    <div class="actions">
+                        <button type="button" class="secondary" on:click=move |_| { checking.set(false); wrong.set(None); }>{tr(K::Back)}</button>
+                        <button type="submit" class="primary" disabled=move || busy.get() || typed.get().trim().is_empty()>{tr(K::Continue)}</button>
+                    </div>
+                </form>
+            }>
+                <div class="recovery-icon"><I icon=Icon::Key/></div>
+                <h1>{tr(K::RecoveryTitle)}</h1>
+                <p class="muted">{tr(K::RecoveryBody)}</p>
+                <CodeBox code=code.clone() highlight=0/>
+                <div class="hstack">
+                    <button class="secondary" on:click=copy.clone()>
+                        {move || if copied.get() { view! { <I icon=Icon::Check/>{i.t(K::Copied)} }.into_any() }
+                                 else { view! { <I icon=Icon::Copy/>{i.t(K::Copy)} }.into_any() }}
+                    </button>
+                    <button class="secondary" on:click=download.clone()><I icon=Icon::Download/>{tr(K::DownloadFile)}</button>
+                </div>
+                <label class="check">
+                    <input type="checkbox" prop:checked=move || saved.get() on:change=move |e| saved.set(event_target_checked(&e))/>
+                    <span>{tr(K::SavedCheck)}</span>
+                </label>
+                <button class="primary block" disabled=move || !saved.get() on:click=move |_| checking.set(true)>{tr(K::Continue)}</button>
+            </Show>
         </div>
     }
 }
@@ -338,7 +398,8 @@ pub fn RecoveryCodePanel(code: String, username: String, saved: RwSignal<bool>) 
 pub fn Recover() -> impl IntoView {
     let app = use_app();
     let i = use_i18n();
-    let username = RwSignal::new(String::new());
+    let query = use_query_map();
+    let username = RwSignal::new(query.with_untracked(|q| q.get("u")).unwrap_or_default());
     let code = RwSignal::new(String::new());
     let password = RwSignal::new(String::new());
     let repeat = RwSignal::new(String::new());
@@ -364,8 +425,8 @@ pub fn Recover() -> impl IntoView {
         let navigate = navigate.clone();
         leptos::task::spawn_local(async move {
             match app.client().recover(&u, &c, &p).await {
-                Ok((acct, fresh)) => {
-                    app.pending_code.set(Some(fresh));
+                Ok((acct, fresh, group)) => {
+                    app.pending_code.set(Some((fresh, group)));
                     app.account.set(Some(acct));
                     navigate("/recovery-code", Default::default());
                 }

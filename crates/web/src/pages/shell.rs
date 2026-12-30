@@ -33,19 +33,23 @@ pub fn Shell(children: Children) -> impl IntoView {
         let app = app.clone();
         move || app.account.get().map(|a| a.username).unwrap_or_default()
     };
+    let out_menu = RwSignal::new(false);
     let sign_out = {
         let app = app.clone();
         let navigate = use_navigate();
-        move |_| {
+        move |forget: bool| {
             let app = app.clone();
             let navigate = navigate.clone();
             leptos::task::spawn_local(async move {
-                app.client().sign_out().await;
+                app.client().sign_out(forget).await;
                 app.account.set(None);
                 navigate("/signin", Default::default());
             });
         }
     };
+    let (so1, so2) = (sign_out.clone(), sign_out.clone());
+    let close_menus = window_event_listener(leptos::ev::click, move |_| out_menu.set(false));
+    on_cleanup(move || close_menus.remove());
     let link = move |s: Space| {
         let href = format!("/s/{}", s.id);
         let h2 = href.clone();
@@ -96,7 +100,18 @@ pub fn Shell(children: Children) -> impl IntoView {
                         <span class="nav-label" dir="ltr">{username}</span>
                         <I icon=Icon::Gear/>
                     </A>
-                    <button class="nav-item" on:click=sign_out><I icon=Icon::SignOut/><span class="nav-label">{tr(K::SignOut)}</span></button>
+                    <div class="menu-wrap up">
+                        <button class="nav-item" aria-haspopup="menu" aria-expanded=move || out_menu.get().to_string()
+                            on:click=move |e| { e.stop_propagation(); out_menu.update(|o| *o = !*o) }>
+                            <I icon=Icon::SignOut/><span class="nav-label">{tr(K::SignOut)}</span>
+                        </button>
+                        <Show when=move || out_menu.get()>
+                            <div class="menu" role="menu">
+                                <button role="menuitem" on:click={let f = so1.clone(); move |_| f(false)}><I icon=Icon::SignOut/>{tr(K::SignOut)}</button>
+                                <button role="menuitem" class="danger" on:click={let f = so2.clone(); move |_| f(true)}><I icon=Icon::Trash/>{tr(K::SignOutForget)}</button>
+                            </div>
+                        </Show>
+                    </div>
                 </div>
             </nav>
             <div class="main">

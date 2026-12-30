@@ -20,6 +20,8 @@ postcard = { workspace = true }
 hex = { workspace = true }
 futures-channel = "0.3"
 zxcvbn = "3"
+unicode-normalization = "0.1"
+qrcode = { version = "0.14", default-features = false }
 leptos = { version = "0.8", features = ["csr"] }
 leptos_router = { version = "0.8" }
 async-trait = "0.1"
@@ -38,7 +40,7 @@ web-sys = { version = "0.3", features = [
   "WorkerLocation", "Request", "RequestInit", "RequestCredentials", "Response", "Headers",
   "IdbFactory", "IdbDatabase", "IdbOpenDbRequest", "IdbRequest", "IdbObjectStore", "IdbTransaction",
   "IdbTransactionMode", "IdbVersionChangeEvent", "Crypto", "SubtleCrypto", "CryptoKey", "AesGcmParams",
-  "AesKeyGenParams", "RequestRedirect", "RequestCache", "IdbRequestReadyState",
+  "AesKeyGenParams", "WorkerNavigator", "History", "Location", "RequestRedirect", "RequestCache", "IdbRequestReadyState",
 ] }
 
 [dev-dependencies]

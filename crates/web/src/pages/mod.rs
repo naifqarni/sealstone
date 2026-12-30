@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod auth;
+pub mod device;
 pub mod drive;
 pub mod settings;
 pub mod share;

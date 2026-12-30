@@ -5,6 +5,7 @@ use crate::i18n::{K, Lang, err_text, tr, use_i18n, when};
 use crate::ui::icons::{I, Icon};
 use crate::ui::{Field, Modal, SafetyDigits, Spinner, Toasts};
 use leptos::prelude::*;
+use leptos_router::components::A;
 
 #[component]
 pub fn Settings() -> impl IntoView {
@@ -23,6 +24,7 @@ pub fn Settings() -> impl IntoView {
                         <p class="muted">{tr(K::YourSafetyHelp)}</p>
                         {acct.map(|a| view! { <SafetyDigits number=a.safety_number/> })}
                     </section>
+                    <Devices/>
                     <Sessions/>
                     <PasswordCard/>
                     <RecoveryCard/>
@@ -45,6 +47,75 @@ pub fn Settings() -> impl IntoView {
                 </div>
             </section>
         </Shell>
+    }
+}
+
+#[component]
+fn Devices() -> impl IntoView {
+    let app = use_app();
+    let i = use_i18n();
+    let toasts = expect_context::<Toasts>();
+    let reload = RwSignal::new(0u32);
+    let removing = RwSignal::new(None::<crate::client::Device>);
+    let list = {
+        let app = app.clone();
+        LocalResource::new(move || {
+            let app = app.clone();
+            reload.track();
+            async move { app.client().devices().await }
+        })
+    };
+    let remove = move |_| {
+        let Some(d) = removing.get_untracked() else { return };
+        let app = app.clone();
+        leptos::task::spawn_local(async move {
+            if let Err(e) = app.client().remove_device(&d.id).await {
+                toasts.push(err_text(i, &e), true);
+            }
+            removing.try_set(None);
+            reload.try_update(|n| *n += 1);
+        });
+    };
+    view! {
+        <section class="card">
+            <h2>{tr(K::Devices)}</h2>
+            <p class="muted">{tr(K::DevicesHelp)}</p>
+            <Suspense fallback=|| view! { <Spinner/> }>
+                {move || list.get().map(|r| match r {
+                    Err(e) => view! { <p class="error-text">{err_text(i, &e)}</p> }.into_any(),
+                    Ok(v) => view! {
+                        <ul class="session-list">
+                            {v.into_iter().map(|d| {
+                                let dd = d.clone();
+                                view! {
+                                    <li>
+                                        <span class="row-icon"><I icon=Icon::Key/></span>
+                                        <div>
+                                            <p class="strong">{d.name.clone()}{d.this_one.then(|| view! { <span class="tag">{tr(K::ThisBrowser)}</span> })}</p>
+                                            <p class="muted small">{move || format!("{} · {}", i.f(K::Added, &[&when(i.lang.get(), d.added)]), i.f(K::LastActive, &[&when(i.lang.get(), d.last_seen)]))}</p>
+                                        </div>
+                                        {(!d.this_one).then(|| view! {
+                                            <button class="secondary small" on:click=move |_| removing.set(Some(dd.clone()))>{tr(K::Remove)}</button>
+                                        })}
+                                    </li>
+                                }
+                            }).collect_view()}
+                        </ul>
+                    }.into_any(),
+                })}
+            </Suspense>
+            {move || removing.get().map(|d| view! {
+                <div class="confirm" role="alertdialog">
+                    <p class="strong">{i.f(K::RemoveDeviceTitle, &[&d.name])}</p>
+                    <p class="muted">{tr(K::RemoveDeviceBody)}</p>
+                    <div class="actions">
+                        <button class="secondary" on:click=move |_| removing.set(None)>{tr(K::Cancel)}</button>
+                        <button class="danger-solid" on:click=remove.clone()>{tr(K::Remove)}</button>
+                    </div>
+                </div>
+            })}
+            <A href="/approve" attr:class="button secondary"><I icon=Icon::Plus/>{tr(K::ApproveNew)}</A>
+        </section>
     }
 }
 
@@ -162,15 +233,13 @@ fn RecoveryCard() -> impl IntoView {
     let open = RwSignal::new(false);
     let password = RwSignal::new(String::new());
     let error = RwSignal::new(None::<String>);
-    let code = RwSignal::new(None::<String>);
-    let saved = RwSignal::new(false);
+    let code = RwSignal::new(None::<(String, u8)>);
     let busy = RwSignal::new(false);
     Effect::new(move |_| {
         if !open.get() {
             password.set(String::new());
             error.set(None);
             code.set(None);
-            saved.set(false);
             busy.set(false);
         }
     });
@@ -211,11 +280,8 @@ fn RecoveryCard() -> impl IntoView {
                                 </div>
                             </form>
                         }.into_any(),
-                        Some(c) => view! {
-                            <RecoveryCodePanel code=c username=username.clone() saved=saved/>
-                            <div class="actions">
-                                <button class="primary" disabled=move || !saved.get() on:click=move |_| open.set(false)>{tr(K::Done)}</button>
-                            </div>
+                        Some((c, g)) => view! {
+                            <RecoveryCodePanel code=c username=username.clone() group=g on_done=Callback::new(move |_| open.set(false))/>
                         }.into_any(),
                     }
                 }
