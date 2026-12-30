@@ -55,6 +55,7 @@ impl Transport for Http {
 
 fn parse_trust(text: &str) -> anyhow::Result<TrustPolicy> {
     let (mut origin, mut log, mut ws, mut quorum, mut age) = (None, None, vec![], None, None);
+    let (mut auditors, mut aq) = (Vec::new(), 0usize);
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let (k, v) = line.split_once(' ').ok_or_else(|| anyhow::anyhow!("bad line {line:?}"))?;
         match k {
@@ -63,6 +64,8 @@ fn parse_trust(text: &str) -> anyhow::Result<TrustPolicy> {
             "witness" => ws.push(NoteVerifier::from_vkey(v)?),
             "quorum" => quorum = Some(v.parse()?),
             "max-age" => age = Some(v.parse()?),
+            "auditor" => auditors.push(v.to_string()),
+            "audit-quorum" => aq = v.parse()?,
             _ => anyhow::bail!("unknown key {k}"),
         }
     }
@@ -72,7 +75,8 @@ fn parse_trust(text: &str) -> anyhow::Result<TrustPolicy> {
         ws,
         quorum.ok_or_else(|| anyhow::anyhow!("no quorum"))?,
         age.ok_or_else(|| anyhow::anyhow!("no max-age"))?,
-    )?)
+    )?
+    .with_auditors(auditors, aq)?)
 }
 
 trait Ce<T> {

@@ -57,6 +57,16 @@ pub struct Config {
     #[arg(long, env = "SEALSTONE_WITNESS_QUORUM", default_value_t = 1)]
     pub witness_quorum: usize,
 
+    /// Names of the witnesses that audit the log (replay every leaf under the
+    /// map rules before cosigning), comma separated; each must be one of
+    /// SEALSTONE_WITNESSES.
+    #[arg(long, env = "SEALSTONE_AUDITORS", default_value = "", value_delimiter = ',')]
+    pub auditors: Vec<String>,
+
+    /// How many auditing witnesses must cosign. Release web builds need >= 1.
+    #[arg(long, env = "SEALSTONE_AUDIT_QUORUM", default_value_t = 0)]
+    pub audit_quorum: usize,
+
     /// Devices refuse checkpoints whose witness cosignatures are older than
     /// this (must match the web app's trust policy).
     #[arg(long, env = "SEALSTONE_WITNESS_MAX_AGE_SECS", default_value_t = 3600)]

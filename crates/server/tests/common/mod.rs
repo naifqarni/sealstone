@@ -111,6 +111,8 @@ impl TestServer {
             witnesses: wspecs,
             witness_quorum: o.quorum,
             witness_max_age_secs: 3600,
+            auditors: if o.witnesses > 0 { vec!["w0.test".into()] } else { vec![] },
+            audit_quorum: usize::from(o.witnesses > 0 && o.quorum > 0),
             checkpoint_interval_ms: 200,
             signup: o.signup,
             default_quota_mib: o.quota_mib,
@@ -128,13 +130,18 @@ impl TestServer {
             axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
         });
         let quorum = o.quorum.max(1).min(wverifiers.len().max(1));
-        let trust = TrustPolicy::new(ORIGIN_LOG, log_key, wverifiers, quorum, 3600).unwrap_or_else(|_| TrustPolicy {
-            origin: ORIGIN_LOG.into(),
-            log: state.keys.log_verifier.clone(),
-            witnesses: vec![],
-            quorum: 1,
-            max_age_secs: 3600,
-        });
+        let has = !wverifiers.is_empty();
+        let trust = TrustPolicy::new(ORIGIN_LOG, log_key, wverifiers, quorum, 3600)
+            .and_then(|p| if has { p.with_auditors(vec!["w0.test".into()], 1) } else { Ok(p) })
+            .unwrap_or_else(|_| TrustPolicy {
+                origin: ORIGIN_LOG.into(),
+                log: state.keys.log_verifier.clone(),
+                witnesses: vec![],
+                quorum: 1,
+                max_age_secs: 3600,
+                auditors: vec![],
+                audit_quorum: 0,
+            });
         TestServer { state, base, cfg: ClientConfig { trust, now }, db_name, _dirs: vec![keys, blobs, wdir], witnesses: handles }
     }
 

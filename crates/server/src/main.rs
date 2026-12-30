@@ -43,6 +43,10 @@ struct KeyArgs {
     witness_quorum: usize,
     #[arg(long, env = "SEALSTONE_WITNESS_MAX_AGE_SECS", default_value_t = 3600)]
     witness_max_age_secs: u64,
+    #[arg(long, env = "SEALSTONE_AUDITORS", default_value = "", value_delimiter = ',')]
+    auditors: Vec<String>,
+    #[arg(long, env = "SEALSTONE_AUDIT_QUORUM", default_value_t = 0)]
+    audit_quorum: usize,
 }
 
 #[tokio::main]
@@ -73,7 +77,15 @@ async fn main() -> anyhow::Result<()> {
             let keys = sealstone_server::keys::ServerKeys::load_or_create(&k.key_dir, &k.log_origin)?;
             print!(
                 "{}",
-                sealstone_server::checkpoints::trust_policy_file(&keys.log_verifier, &k.log_origin, &k.witnesses, k.witness_quorum, k.witness_max_age_secs)?
+                sealstone_server::checkpoints::trust_policy_file(
+                    &keys.log_verifier,
+                    &k.log_origin,
+                    &k.witnesses,
+                    k.witness_quorum,
+                    k.witness_max_age_secs,
+                    &k.auditors,
+                    k.audit_quorum
+                )?
             );
         }
         Cmd::Invite { cfg, days, note } => {

@@ -32,18 +32,32 @@ pub fn parse_witnesses(specs: &[String]) -> anyhow::Result<Vec<WitnessConfig>> {
 }
 
 /// The trust policy devices must be built with for this deployment.
-pub fn trust_policy(state: &AppState, witnesses: &[WitnessConfig]) -> TrustPolicy {
-    TrustPolicy {
-        origin: state.cfg.log_origin.clone(),
-        log: state.keys.log_verifier.clone(),
-        witnesses: witnesses.iter().map(|w| w.verifier.clone()).collect(),
-        quorum: state.cfg.witness_quorum,
-        max_age_secs: state.cfg.witness_max_age_secs,
-    }
+pub fn trust_policy(state: &AppState, witnesses: &[WitnessConfig]) -> anyhow::Result<TrustPolicy> {
+    TrustPolicy::new(
+        &state.cfg.log_origin,
+        state.keys.log_verifier.clone(),
+        witnesses.iter().map(|w| w.verifier.clone()).collect(),
+        state.cfg.witness_quorum,
+        state.cfg.witness_max_age_secs,
+    )
+    .and_then(|p| p.with_auditors(clean(&state.cfg.auditors), state.cfg.audit_quorum))
+    .map_err(|e| anyhow::anyhow!("trust policy: {e}"))
+}
+
+fn clean(names: &[String]) -> Vec<String> {
+    names.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
 }
 
 /// The policy as the web build reads it (lines: origin, log, witness..., quorum, max-age).
-pub fn trust_policy_file(log: &NoteVerifier, origin: &str, witness_specs: &[String], quorum: usize, max_age: u64) -> anyhow::Result<String> {
+pub fn trust_policy_file(
+    log: &NoteVerifier,
+    origin: &str,
+    witness_specs: &[String],
+    quorum: usize,
+    max_age: u64,
+    auditors: &[String],
+    audit_quorum: usize,
+) -> anyhow::Result<String> {
     let witnesses = parse_witnesses(witness_specs)?;
     if quorum == 0 || quorum > witnesses.len() {
         anyhow::bail!("configure at least SEALSTONE_WITNESS_QUORUM (>= 1) witnesses in SEALSTONE_WITNESSES first");
@@ -52,13 +66,18 @@ pub fn trust_policy_file(log: &NoteVerifier, origin: &str, witness_specs: &[Stri
         anyhow::bail!("SEALSTONE_WITNESS_MAX_AGE_SECS must be above {}", publish::REFRESH_SECS);
     }
     // Same checks devices run.
+    let auditors = clean(auditors);
     TrustPolicy::new(origin, log.clone(), witnesses.iter().map(|w| w.verifier.clone()).collect(), quorum, max_age)
+        .and_then(|p| p.with_auditors(auditors.clone(), audit_quorum))
         .map_err(|e| anyhow::anyhow!("trust policy: {e}"))?;
     let mut out = format!("origin {origin}\nlog {}\n", log.to_vkey());
     for w in &witnesses {
         out.push_str(&format!("witness {}\n", w.verifier.to_vkey()));
     }
-    out.push_str(&format!("quorum {quorum}\nmax-age {max_age}\n"));
+    for a in &auditors {
+        out.push_str(&format!("auditor {a}\n"));
+    }
+    out.push_str(&format!("quorum {quorum}\naudit-quorum {audit_quorum}\nmax-age {max_age}\n"));
     Ok(out)
 }
 
@@ -161,7 +180,7 @@ async fn run_inner(state: AppState) -> anyhow::Result<()> {
         tracing::warn!("SEALSTONE_WITNESS_QUORUM=0: checkpoints carry only the log's own signature; devices with a real trust policy will refuse them");
         None
     } else {
-        let policy = trust_policy(&state, &witnesses);
+        let policy = trust_policy(&state, &witnesses)?;
         let transport = HttpTransport::new(Duration::from_secs(10)).map_err(|e| anyhow::anyhow!(e))?;
         Some(
             Publisher::new(&state.cfg.log_origin, state.keys.log_key.clone(), witnesses, policy, transport)

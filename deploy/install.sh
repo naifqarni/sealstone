@@ -58,6 +58,9 @@ POSTGRES_PASSWORD=$(openssl rand -hex 24)
 # Add independent witnesses here (comma separated vkey=URL) and raise the quorum.
 SEALSTONE_WITNESSES=$WITNESSES
 SEALSTONE_WITNESS_QUORUM=1
+# Witnesses that replay the whole log under the map rules before cosigning.
+SEALSTONE_AUDITORS=$WITNESS_NAME
+SEALSTONE_AUDIT_QUORUM=1
 SEALSTONE_SIGNUP=invite
 # For S3-compatible storage instead of local disk:
 # SEALSTONE_STORAGE=s3://bucket/prefix
@@ -65,7 +68,7 @@ SEALSTONE_SIGNUP=invite
 EOF
 
 run /usr/local/bin/sealstone-server trust-policy --key-dir /data/keys --log-origin "$LOG_ORIGIN" \
-  --witnesses "$WITNESSES" --witness-quorum 1 > trust.txt
+  --witnesses "$WITNESSES" --witness-quorum 1 --auditors "$WITNESS_NAME" --audit-quorum 1 > trust.txt
 
 cat <<EOF
 
