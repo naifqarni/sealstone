@@ -1,0 +1,47 @@
+[package]
+name = "sealstone-web"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+description = "Sealstone web app: Leptos screens over the Sealstone core"
+publish = false
+
+[[bin]]
+name = "sealstone-web"
+path = "src/main.rs"
+
+[[bin]]
+name = "sealstone-worker"
+path = "src/bin/sealstone-worker.rs"
+
+[dependencies]
+sealstone-core = { workspace = true }
+postcard = { workspace = true }
+hex = { workspace = true }
+futures-channel = "0.3"
+zxcvbn = "3"
+unicode-normalization = "0.1"
+qrcode = { version = "0.14", default-features = false }
+leptos = { version = "0.8", features = ["csr"] }
+leptos_router = { version = "0.8" }
+async-trait = "0.1"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+gloo-timers = { version = "0.3", features = ["futures"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+console_error_panic_hook = "0.1"
+web-sys = { version = "0.3", features = [
+  "Blob", "BlobPropertyBag", "File", "FileList", "Url", "HtmlAnchorElement",
+  "HtmlInputElement", "DataTransfer", "DragEvent", "Storage", "Window",
+  "Document", "HtmlElement", "Element", "Navigator", "Clipboard", "KeyboardEvent",
+  "MediaQueryList", "Worker", "MessageEvent", "DedicatedWorkerGlobalScope", "WorkerGlobalScope",
+  "WorkerLocation", "Request", "RequestInit", "RequestCredentials", "Response", "Headers",
+  "IdbFactory", "IdbDatabase", "IdbOpenDbRequest", "IdbRequest", "IdbObjectStore", "IdbTransaction",
+  "IdbTransactionMode", "IdbVersionChangeEvent", "Crypto", "SubtleCrypto", "CryptoKey", "AesGcmParams",
+  "AesKeyGenParams", "WorkerNavigator", "History", "Location", "RequestRedirect", "RequestCache", "IdbRequestReadyState",
+] }
+
+[dev-dependencies]
+wasm-bindgen-test = "0.3"
