@@ -17,7 +17,42 @@ use crate::identity::{Account, IdentityRecord, PublicIdentity};
 pub type SpaceId = [u8; 32];
 pub type NodeId = [u8; 16];
 
-pub const ENTRY_VERSION: u8 = 1;
+/// Entries are written in version 2: a key change wraps only the new key to
+/// members who already hold the older ones, and the whole keyring only to
+/// someone new (AddMember, the new keys in ReplaceMember, Create). Version 1
+/// entries (every wrap holds the whole keyring) are still read, so spaces
+/// made before keep working.
+pub const ENTRY_VERSION: u8 = 2;
+const OLDEST_ENTRY_VERSION: u8 = 1;
+
+/// What a version 2 wrap holds: the keys for epochs `first`, `first + 1`, …
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+struct KeyRun {
+    first: u64,
+    keys: Vec<KeyBytes>,
+}
+
+/// A version 2 entry body. Changes to membership and keys are signed but not
+/// encrypted, so every member (and the server, which keeps the same access
+/// list anyway) applies the same rules to them whether or not a key reached
+/// it (SEAL-48). The space name and files stay encrypted.
+#[derive(Serialize, Deserialize)]
+enum Body {
+    Open(#[serde(with = "fixed::vec")] Vec<u8>),
+    Sealed {
+        /// A rename of the space (owners only) rather than a content change.
+        settings: bool,
+        #[serde(with = "fixed::vec")]
+        ct: Vec<u8>,
+    },
+}
+
+impl Op {
+    /// Membership and key changes: open in version 2 entries.
+    fn is_open(&self) -> bool {
+        matches!(self, Op::AddMember { .. } | Op::SetRole { .. } | Op::RemoveMember { .. } | Op::Rekey { .. } | Op::ReplaceMember { .. })
+    }
+}
 /// Upper bound on an entry's encoded size (a large member list plus wraps).
 pub const MAX_ENTRY_BYTES: usize = 4 << 20;
 pub const MAX_NAME_BYTES: usize = 255;
@@ -96,7 +131,7 @@ pub struct SpaceHead {
 pub fn check_append(head: &SpaceHead, entry_bytes: &[u8], author_pk: &[u8; 32]) -> Result<(SignedEntry, Hash), Error> {
     let e = SignedEntry::decode(entry_bytes)?;
     let h = &e.header;
-    if h.version != ENTRY_VERSION {
+    if !(OLDEST_ENTRY_VERSION..=ENTRY_VERSION).contains(&h.version) {
         return Err(Error::Malformed("entry version"));
     }
     if h.space != head.space {
@@ -310,6 +345,7 @@ pub struct Writer<'a> {
     pub keyring: &'a Keyring,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build(
     account: &Account,
     space: SpaceId,
@@ -318,19 +354,53 @@ fn build(
     epoch: u64,
     keyring: &Keyring,
     wrap_to: &[&PublicIdentity],
+    full_to: &[[u8; 32]],
+    op: &Op,
+) -> Result<SignedEntry, Error> {
+    build_as(ENTRY_VERSION, account, space, seq, prev, epoch, keyring, wrap_to, full_to, op)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_as(
+    version: u8,
+    account: &Account,
+    space: SpaceId,
+    seq: u64,
+    prev: Hash,
+    epoch: u64,
+    keyring: &Keyring,
+    wrap_to: &[&PublicIdentity],
+    full_to: &[[u8; 32]],
     op: &Op,
 ) -> Result<SignedEntry, Error> {
     let author = account.sign_pk();
-    let ring_bytes = fixed::encode(keyring);
+    // Everyone new gets every epoch's key; existing members only this one.
+    let (full, newest) = if version == 1 {
+        (fixed::encode(keyring), fixed::encode(keyring))
+    } else {
+        (
+            fixed::encode(&KeyRun { first: 0, keys: keyring.0.clone() }),
+            fixed::encode(&KeyRun { first: epoch, keys: keyring.0.get(epoch as usize).cloned().into_iter().collect() }),
+        )
+    };
     let mut wraps = Vec::with_capacity(wrap_to.len());
     for r in wrap_to {
         let ctx = wrap_context(&space, seq, &prev, &author, &r.sign_pk);
-        wraps.push(Wrap(crypto::kem_seal(&r.kem_pk, &ring_bytes, &ctx)?));
+        let plain = if full_to.contains(&r.sign_pk) { &full } else { &newest };
+        wraps.push(Wrap(crypto::kem_seal(&r.kem_pk, plain, &ctx)?));
     }
     let key = keyring.key(epoch).ok_or(Error::Invalid("no key for this epoch"))?;
     let key_commit = key_commit(&space, epoch, &key);
-    let mut header = EntryHeader { version: ENTRY_VERSION, space, seq, prev, author, epoch, key_commit, wraps, body: Vec::new() };
-    header.body = crypto::seal(&body_key(&key, &space), &fixed::encode(op), &body_aad(&header));
+    let mut header = EntryHeader { version, space, seq, prev, author, epoch, key_commit, wraps, body: Vec::new() };
+    let plain = fixed::encode(op);
+    header.body = if version == 1 {
+        crypto::seal(&body_key(&key, &space), &plain, &body_aad(&header))
+    } else if op.is_open() {
+        fixed::encode(&Body::Open(plain))
+    } else {
+        let ct = crypto::seal(&body_key(&key, &space), &plain, &body_aad(&header));
+        fixed::encode(&Body::Sealed { settings: matches!(op, Op::Rename { .. }), ct })
+    };
     let sig = account.signing.sign(ENTRY_SIG_LABEL, &fixed::encode(&header));
     Ok(SignedEntry { header, sig })
 }
@@ -342,21 +412,21 @@ pub fn create_space(account: &Account, name: &str, personal: bool) -> Result<(Si
     let mut ring = Keyring::default();
     ring.push(&SecretKey::generate());
     let op = Op::Create { name: name.to_string(), owner: account.record.clone(), personal };
-    let e = build(account, space, 0, [0; 32], 0, &ring, &[account.identity()], &op)?;
+    let e = build(account, space, 0, [0; 32], 0, &ring, &[account.identity()], &[account.sign_pk()], &op)?;
     Ok((e, ring))
 }
 
 impl Writer<'_> {
     /// Content and rename entries: no wraps, current epoch.
     pub fn op(&self, op: &Op) -> Result<SignedEntry, Error> {
-        build(self.account, self.space, self.next_seq, self.head, self.epoch, self.keyring, &[], op)
+        build(self.account, self.space, self.next_seq, self.head, self.epoch, self.keyring, &[], &[], op)
     }
 
     /// Adds a member: wraps the current keyring to them.
     pub fn add_member(&self, member: &IdentityRecord, role: Role, log_index: u64) -> Result<SignedEntry, Error> {
         member.verify()?;
         let op = Op::AddMember { member: member.clone(), role, log_index };
-        build(self.account, self.space, self.next_seq, self.head, self.epoch, self.keyring, &[&member.identity], &op)
+        build(self.account, self.space, self.next_seq, self.head, self.epoch, self.keyring, &[&member.identity], &[member.identity.sign_pk], &op)
     }
 
     /// Removes a member and moves everyone else to a fresh key. `remaining`
@@ -391,7 +461,7 @@ impl Writer<'_> {
         ring.push(&SecretKey::generate());
         let recipients: Vec<Recipient> = members.iter().map(|p| Recipient(p.sign_pk)).collect();
         let op = Op::ReplaceMember { old: *old, between: between.to_vec(), new: new.clone(), log_index, recipients };
-        let e = build(self.account, self.space, self.next_seq, self.head, self.epoch + 1, &ring, members, &op)?;
+        let e = build(self.account, self.space, self.next_seq, self.head, self.epoch + 1, &ring, members, &[new.identity.sign_pk], &op)?;
         Ok((e, ring))
     }
 
@@ -406,7 +476,7 @@ impl Writer<'_> {
             Some(member) => Op::RemoveMember { member, recipients },
             None => Op::Rekey { recipients },
         };
-        let e = build(self.account, self.space, self.next_seq, self.head, self.epoch + 1, &ring, to, &op)?;
+        let e = build(self.account, self.space, self.next_seq, self.head, self.epoch + 1, &ring, to, &[], &op)?;
         Ok((e, ring))
     }
 }
@@ -534,6 +604,11 @@ pub struct SpaceView {
     verified: BTreeMap<u64, KeyBytes>,
     /// Keys received in wraps but not yet matched to a commitment.
     candidates: BTreeMap<u64, Vec<KeyBytes>>,
+    /// Each epoch's key commitment, from the accepted entry that started it.
+    commits: BTreeMap<u64, Hash>,
+    /// A version 2 entry was accepted: older-format entries are refused from
+    /// then on (their rules end access when a key is missing).
+    saw_v2: bool,
     policy: Option<policy::SpaceState>,
     ids: Interner,
     /// Identity records of current and past members, by signing key.
@@ -578,6 +653,8 @@ impl SpaceView {
             entry_epochs: Vec::new(),
             verified: BTreeMap::new(),
             candidates: BTreeMap::new(),
+            commits: BTreeMap::new(),
+            saw_v2: false,
             policy: None,
             ids: Interner::default(),
             identities: BTreeMap::new(),
@@ -619,6 +696,26 @@ impl SpaceView {
             r.0.push(self.verified.get(&e)?.clone());
         }
         Some(r)
+    }
+
+    /// True if this device holds the verified key for `epoch`.
+    pub fn has_key(&self, epoch: u64) -> bool {
+        self.verified.contains_key(&epoch)
+    }
+
+    /// The keyring with a random stand-in for any epoch whose key never
+    /// reached this device (SEAL-48). Stand-ins match no commitment, so a
+    /// newcomer given one simply lacks that epoch too. Writing at an epoch
+    /// needs its real key: check [`SpaceView::has_key`] first.
+    pub fn keyring_with_gaps(&self) -> Keyring {
+        let mut r = Keyring::default();
+        for e in 0..=self.epoch {
+            match self.verified.get(&e) {
+                Some(k) => r.0.push(k.clone()),
+                None => r.push(&SecretKey::generate()),
+            }
+        }
+        r
     }
 
     /// The identity record a member was added (or last replaced) with.
@@ -695,12 +792,21 @@ impl SpaceView {
                 let Ok(bytes) = crypto::kem_open(&kem, &w.0, &ctx) else {
                     continue;
                 };
-                let Ok(ring) = fixed::decode::<Keyring>(&bytes) else {
+                // Version 1: the whole keyring. Version 2: a run of epochs.
+                let run = if h.version == 1 {
+                    fixed::decode::<Keyring>(&bytes).ok().map(|r| KeyRun { first: 0, keys: r.0.clone() })
+                } else {
+                    fixed::decode::<KeyRun>(&bytes).ok()
+                };
+                let Some(run) = run else {
                     continue;
                 };
                 opened = true;
-                for (epoch, k) in ring.0.iter().enumerate() {
-                    let list = self.candidates.entry(epoch as u64).or_default();
+                for (i, k) in run.keys.iter().enumerate() {
+                    let Some(epoch) = run.first.checked_add(i as u64) else {
+                        break;
+                    };
+                    let list = self.candidates.entry(epoch).or_default();
                     // No cap: junk keys can't match a commitment, and a cap would
                     // let a member crowd out the real key.
                     if !list.iter().any(|c| crypto::ct_eq(&c.0, &k.0)) {
@@ -720,7 +826,7 @@ impl SpaceView {
     fn apply_one(&mut self, account: &ReaderKeys, raw: &[u8]) -> Result<(), Error> {
         let e = SignedEntry::decode(raw).map_err(|_| Error::Proof("the server sent a malformed entry"))?;
         let h = &e.header;
-        if h.space != self.id || h.seq != self.next_seq || h.prev != self.head || h.version != ENTRY_VERSION {
+        if h.space != self.id || h.seq != self.next_seq || h.prev != self.head || !(OLDEST_ENTRY_VERSION..=ENTRY_VERSION).contains(&h.version) {
             return Err(Error::Proof("the space's history does not chain: entries are missing, reordered or changed"));
         }
         if h.seq == 0 && h.prev != [0; 32] {
@@ -740,7 +846,12 @@ impl SpaceView {
             }
             return Ok(());
         }
-        match self.check_and_apply(account, &e) {
+        let checked = if h.version == 1 {
+            if self.saw_v2 { Err(Skip::Bad("an older-format entry after newer ones".into())) } else { self.check_and_apply(account, &e) }
+        } else {
+            self.check_and_apply_v2(account, &e)
+        };
+        match checked {
             Ok(()) => {}
             Err(Skip::NoKey) => {
                 self.access_ended_at = Some(seq);
@@ -821,9 +932,142 @@ impl SpaceView {
         }
         // 4. Accepted: only now does the key count as verified.
         self.verified.entry(h.epoch).or_insert(key);
+        self.commits.entry(h.epoch).or_insert(h.key_commit);
         self.policy = Some(next);
         self.epoch = self.policy.as_ref().map(|p| p.epoch).unwrap_or(0);
         self.commit(account, h, op);
+        Ok(())
+    }
+
+    /// Version 2 entries. The rules are applied from what every member can
+    /// read: the signature, the header, and the open membership change (or,
+    /// for a sealed entry, its kind). A key that didn't reach this device
+    /// leaves a gap and a problem naming the author; it never ends access by
+    /// itself and never makes this device disagree with others about who is
+    /// a member (SEAL-48). Access ends only on an accepted removal of our keys.
+    fn check_and_apply_v2(&mut self, account: &ReaderKeys, e: &SignedEntry) -> Result<(), Skip> {
+        let h = &e.header;
+        let bad = |s: &str| Skip::Bad(s.to_string());
+        // 1. Who wrote it.
+        e.verify_signature().map_err(|_| bad("signature does not verify"))?;
+        let author_id = self.ids.id(&h.author);
+        let body: Body = fixed::decode(&h.body).map_err(|_| bad("malformed body"))?;
+        // 2. Which epoch: the current one with its recorded commitment, or
+        //    the next one (the rules decide who may start it).
+        let new_epoch = match self.policy.as_ref().map(|p| p.epoch) {
+            None => {
+                if h.epoch != 0 {
+                    return Err(bad("the first entry must use epoch 0"));
+                }
+                true
+            }
+            Some(c) if h.epoch == c => {
+                if self.commits.get(&c) != Some(&h.key_commit) {
+                    return Err(bad("the entry claims a different key for this epoch"));
+                }
+                false
+            }
+            Some(c) if c.checked_add(1) == Some(h.epoch) => true,
+            Some(_) => return Err(bad("wrong key epoch")),
+        };
+        // 3. What it does.
+        let mut genesis_key = None;
+        let op = match body {
+            Body::Open(plain) => {
+                let op: Op = fixed::decode(&plain).map_err(|_| bad("malformed operation"))?;
+                if !op.is_open() || self.policy.is_none() {
+                    return Err(bad("this change must be encrypted"));
+                }
+                Some(op)
+            }
+            Body::Sealed { settings, ct } => {
+                let key = if self.policy.is_none() {
+                    let _ = self.try_take_keyring(account, e);
+                    // The first entry: without its key there is nothing to read.
+                    let k = self.candidate(&h.space, 0, &h.key_commit).ok_or(Skip::NoKey)?;
+                    genesis_key = Some(k.clone());
+                    Some(k)
+                } else {
+                    if new_epoch {
+                        return Err(bad("only membership changes may start an epoch"));
+                    }
+                    self.verified.get(&h.epoch).cloned()
+                };
+                match key {
+                    // A gap: the rules still apply to the kind of change.
+                    None => {
+                        if !h.wraps.is_empty() {
+                            return Err(bad("unexpected keys"));
+                        }
+                        let action = if settings { policy::Action::Settings { epoch: h.epoch } } else { policy::Action::Content { epoch: h.epoch } };
+                        let step = policy::Step { seq: h.seq, author: author_id, action };
+                        let p = self.policy.as_ref().ok_or_else(|| bad("no space"))?;
+                        let next = policy::apply(p, &step).map_err(|r| Skip::Bad(format!("not allowed: {r:?}")))?;
+                        self.policy = Some(next);
+                        self.saw_v2 = true;
+                        return Ok(());
+                    }
+                    Some(k) => {
+                        let skey = SecretKey::from_bytes(k.0);
+                        let plain = crypto::open(&body_key(&skey, &h.space), &ct, &body_aad(h)).map_err(|_| bad("cannot decrypt"))?;
+                        let op: Op = fixed::decode(&plain).map_err(|_| bad("malformed operation"))?;
+                        if op.is_open() || matches!(op, Op::Rename { .. }) != settings {
+                            return Err(bad("the entry's kind does not match its contents"));
+                        }
+                        Some(op)
+                    }
+                }
+            }
+        };
+        let op = op.ok_or_else(|| bad("no operation"))?;
+        let action = self.to_action(h, &op)?;
+        let step = policy::Step { seq: h.seq, author: author_id, action };
+        let next = match &self.policy {
+            None => policy::genesis(&step),
+            Some(s) => policy::apply(s, &step),
+        }
+        .map_err(|r| Skip::Bad(format!("not allowed: {r:?}")))?;
+        if let Op::Content(c) = &op {
+            self.check_content(c, h)?;
+        }
+        if let Op::Rename { name } | Op::Create { name, .. } = &op {
+            check_name(name).map_err(|e| Skip::Bad(e.to_string()))?;
+        }
+        // 4. Accepted. Keys for a new epoch: our own wrap, or one received
+        //    earlier (a full keyring), matching the signed commitment.
+        let key = if new_epoch {
+            if genesis_key.is_none() {
+                let _ = self.try_take_keyring(account, e);
+            }
+            genesis_key.or_else(|| self.candidate(&h.space, h.epoch, &h.key_commit))
+        } else {
+            None
+        };
+        self.policy = Some(next);
+        self.epoch = self.policy.as_ref().map(|p| p.epoch).unwrap_or(0);
+        self.saw_v2 = true;
+        if new_epoch {
+            self.commits.insert(h.epoch, h.key_commit);
+            if let Some(k) = key {
+                self.verified.insert(h.epoch, k);
+            }
+        }
+        let (seq, author) = (h.seq, h.author);
+        // An entry that adds our keys must bring the current key (SEAL-49).
+        let adds_us = match &op {
+            Op::AddMember { member, .. } => account.is_mine(&member.identity.sign_pk),
+            Op::ReplaceMember { new, .. } => account.is_mine(&new.identity.sign_pk),
+            _ => false,
+        };
+        self.commit(account, h, op);
+        let member = self.members.iter().any(|(p, _)| account.is_mine(&p.sign_pk));
+        if (new_epoch || adds_us) && member && !self.has_key(self.epoch) && self.access_ended_at.is_none() {
+            self.problems.push(Problem {
+                seq,
+                author,
+                reason: "this key change didn't give this device a working key, so newer files can't be opened until an owner changes the keys again".into(),
+            });
+        }
         Ok(())
     }
 
