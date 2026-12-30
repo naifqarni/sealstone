@@ -654,6 +654,42 @@ impl Session {
         self.move_spaces_to_new_keys(t).await
     }
 
+    /// Makes a new recovery code (the old one was lost or seen). The old
+    /// code stops working at once. Needs the password. Account keys stay
+    /// the same, so contacts see no change.
+    pub async fn new_recovery_code<T: Transport>(&mut self, t: &T, password: &str) -> Result<RecoveryCode> {
+        self.sync_identity(t).await?;
+        let user = self.account.username.clone();
+        let (challenge, export) = self.reauth(t, password).await?;
+        let code = RecoveryCode::generate();
+        let rp = code.public(&user)?;
+        let now = (self.config.now)();
+        let id = next_identity(&self.account.record, now, |id| {
+            id.recovery_sign_pk = rp.sign_pk;
+            id.recovery_kem_pk = rp.kem_pk.clone();
+        });
+        let signing = self.account.signing.clone();
+        let record = crate::identity::sign_version(id, &self.keys.current, |m| Authority::Account(crate::identity::sign_change(&signing, m)))?;
+        crate::identity::check_successor(&self.account.record, &record)?;
+        let password_wrap = account::wrap_password_key(&self.password_key, &export, &user);
+        let recovery_bundle = account::seal_for_recovery(&self.keys, &rp.kem_pk, &user)?;
+        let bundles = bundles_for(&self.keys, &record, None)?;
+        let payload = fixed::encode(&(&record, &password_wrap, &recovery_bundle, &bundles));
+        let signature = api::account_proof(&signing, &user, &challenge, "identity-rotate", &payload);
+        let r: api::IdentityUpdated =
+            call(t, "/identity/rotate", &api::IdentityRotate { challenge, record: record.clone(), password_wrap, recovery_bundle, bundles, signature }).await?;
+        let acct = Account::from_secrets(record, &self.keys.current)?;
+        let (keys, pk) = (self.keys.clone(), self.password_key.clone());
+        self.adopt(acct, keys, pk, r.log_index);
+        Ok(code)
+    }
+
+    /// Brings this session's own record up to date before a change.
+    async fn sync_identity<T: Transport>(&mut self, t: &T) -> Result<()> {
+        self.fresh_log(t).await?;
+        self.check_own_identity(t).await
+    }
+
     fn adopt(&mut self, acct: Account, keys: KeyHistory, password_key: SecretKey, log_index: u64) {
         self.contacts.insert(acct.username.clone(), acct.record.clone());
         self.account = acct;
@@ -683,6 +719,7 @@ impl Session {
         if req.expires_at <= (self.config.now)() {
             return Err(ClientError::NotAllowed { code: "device_request_expired", message: "This request has expired. Ask again on the new device." });
         }
+        self.sync_identity(t).await?;
         if self.account.record.identity.devices.len() >= crate::identity::MAX_DEVICES {
             return Err(ClientError::NotAllowed { code: "too_many_devices", message: "This account has the most devices it can have. Remove one first." });
         }
@@ -1026,14 +1063,40 @@ impl Session {
             return Err(Error::Invalid("the server returned someone else's account").into());
         }
         if l.record.identity.version > self.account.record.identity.version {
-            // Changed elsewhere: believe it only once it is logged.
+            // Changed elsewhere: believe it only once it is logged, and
+            // check every step from our version.
             l.record.verify()?;
             let leaf = LogLeaf::Identity(l.record.clone()).leaf_hash();
             self.prove(t, &[(l.log_index, leaf)]).await?;
-            if self.proven.get(&l.log_index) == Some(&leaf) && self.check_user_in_map(t, &l.record, l.log_index).await? {
-                return Err(ClientError::AccountChanged { by_recovery: matches!(l.record.authority, Authority::Recovery(_)) });
+            if self.proven.get(&l.log_index) != Some(&leaf) || !self.check_user_in_map(t, &l.record, l.log_index).await? {
+                return Err(Error::Proof("the server shows a change to your account that the witnesses have not confirmed").into());
             }
-            return Err(Error::Proof("the server shows a change to your account that the witnesses have not confirmed").into());
+            let from = self.account.record.identity.version;
+            let h: api::IdentityHistory = fetch(t, &format!("/identities/{u}/history?from={from}")).await?;
+            let mut at = self.account.record.clone();
+            let mut by_recovery = false;
+            for (n, x) in h.records.iter().enumerate() {
+                if x.record.identity.version != from + 1 + n as u64 {
+                    return Err(Error::Invalid("the server returned a broken version history").into());
+                }
+                crate::identity::check_successor(&at, &x.record)?;
+                by_recovery |= matches!(x.record.authority, Authority::Recovery(_));
+                at = x.record.clone();
+            }
+            if at != l.record {
+                return Err(Error::Proof("the version history does not end at the current keys").into());
+            }
+            // Another of our devices added a device or set a new recovery
+            // code: same keys, this device still listed. Carry on.
+            let same_keys = at.identity.sign_pk == self.account.record.identity.sign_pk && at.identity.kem_pk == self.account.record.identity.kem_pk;
+            if same_keys && !by_recovery && at.device(&self.device.device_id) == Some(&self.device.public()) {
+                let acct = Account::from_secrets(at, &self.keys.current)?;
+                let (keys, pk) = (self.keys.clone(), self.password_key.clone());
+                self.adopt(acct, keys, pk, l.log_index);
+                self.own_checked_root = Some(self.map_root);
+                return Ok(());
+            }
+            return Err(ClientError::AccountChanged { by_recovery });
         }
         if l.record != self.account.record || l.log_index != self.identity_log_index {
             return Err(ClientError::KeyChanged { username: u });
