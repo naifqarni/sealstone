@@ -33,13 +33,7 @@ pub trait Store: Send {
     /// atomically. Returns false, changing nothing, if the stored size is
     /// no longer `old_size`.
     fn update(&mut self, origin: &str, old_size: Option<u64>, new: &Stored) -> Result<bool, Error>;
-    fn record_evidence(
-        &mut self,
-        origin: &str,
-        request: &str,
-        reason: &str,
-        now: u64,
-    ) -> Result<(), Error>;
+    fn record_evidence(&mut self, origin: &str, request: &str, reason: &str, now: u64) -> Result<(), Error>;
 }
 
 /// Bounds the evidence table so a misbehaving log can't fill the disk.
@@ -60,13 +54,8 @@ impl SqliteStore {
         if path.exists() {
             return Err(Error::Store(format!("{} already exists", path.display())));
         }
-        let conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(e)?;
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+            .map_err(e)?;
         Self::pragmas(&conn)?;
         conn.execute_batch(
             "BEGIN;
@@ -99,11 +88,7 @@ impl SqliteStore {
              COMMIT;",
         )
         .map_err(e)?;
-        conn.execute(
-            "INSERT INTO meta (key, value) VALUES ('schema', ?1)",
-            params![SCHEMA_VERSION.to_string()],
-        )
-        .map_err(e)?;
+        conn.execute("INSERT INTO meta (key, value) VALUES ('schema', ?1)", params![SCHEMA_VERSION.to_string()]).map_err(e)?;
         Ok(SqliteStore { conn })
     }
 
@@ -115,23 +100,13 @@ impl SqliteStore {
                 path.display()
             )));
         }
-        let conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(e)?;
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(e)?;
         Self::pragmas(&conn)?;
-        let v: String = conn
-            .query_row("SELECT value FROM meta WHERE key = 'schema'", [], |r| {
-                r.get(0)
-            })
-            .map_err(e)?;
+        let v: String = conn.query_row("SELECT value FROM meta WHERE key = 'schema'", [], |r| r.get(0)).map_err(e)?;
         if v != SCHEMA_VERSION.to_string() {
             return Err(Error::Store(format!("unsupported state schema {v}")));
         }
-        let ok: String = conn
-            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
-            .map_err(e)?;
+        let ok: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).map_err(e)?;
         if ok != "ok" {
             return Err(Error::Store(format!("state database is corrupt: {ok}")));
         }
@@ -142,35 +117,24 @@ impl SqliteStore {
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;").map_err(e)?;
         // Another process holding the same database would defeat the
         // in-process lock; take an exclusive lock for our lifetime.
-        conn.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN IMMEDIATE; COMMIT;")
-            .map_err(e)?;
+        conn.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN IMMEDIATE; COMMIT;").map_err(e)?;
         Ok(())
     }
 
     /// The witness's whole cosigning history for a log (for auditors).
     pub fn history(&self, origin: &str) -> Result<Vec<(u64, RootHash, u64)>, Error> {
-        let mut st = self
-            .conn
-            .prepare("SELECT size, root, timestamp FROM history WHERE origin = ?1 ORDER BY id")
-            .map_err(e)?;
+        let mut st = self.conn.prepare("SELECT size, root, timestamp FROM history WHERE origin = ?1 ORDER BY id").map_err(e)?;
         let rows = st
             .query_map(params![origin], |r| {
                 let root: Vec<u8> = r.get(1)?;
-                Ok((
-                    r.get::<_, i64>(0)? as u64,
-                    root.try_into().unwrap_or([0; 32]),
-                    r.get::<_, i64>(2)? as u64,
-                ))
+                Ok((r.get::<_, i64>(0)? as u64, root.try_into().unwrap_or([0; 32]), r.get::<_, i64>(2)? as u64))
             })
             .map_err(e)?;
         rows.collect::<Result<_, _>>().map_err(e)
     }
 
     pub fn evidence_count(&self) -> Result<u64, Error> {
-        self.conn
-            .query_row("SELECT count(*) FROM evidence", [], |r| r.get::<_, i64>(0))
-            .map(|n| n as u64)
-            .map_err(e)
+        self.conn.query_row("SELECT count(*) FROM evidence", [], |r| r.get::<_, i64>(0)).map(|n| n as u64).map_err(e)
     }
 }
 
@@ -182,39 +146,24 @@ impl Store for SqliteStore {
     fn latest(&mut self, origin: &str) -> Result<Option<Stored>, Error> {
         let row = self
             .conn
-            .query_row(
-                "SELECT size, root, timestamp, note FROM checkpoint WHERE origin = ?1",
-                params![origin],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, Vec<u8>>(1)?,
-                        r.get::<_, i64>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                },
-            )
+            .query_row("SELECT size, root, timestamp, note FROM checkpoint WHERE origin = ?1", params![origin], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?))
+            })
             .optional()
             .map_err(e)?;
         match row {
             None => Ok(None),
             Some((size, root, ts, note)) => Ok(Some(Stored {
                 size: u64::try_from(size).map_err(|_| Error::Store("negative size".into()))?,
-                root: root
-                    .try_into()
-                    .map_err(|_| Error::Store("bad root".into()))?,
-                timestamp: u64::try_from(ts)
-                    .map_err(|_| Error::Store("negative timestamp".into()))?,
+                root: root.try_into().map_err(|_| Error::Store("bad root".into()))?,
+                timestamp: u64::try_from(ts).map_err(|_| Error::Store("negative timestamp".into()))?,
                 note,
             })),
         }
     }
 
     fn update(&mut self, origin: &str, old_size: Option<u64>, new: &Stored) -> Result<bool, Error> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(e)?;
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(e)?;
         let changed = match old_size {
             None => tx
                 .execute(
@@ -234,37 +183,20 @@ impl Store for SqliteStore {
         }
         tx.execute(
             "INSERT INTO history (origin, size, root, timestamp) VALUES (?1, ?2, ?3, ?4)",
-            params![
-                origin,
-                to_i64(new.size)?,
-                new.root.as_slice(),
-                to_i64(new.timestamp)?
-            ],
+            params![origin, to_i64(new.size)?, new.root.as_slice(), to_i64(new.timestamp)?],
         )
         .map_err(e)?;
         tx.commit().map_err(e)?;
         Ok(true)
     }
 
-    fn record_evidence(
-        &mut self,
-        origin: &str,
-        request: &str,
-        reason: &str,
-        now: u64,
-    ) -> Result<(), Error> {
-        let n: i64 = self
-            .conn
-            .query_row("SELECT count(*) FROM evidence", [], |r| r.get(0))
-            .map_err(e)?;
+    fn record_evidence(&mut self, origin: &str, request: &str, reason: &str, now: u64) -> Result<(), Error> {
+        let n: i64 = self.conn.query_row("SELECT count(*) FROM evidence", [], |r| r.get(0)).map_err(e)?;
         if n >= MAX_EVIDENCE_ROWS {
             return Ok(());
         }
         self.conn
-            .execute(
-                "INSERT INTO evidence (origin, received, reason, request) VALUES (?1, ?2, ?3, ?4)",
-                params![origin, to_i64(now)?, reason, request],
-            )
+            .execute("INSERT INTO evidence (origin, received, reason, request) VALUES (?1, ?2, ?3, ?4)", params![origin, to_i64(now)?, reason, request])
             .map_err(e)?;
         Ok(())
     }

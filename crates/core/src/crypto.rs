@@ -281,8 +281,13 @@ impl MlDsa44Key {
 pub fn verify_mldsa44(public: &[u8], msg: &[u8], sig: &[u8]) -> Result<(), Error> {
     let pk: [u8; MLDSA44_PK_LEN] = public.try_into().map_err(|_| Error::BadKey)?;
     let sig: [u8; MLDSA44_SIG_LEN] = sig.try_into().map_err(|_| Error::BadSignature)?;
-    libcrux_ml_dsa::ml_dsa_44::verify(&libcrux_ml_dsa::ml_dsa_44::MLDSA44VerificationKey::new(pk), msg, b"", &libcrux_ml_dsa::ml_dsa_44::MLDSA44Signature::new(sig))
-        .map_err(|_| Error::BadSignature)
+    libcrux_ml_dsa::ml_dsa_44::verify(
+        &libcrux_ml_dsa::ml_dsa_44::MLDSA44VerificationKey::new(pk),
+        msg,
+        b"",
+        &libcrux_ml_dsa::ml_dsa_44::MLDSA44Signature::new(sig),
+    )
+    .map_err(|_| Error::BadSignature)
 }
 
 // ---------------------------------------------------------------------------

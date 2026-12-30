@@ -22,10 +22,7 @@ use std::sync::Mutex;
 
 use sealstone_core::crypto::{Hash, MlDsa44Key, SigningKey, sha256};
 use sealstone_core::merkle::{root as merkle_root, verify_consistency};
-use sealstone_core::note::{
-    AddCheckpoint, Checkpoint, NoteSig, NoteVerifier, SignedNote, VerifierKind, cosign,
-    cosign_mldsa44, verify_sig,
-};
+use sealstone_core::note::{AddCheckpoint, Checkpoint, NoteSig, NoteVerifier, SignedNote, VerifierKind, cosign, cosign_mldsa44, verify_sig};
 use sealstone_witness_rules as rules;
 
 pub use store::{SqliteStore, Store, Stored};
@@ -63,11 +60,7 @@ pub struct Reply {
 
 impl Reply {
     fn text(status: u16, msg: &str) -> Self {
-        Reply {
-            status,
-            content_type: "text/plain; charset=utf-8",
-            body: format!("{msg}\n").into_bytes(),
-        }
+        Reply { status, content_type: "text/plain; charset=utf-8", body: format!("{msg}\n").into_bytes() }
     }
 }
 
@@ -82,13 +75,7 @@ pub struct Witness<S> {
 }
 
 impl<S: Store> Witness<S> {
-    pub fn new(
-        name: &str,
-        key: SigningKey,
-        pq_key: Option<MlDsa44Key>,
-        logs: Vec<LogConfig>,
-        store: S,
-    ) -> Result<Self, Error> {
+    pub fn new(name: &str, key: SigningKey, pq_key: Option<MlDsa44Key>, logs: Vec<LogConfig>, store: S) -> Result<Self, Error> {
         // Validates the name the same way note verifiers do.
         NoteVerifier::new(name, key.public(), VerifierKind::Cosignature)?;
         if let Some(k) = &pq_key {
@@ -96,13 +83,7 @@ impl<S: Store> Witness<S> {
         }
         let mut map = BTreeMap::new();
         for l in logs {
-            if l.origin.is_empty()
-                || l.origin.len() > 255
-                || l.origin.contains('+')
-                || l.origin
-                    .chars()
-                    .any(|c| c.is_whitespace() || c.is_control())
-            {
+            if l.origin.is_empty() || l.origin.len() > 255 || l.origin.contains('+') || l.origin.chars().any(|c| c.is_whitespace() || c.is_control()) {
                 return Err(Error::Config(format!("invalid log origin {:?}", l.origin)));
             }
             if l.keys.is_empty() {
@@ -117,21 +98,12 @@ impl<S: Store> Witness<S> {
                 return Err(Error::Config("a log is configured twice".into()));
             }
         }
-        Ok(Witness {
-            name: name.to_string(),
-            key,
-            pq_key,
-            logs: map,
-            store: Mutex::new(store),
-        })
+        Ok(Witness { name: name.to_string(), key, pq_key, logs: map, store: Mutex::new(store) })
     }
 
     /// The witness's cosignature verifier key (vkey), to put in trust policies.
     pub fn verifiers(&self) -> Vec<NoteVerifier> {
-        let mut v = vec![
-            NoteVerifier::new(&self.name, self.key.public(), VerifierKind::Cosignature)
-                .expect("checked in new"),
-        ];
+        let mut v = vec![NoteVerifier::new(&self.name, self.key.public(), VerifierKind::Cosignature).expect("checked in new")];
         if let Some(k) = &self.pq_key {
             v.push(NoteVerifier::new_mldsa44(&self.name, k.public()).expect("checked in new"));
         }
@@ -170,11 +142,7 @@ impl<S: Store> Witness<S> {
         // verify; at least one must.
         let mut log_sigs: Vec<NoteSig> = Vec::new();
         for sig in &note.sigs {
-            let Some(v) = log
-                .keys
-                .iter()
-                .find(|k| k.name == sig.name && k.key_id() == sig.key_id)
-            else {
+            let Some(v) = log.keys.iter().find(|k| k.name == sig.name && k.key_id() == sig.key_id) else {
                 continue;
             };
             if verify_sig(&note.text, sig, v).is_err() {
@@ -201,11 +169,7 @@ impl<S: Store> Witness<S> {
         };
         // The decision itself is the Verus-verified rule
         // (crates/witness-rules): it never cosigns a fork.
-        let head = prev.as_ref().map(|p| rules::Head {
-            size: p.size,
-            root: p.root,
-            timestamp: p.timestamp,
-        });
+        let head = prev.as_ref().map(|p| rules::Head { size: p.size, root: p.root, timestamp: p.timestamp });
         let proof_verifies = match &prev {
             // The proof is always checked from the size and root *we*
             // stored, never from anything the request claims.
@@ -234,11 +198,7 @@ impl<S: Store> Witness<S> {
                 return Reply::text(400, "old size is larger than the checkpoint size");
             }
             rules::Decision::Conflict { size } => {
-                return Reply {
-                    status: 409,
-                    content_type: "text/x.tlog.size",
-                    body: format!("{size}\n").into_bytes(),
-                };
+                return Reply { status: 409, content_type: "text/x.tlog.size", body: format!("{size}\n").into_bytes() };
             }
             rules::Decision::Unprocessable => {
                 // Validly signed but not consistent with what we cosigned:
@@ -265,53 +225,29 @@ impl<S: Store> Witness<S> {
                 ours.push(s);
             }
         }
-        let mut kept = SignedNote {
-            text: note.text.clone(),
-            sigs: log_sigs,
-        };
+        let mut kept = SignedNote { text: note.text.clone(), sigs: log_sigs };
         kept.sigs.extend(ours.iter().cloned());
-        let new = Stored {
-            size: cp.size,
-            root: cp.root,
-            timestamp: ts,
-            note: kept.to_string(),
-        };
+        let new = Stored { size: cp.size, root: cp.root, timestamp: ts, note: kept.to_string() };
         match store.update(&cp.origin, prev.as_ref().map(|p| p.size), &new) {
             Ok(true) => {}
             Ok(false) => return Reply::text(409, "concurrent update"),
             Err(_) => return Reply::text(500, "storage error"),
         }
         drop(store);
-        Reply {
-            status: 200,
-            content_type: "text/plain; charset=utf-8",
-            body: ours
-                .iter()
-                .map(|s| s.line())
-                .collect::<String>()
-                .into_bytes(),
-        }
+        Reply { status: 200, content_type: "text/plain; charset=utf-8", body: ours.iter().map(|s| s.line()).collect::<String>().into_bytes() }
     }
 
     /// `GET <prefix>/<hex sha256(origin)>/checkpoint`: the latest
     /// checkpoint this witness cosigned for that log.
     pub fn get_checkpoint(&self, origin_hash: &str) -> Reply {
-        let Some(log) = self
-            .logs
-            .keys()
-            .find(|o| hex::encode(sha256(o.as_bytes())) == origin_hash)
-        else {
+        let Some(log) = self.logs.keys().find(|o| hex::encode(sha256(o.as_bytes())) == origin_hash) else {
             return Reply::text(404, "unknown log");
         };
         let Ok(mut store) = self.store.lock() else {
             return Reply::text(500, "internal error");
         };
         match store.latest(log) {
-            Ok(Some(s)) => Reply {
-                status: 200,
-                content_type: "text/plain; charset=utf-8",
-                body: s.note.into_bytes(),
-            },
+            Ok(Some(s)) => Reply { status: 200, content_type: "text/plain; charset=utf-8", body: s.note.into_bytes() },
             Ok(None) => Reply::text(404, "no checkpoint cosigned for this log yet"),
             Err(_) => Reply::text(500, "storage error"),
         }

@@ -7,10 +7,7 @@ use clap::{Parser, Subcommand};
 use sealstone_witness::{SqliteStore, Witness, config};
 
 #[derive(Parser)]
-#[command(
-    version,
-    about = "A C2SP tlog-witness for Sealstone (and any C2SP log)"
-)]
+#[command(version, about = "A C2SP tlog-witness for Sealstone (and any C2SP log)")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -68,16 +65,9 @@ fn main() {
 
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.cmd {
-        Cmd::Keygen {
-            name,
-            key,
-            mldsa_key,
-        } => {
+        Cmd::Keygen { name, key, mldsa_key } => {
             // Validate the name before writing anything.
-            config::vkey(
-                &name,
-                &sealstone_core::crypto::SigningKey::from_seed([1; 32]),
-            )?;
+            config::vkey(&name, &sealstone_core::crypto::SigningKey::from_seed([1; 32]))?;
             let k = config::write_new_key(&key)?;
             println!("{}", config::vkey(&name, &k)?);
             if let Some(p) = mldsa_key {
@@ -85,18 +75,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 println!("{}", config::mldsa_vkey(&name, &m)?);
             }
         }
-        Cmd::Vkey {
-            name,
-            key,
-            mldsa_key,
-        } => {
+        Cmd::Vkey { name, key, mldsa_key } => {
             let k = config::read_key(&key)?;
             println!("{}", config::vkey(&name, &k)?);
             if let Some(p) = mldsa_key {
-                println!(
-                    "{}",
-                    config::mldsa_vkey(&name, &config::read_mldsa_key(&p)?)?
-                );
+                println!("{}", config::mldsa_vkey(&name, &config::read_mldsa_key(&p)?)?);
             }
         }
         Cmd::Init { config: path } => {
@@ -104,10 +87,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             SqliteStore::create(&f.database)?;
             println!("created {}", f.database.display());
         }
-        Cmd::History {
-            config: path,
-            origin,
-        } => {
+        Cmd::History { config: path, origin } => {
             let f = config::File::load(&path)?;
             let s = SqliteStore::open(&f.database)?;
             for (size, root, ts) in s.history(&origin)? {
@@ -117,32 +97,20 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Cmd::Serve { config: path } => {
             let f = config::File::load(&path)?;
             let key = config::read_key(&f.key_file)?;
-            let pq = f
-                .mldsa_key_file
-                .as_deref()
-                .map(config::read_mldsa_key)
-                .transpose()?;
+            let pq = f.mldsa_key_file.as_deref().map(config::read_mldsa_key).transpose()?;
             let store = SqliteStore::open(&f.database)?;
             let w = Arc::new(Witness::new(&f.name, key, pq, f.log_configs()?, store)?);
             eprintln!(
                 "sealstone-witness: {} listening on {} with {} log(s)",
-                w.verifiers()
-                    .iter()
-                    .map(|v| v.to_vkey())
-                    .collect::<Vec<_>>()
-                    .join(" "),
+                w.verifiers().iter().map(|v| v.to_vkey()).collect::<Vec<_>>().join(" "),
                 f.listen,
                 w.logs().count()
             );
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?;
+            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
             rt.block_on(async move {
                 let app = sealstone_witness::server::router(w, &f.prefix);
                 let listener = tokio::net::TcpListener::bind(f.listen).await?;
-                axum::serve(listener, app)
-                    .with_graceful_shutdown(shutdown())
-                    .await?;
+                axum::serve(listener, app).with_graceful_shutdown(shutdown()).await?;
                 Ok::<_, std::io::Error>(())
             })?;
         }
@@ -161,8 +129,7 @@ async fn shutdown() {
     };
     #[cfg(unix)]
     let term = async {
-        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
+        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
             s.recv().await;
         }
     };

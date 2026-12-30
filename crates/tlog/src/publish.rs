@@ -21,9 +21,7 @@
 use base64::Engine;
 use futures_util::future::join_all;
 use sealstone_core::crypto::{Hash, SigningKey};
-use sealstone_core::note::{
-    Checkpoint, NoteSig, NoteVerifier, SignedNote, TrustPolicy, VerifierKind, verify_sig,
-};
+use sealstone_core::note::{Checkpoint, NoteSig, NoteVerifier, SignedNote, TrustPolicy, VerifierKind, verify_sig};
 
 use crate::{Error, NodeStore, consistency_proof};
 
@@ -116,30 +114,14 @@ impl<T: WitnessTransport> Publisher<T> {
     /// `policy` must be the policy devices use; the publisher checks it
     /// names this log and that every policy witness is configured here, so
     /// the server can't think it is publishing while devices reject it.
-    pub fn new(
-        origin: &str,
-        log_key: SigningKey,
-        witnesses: Vec<WitnessConfig>,
-        policy: TrustPolicy,
-        transport: T,
-    ) -> Result<Self, Error> {
+    pub fn new(origin: &str, log_key: SigningKey, witnesses: Vec<WitnessConfig>, policy: TrustPolicy, transport: T) -> Result<Self, Error> {
         let bad = |m| Err(Error::Core(sealstone_core::Error::Invalid(m)));
-        if policy.origin != origin
-            || policy.log.name != origin
-            || policy.log.key != log_key.public()
-            || policy.log.kind != VerifierKind::Ed25519
-        {
+        if policy.origin != origin || policy.log.name != origin || policy.log.key != log_key.public() || policy.log.kind != VerifierKind::Ed25519 {
             return bad("trust policy does not match the log key and origin");
         }
         // Re-run core's checks (quorum counts distinct witnesses, no key
         // counted twice), in case the policy was built field by field.
-        TrustPolicy::new(
-            &policy.origin,
-            policy.log.clone(),
-            policy.witnesses.clone(),
-            policy.quorum,
-            policy.max_age_secs,
-        )?;
+        TrustPolicy::new(&policy.origin, policy.log.clone(), policy.witnesses.clone(), policy.quorum, policy.max_age_secs)?;
         for w in &witnesses {
             if w.verifiers.is_empty() || w.verifiers.len() > 2 {
                 return bad("a witness has one or two keys");
@@ -174,31 +156,14 @@ impl<T: WitnessTransport> Publisher<T> {
                 }
             }
         }
-        Ok(Publisher {
-            origin: origin.to_string(),
-            log_key,
-            witnesses,
-            policy,
-            transport,
-        })
+        Ok(Publisher { origin: origin.to_string(), log_key, witnesses, policy, transport })
     }
 
     /// Signs the checkpoint for (`size`, `root`) and asks every witness to
     /// cosign it. `nodes` must reflect at least `size` leaves; `now` is the
     /// current POSIX time.
-    pub async fn publish<N: NodeStore, S: WitnessState>(
-        &self,
-        nodes: &mut N,
-        state: &mut S,
-        size: u64,
-        root: Hash,
-        now: u64,
-    ) -> Result<Report, Error> {
-        let cp = Checkpoint {
-            origin: self.origin.clone(),
-            size,
-            root,
-        };
+    pub async fn publish<N: NodeStore, S: WitnessState>(&self, nodes: &mut N, state: &mut S, size: u64, root: Hash, now: u64) -> Result<Report, Error> {
+        let cp = Checkpoint { origin: self.origin.clone(), size, root };
         let signed = sealstone_core::note::sign_checkpoint(&cp, &self.origin, &self.log_key)?;
         let note = signed.to_string();
 
@@ -208,24 +173,14 @@ impl<T: WitnessTransport> Publisher<T> {
         for (i, w) in self.witnesses.iter().enumerate() {
             let old = state.witness_size(&w.id()).await?.unwrap_or(0);
             if old > size {
-                outcomes[i] = Some(Outcome::Alarm(format!(
-                    "we recorded that this witness cosigned size {old}, larger than our tree ({size})"
-                )));
+                outcomes[i] = Some(Outcome::Alarm(format!("we recorded that this witness cosigned size {old}, larger than our tree ({size})")));
             }
             olds.push(old);
         }
         let mut sigs: Vec<Vec<NoteSig>> = vec![Vec::new(); self.witnesses.len()];
         let mut retry = Vec::new();
         let bodies = self.bodies(nodes, &olds, &outcomes, size, &note).await?;
-        let results = join_all(bodies.into_iter().map(|(i, body)| async move {
-            (
-                i,
-                self.transport
-                    .post(&add_url(&self.witnesses[i].url), body)
-                    .await,
-            )
-        }))
-        .await;
+        let results = join_all(bodies.into_iter().map(|(i, body)| async move { (i, self.transport.post(&add_url(&self.witnesses[i].url), body).await) })).await;
         for (i, res) in results {
             match self.judge(i, olds[i], size, &signed, res, now, true) {
                 Judged::Done(o, s) => {
@@ -233,9 +188,7 @@ impl<T: WitnessTransport> Publisher<T> {
                     sigs[i] = s;
                 }
                 Judged::Retry(witness_size) => {
-                    state
-                        .set_witness_size(&self.witnesses[i].id(), witness_size)
-                        .await?;
+                    state.set_witness_size(&self.witnesses[i].id(), witness_size).await?;
                     olds[i] = witness_size;
                     retry.push(i);
                 }
@@ -251,22 +204,12 @@ impl<T: WitnessTransport> Publisher<T> {
                 }
             }
             let bodies = self.bodies(nodes, &olds, &skip, size, &note).await?;
-            let results = join_all(bodies.into_iter().map(|(i, body)| async move {
-                (
-                    i,
-                    self.transport
-                        .post(&add_url(&self.witnesses[i].url), body)
-                        .await,
-                )
-            }))
-            .await;
+            let results =
+                join_all(bodies.into_iter().map(|(i, body)| async move { (i, self.transport.post(&add_url(&self.witnesses[i].url), body).await) })).await;
             for (i, res) in results {
                 let (o, s) = match self.judge(i, olds[i], size, &signed, res, now, false) {
                     Judged::Done(o, s) => (o, s),
-                    Judged::Retry(_) => (
-                        Outcome::Failed("witness changed its size twice in one round".into()),
-                        Vec::new(),
-                    ),
+                    Judged::Retry(_) => (Outcome::Failed("witness changed its size twice in one round".into()), Vec::new()),
                 };
                 outcomes[i] = Some(o);
                 sigs[i] = s;
@@ -276,9 +219,7 @@ impl<T: WitnessTransport> Publisher<T> {
         let mut merged = signed.clone();
         for (i, o) in outcomes.iter().enumerate() {
             if let Some(Outcome::Cosigned { .. }) = o {
-                state
-                    .set_witness_size(&self.witnesses[i].id(), size)
-                    .await?;
+                state.set_witness_size(&self.witnesses[i].id(), size).await?;
                 merged.sigs.extend(sigs[i].iter().cloned());
             }
         }
@@ -287,62 +228,24 @@ impl<T: WitnessTransport> Publisher<T> {
             Ok(_) => Some(partial.clone()),
             Err(_) => None,
         };
-        let outcomes = self
-            .witnesses
-            .iter()
-            .zip(outcomes)
-            .map(|(w, o)| {
-                (
-                    w.name.clone(),
-                    o.unwrap_or(Outcome::Failed("not attempted".into())),
-                )
-            })
-            .collect();
-        Ok(Report {
-            note,
-            partial,
-            outcomes,
-        })
+        let outcomes = self.witnesses.iter().zip(outcomes).map(|(w, o)| (w.name.clone(), o.unwrap_or(Outcome::Failed("not attempted".into())))).collect();
+        Ok(Report { note, partial, outcomes })
     }
 
-    async fn bodies<N: NodeStore>(
-        &self,
-        nodes: &mut N,
-        olds: &[u64],
-        skip: &[Option<Outcome>],
-        size: u64,
-        note: &str,
-    ) -> Result<Vec<(usize, String)>, Error> {
+    async fn bodies<N: NodeStore>(&self, nodes: &mut N, olds: &[u64], skip: &[Option<Outcome>], size: u64, note: &str) -> Result<Vec<(usize, String)>, Error> {
         let mut out = Vec::new();
         for (i, old) in olds.iter().enumerate() {
             if skip[i].is_some() {
                 continue;
             }
             let proof = consistency_proof(nodes, *old, size).await?;
-            out.push((
-                i,
-                sealstone_core::note::AddCheckpoint {
-                    old_size: *old,
-                    proof,
-                    checkpoint: note.to_string(),
-                }
-                .to_body(),
-            ));
+            out.push((i, sealstone_core::note::AddCheckpoint { old_size: *old, proof, checkpoint: note.to_string() }.to_body()));
         }
         Ok(out)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn judge(
-        &self,
-        i: usize,
-        old: u64,
-        size: u64,
-        signed: &SignedNote,
-        res: Result<Response, String>,
-        now: u64,
-        may_retry: bool,
-    ) -> Judged {
+    fn judge(&self, i: usize, old: u64, size: u64, signed: &SignedNote, res: Result<Response, String>, now: u64, may_retry: bool) -> Judged {
         let w = &self.witnesses[i];
         let r = match res {
             Ok(r) => r,
@@ -359,54 +262,26 @@ impl<T: WitnessTransport> Publisher<T> {
                 Err(e) => Judged::Done(Outcome::Failed(e), Vec::new()),
             },
             409 => {
-                let ct_ok = r
-                    .content_type
-                    .as_deref()
-                    .map(|c| {
-                        c.split(';')
-                            .next()
-                            .unwrap_or("")
-                            .trim()
-                            .eq_ignore_ascii_case("text/x.tlog.size")
-                    })
-                    .unwrap_or(false);
-                let s = std::str::from_utf8(&r.body)
-                    .ok()
-                    .and_then(|b| b.strip_suffix('\n'))
-                    .and_then(parse_decimal);
+                let ct_ok =
+                    r.content_type.as_deref().map(|c| c.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("text/x.tlog.size")).unwrap_or(false);
+                let s = std::str::from_utf8(&r.body).ok().and_then(|b| b.strip_suffix('\n')).and_then(parse_decimal);
                 match (ct_ok, s) {
                     (true, Some(s)) if s > size => Judged::Done(
-                        Outcome::Alarm(format!(
-                            "witness has cosigned size {s}, but our tree has only {size} leaves: this log was rolled back or forked"
-                        )),
+                        Outcome::Alarm(format!("witness has cosigned size {s}, but our tree has only {size} leaves: this log was rolled back or forked")),
                         Vec::new(),
                     ),
-                    (true, Some(s)) if s == old => Judged::Done(
-                        Outcome::Failed("witness answered 409 with the size we sent".into()),
-                        Vec::new(),
-                    ),
+                    (true, Some(s)) if s == old => Judged::Done(Outcome::Failed("witness answered 409 with the size we sent".into()), Vec::new()),
                     (true, Some(s)) if may_retry => Judged::Retry(s),
-                    (true, Some(_)) => Judged::Done(
-                        Outcome::Failed("witness changed its size twice in one round".into()),
-                        Vec::new(),
-                    ),
+                    (true, Some(_)) => Judged::Done(Outcome::Failed("witness changed its size twice in one round".into()), Vec::new()),
                     _ => Judged::Done(Outcome::Failed("malformed 409 response".into()), Vec::new()),
                 }
             }
             422 if old > 0 => Judged::Done(
-                Outcome::Alarm(format!(
-                    "witness rejected our consistency proof from size {old}: it holds a different history of this log"
-                )),
+                Outcome::Alarm(format!("witness rejected our consistency proof from size {old}: it holds a different history of this log")),
                 Vec::new(),
             ),
-            403 => Judged::Done(
-                Outcome::Failed("witness does not accept our log key (403)".into()),
-                Vec::new(),
-            ),
-            404 => Judged::Done(
-                Outcome::Failed("witness does not know this log's origin (404)".into()),
-                Vec::new(),
-            ),
+            403 => Judged::Done(Outcome::Failed("witness does not accept our log key (403)".into()), Vec::new()),
+            404 => Judged::Done(Outcome::Failed("witness does not know this log's origin (404)".into()), Vec::new()),
             s => Judged::Done(Outcome::Failed(format!("HTTP {s}")), Vec::new()),
         }
     }
@@ -422,8 +297,7 @@ fn add_url(prefix: &str) -> String {
 }
 
 fn parse_decimal(s: &str) -> Option<u64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
-    {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0')) {
         return None;
     }
     s.parse().ok()
@@ -432,29 +306,17 @@ fn parse_decimal(s: &str) -> Option<u64> {
 /// Checks a witness's `add-checkpoint` response: one or more signature
 /// lines; lines from other keys are ignored, every line under this
 /// witness's key must verify over `text`, and at least one must.
-pub fn verify_cosignatures(
-    body: &[u8],
-    text: &str,
-    vs: &[NoteVerifier],
-    now: u64,
-) -> Result<Vec<NoteSig>, String> {
+pub fn verify_cosignatures(body: &[u8], text: &str, vs: &[NoteVerifier], now: u64) -> Result<Vec<NoteSig>, String> {
     let body = std::str::from_utf8(body).map_err(|_| "response is not UTF-8".to_string())?;
-    let body = body
-        .strip_suffix('\n')
-        .ok_or("response must end with a newline")?;
+    let body = body.strip_suffix('\n').ok_or("response must end with a newline")?;
     let mut keep = Vec::new();
     let mut signed_by = vec![false; vs.len()];
     for line in body.split('\n') {
-        let sig =
-            NoteSig::parse_line(line).map_err(|e| format!("malformed signature line: {e}"))?;
-        let Some(k) = vs
-            .iter()
-            .position(|v| sig.name == v.name && sig.key_id == v.key_id())
-        else {
+        let sig = NoteSig::parse_line(line).map_err(|e| format!("malformed signature line: {e}"))?;
+        let Some(k) = vs.iter().position(|v| sig.name == v.name && sig.key_id == v.key_id()) else {
             continue;
         };
-        let ts = verify_sig(text, &sig, &vs[k])
-            .map_err(|_| "a cosignature under the witness's key does not verify".to_string())?;
+        let ts = verify_sig(text, &sig, &vs[k]).map_err(|_| "a cosignature under the witness's key does not verify".to_string())?;
         if ts > now.saturating_add(MAX_CLOCK_SKEW_SECS) {
             return Err(format!("cosignature timestamp {ts} is in the future"));
         }
@@ -499,19 +361,9 @@ mod http {
 
     impl WitnessTransport for HttpTransport {
         async fn post(&self, url: &str, body: String) -> Result<Response, String> {
-            let mut r = self
-                .client
-                .post(url)
-                .body(body)
-                .send()
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut r = self.client.post(url).body(body).send().await.map_err(|e| e.to_string())?;
             let status = r.status().as_u16();
-            let content_type = r
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
+            let content_type = r.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
             let mut body = Vec::new();
             while let Some(chunk) = r.chunk().await.map_err(|e| e.to_string())? {
                 if body.len() + chunk.len() > MAX_RESPONSE {
@@ -519,22 +371,14 @@ mod http {
                 }
                 body.extend_from_slice(&chunk);
             }
-            Ok(Response {
-                status,
-                content_type,
-                body,
-            })
+            Ok(Response { status, content_type, body })
         }
     }
 }
 
 /// Decodes a base64 root from a checkpoint body line; exposed for tools.
 pub fn decode_hash(s: &str) -> Option<Hash> {
-    base64::engine::general_purpose::STANDARD
-        .decode(s)
-        .ok()?
-        .try_into()
-        .ok()
+    base64::engine::general_purpose::STANDARD.decode(s).ok()?.try_into().ok()
 }
 
 #[cfg(test)]

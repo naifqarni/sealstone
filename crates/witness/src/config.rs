@@ -44,17 +44,14 @@ fn default_listen() -> SocketAddr {
 
 impl File {
     pub fn load(path: &Path) -> Result<Self, Error> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| Error::Config(format!("{}: {e}", path.display())))?;
+        let text = std::fs::read_to_string(path).map_err(|e| Error::Config(format!("{}: {e}", path.display())))?;
         Self::parse(&text)
     }
 
     pub fn parse(text: &str) -> Result<Self, Error> {
         let f: File = toml::from_str(text).map_err(|e| Error::Config(e.to_string()))?;
         if !f.prefix.is_empty() && (!f.prefix.starts_with('/') || f.prefix.ends_with('/')) {
-            return Err(Error::Config(
-                "prefix must start with '/' and not end with one".into(),
-            ));
+            return Err(Error::Config("prefix must start with '/' and not end with one".into()));
         }
         Ok(f)
     }
@@ -66,16 +63,9 @@ impl File {
                 let keys = l
                     .keys
                     .iter()
-                    .map(|k| {
-                        NoteVerifier::from_vkey(k).map_err(|e| {
-                            Error::Config(format!("log {}: bad key {k:?}: {e}", l.origin))
-                        })
-                    })
+                    .map(|k| NoteVerifier::from_vkey(k).map_err(|e| Error::Config(format!("log {}: bad key {k:?}: {e}", l.origin))))
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok(LogConfig {
-                    origin: l.origin.clone(),
-                    keys,
-                })
+                Ok(LogConfig { origin: l.origin.clone(), keys })
             })
             .collect()
     }
@@ -95,45 +85,28 @@ fn write_seed(path: &Path, header: &str, seed: &[u8; 32]) -> Result<(), Error> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut f = opts
-        .open(path)
-        .map_err(|e| Error::Config(format!("{}: {e}", path.display())))?;
+    let mut f = opts.open(path).map_err(|e| Error::Config(format!("{}: {e}", path.display())))?;
     use std::io::Write;
-    f.write_all(text.as_bytes())
-        .and_then(|_| f.sync_all())
-        .map_err(|e| Error::Config(e.to_string()))
+    f.write_all(text.as_bytes()).and_then(|_| f.sync_all()).map_err(|e| Error::Config(e.to_string()))
 }
 
 fn read_seed(path: &Path, header: &str) -> Result<Zeroizing<[u8; 32]>, Error> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let meta = std::fs::metadata(path)
-            .map_err(|e| Error::Config(format!("{}: {e}", path.display())))?;
+        let meta = std::fs::metadata(path).map_err(|e| Error::Config(format!("{}: {e}", path.display())))?;
         if meta.permissions().mode() & 0o077 != 0 {
-            return Err(Error::Config(format!(
-                "{} must not be readable by group or others (chmod 600)",
-                path.display()
-            )));
+            return Err(Error::Config(format!("{} must not be readable by group or others (chmod 600)", path.display())));
         }
     }
-    let text = Zeroizing::new(
-        std::fs::read_to_string(path)
-            .map_err(|e| Error::Config(format!("{}: {e}", path.display())))?,
-    );
+    let text = Zeroizing::new(std::fs::read_to_string(path).map_err(|e| Error::Config(format!("{}: {e}", path.display())))?);
     let mut lines = text.lines();
     if lines.next() != Some(header) {
-        return Err(Error::Config(format!(
-            "{} is not a {header} key file",
-            path.display()
-        )));
+        return Err(Error::Config(format!("{} is not a {header} key file", path.display())));
     }
-    let hexseed = lines
-        .next()
-        .ok_or_else(|| Error::Config("key file has no key".into()))?;
+    let hexseed = lines.next().ok_or_else(|| Error::Config("key file has no key".into()))?;
     let mut seed = Zeroizing::new([0u8; 32]);
-    hex::decode_to_slice(hexseed, seed.as_mut())
-        .map_err(|_| Error::Config("key file is corrupt".into()))?;
+    hex::decode_to_slice(hexseed, seed.as_mut()).map_err(|_| Error::Config("key file is corrupt".into()))?;
     if lines.next().is_some() {
         return Err(Error::Config("key file has trailing data".into()));
     }

@@ -59,10 +59,7 @@ pub fn range_nodes(a: u64, b: u64, out: &mut Vec<NodeId>) {
     debug_assert!(a < b);
     let len = b - a;
     if len.is_power_of_two() && a.is_multiple_of(len) {
-        out.push(NodeId {
-            level: len.trailing_zeros() as u8,
-            index: a / len,
-        });
+        out.push(NodeId { level: len.trailing_zeros() as u8, index: a / len });
         return;
     }
     if len == 1 {
@@ -76,23 +73,13 @@ pub fn range_nodes(a: u64, b: u64, out: &mut Vec<NodeId>) {
 }
 
 /// Hash of `[a, b)` given a lookup for the nodes [`range_nodes`] lists.
-pub fn range_hash(
-    a: u64,
-    b: u64,
-    get: &dyn Fn(NodeId) -> Result<Hash, Error>,
-) -> Result<Hash, Error> {
+pub fn range_hash(a: u64, b: u64, get: &dyn Fn(NodeId) -> Result<Hash, Error>) -> Result<Hash, Error> {
     let len = b - a;
     if len.is_power_of_two() && a.is_multiple_of(len) {
-        return get(NodeId {
-            level: len.trailing_zeros() as u8,
-            index: a / len,
-        });
+        return get(NodeId { level: len.trailing_zeros() as u8, index: a / len });
     }
     let k = split(len);
-    Ok(node_hash(
-        &range_hash(a, a + k, get)?,
-        &range_hash(a + k, b, get)?,
-    ))
+    Ok(node_hash(&range_hash(a, a + k, get)?, &range_hash(a + k, b, get)?))
 }
 
 /// The ranges whose hashes make up the inclusion proof for leaf `index` in a
@@ -202,10 +189,7 @@ pub fn append_plan(old: u64, count: u64) -> Result<AppendPlan, Error> {
             let pfirst = old >> (level + 1);
             let plast = new >> (level + 1);
             if pfirst < plast {
-                let left = NodeId {
-                    level,
-                    index: pfirst * 2,
-                };
+                let left = NodeId { level, index: pfirst * 2 };
                 if left.index < first {
                     reads.push(left);
                 }
@@ -222,9 +206,7 @@ mod tests {
     use std::collections::HashMap;
 
     fn leaves(n: u64) -> Vec<Hash> {
-        (0..n)
-            .map(|i| merkle::leaf_hash(&i.to_be_bytes()))
-            .collect()
+        (0..n).map(|i| merkle::leaf_hash(&i.to_be_bytes())).collect()
     }
 
     /// Every complete node of a tree, computed independently from core::merkle::root.
@@ -255,35 +237,15 @@ mod tests {
         let g = get(&nodes);
         for n in 0..=70u64 {
             let sub = &l[..n as usize];
-            let root = if n == 0 {
-                merkle::root(&[])
-            } else {
-                range_hash(0, n, &g).unwrap()
-            };
+            let root = if n == 0 { merkle::root(&[]) } else { range_hash(0, n, &g).unwrap() };
             assert_eq!(root, merkle::root(sub), "root n={n}");
             for i in 0..n {
-                let ours: Vec<Hash> = inclusion_ranges(i, n)
-                    .unwrap()
-                    .into_iter()
-                    .map(|(a, b)| range_hash(a, b, &g).unwrap())
-                    .collect();
-                assert_eq!(
-                    ours,
-                    merkle::inclusion_proof(sub, i as usize),
-                    "inclusion i={i} n={n}"
-                );
+                let ours: Vec<Hash> = inclusion_ranges(i, n).unwrap().into_iter().map(|(a, b)| range_hash(a, b, &g).unwrap()).collect();
+                assert_eq!(ours, merkle::inclusion_proof(sub, i as usize), "inclusion i={i} n={n}");
             }
             for m in 0..=n {
-                let ours: Vec<Hash> = consistency_ranges(m, n)
-                    .unwrap()
-                    .into_iter()
-                    .map(|(a, b)| range_hash(a, b, &g).unwrap())
-                    .collect();
-                assert_eq!(
-                    ours,
-                    merkle::consistency_proof(sub, m as usize),
-                    "consistency m={m} n={n}"
-                );
+                let ours: Vec<Hash> = consistency_ranges(m, n).unwrap().into_iter().map(|(a, b)| range_hash(a, b, &g).unwrap()).collect();
+                assert_eq!(ours, merkle::consistency_proof(sub, m as usize), "consistency m={m} n={n}");
             }
         }
     }
@@ -329,26 +291,15 @@ mod tests {
                 let p = append_plan(old, count).unwrap();
                 let before: std::collections::HashSet<NodeId> = all_ids(old);
                 let after: std::collections::HashSet<NodeId> = all_ids(old + count);
-                let created: std::collections::HashSet<NodeId> =
-                    p.creates.iter().copied().collect();
+                let created: std::collections::HashSet<NodeId> = p.creates.iter().copied().collect();
                 assert_eq!(created.len(), p.creates.len());
-                assert_eq!(
-                    created,
-                    after.difference(&before).copied().collect(),
-                    "old={old} count={count}"
-                );
+                assert_eq!(created, after.difference(&before).copied().collect(), "old={old} count={count}");
                 // Every child of a created node is either created or read.
                 for id in &p.creates {
                     if id.level > 0 {
                         for c in [2 * id.index, 2 * id.index + 1] {
-                            let c = NodeId {
-                                level: id.level - 1,
-                                index: c,
-                            };
-                            assert!(
-                                created.contains(&c) || p.reads.contains(&c),
-                                "missing child {c:?}"
-                            );
+                            let c = NodeId { level: id.level - 1, index: c };
+                            assert!(created.contains(&c) || p.reads.contains(&c), "missing child {c:?}");
                         }
                     }
                 }
