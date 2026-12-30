@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/policy", "crates/core", "crates/tlog", "crates/witness", "crates/witness-rules"]
+members = ["crates/policy", "crates/core", "crates/tlog", "crates/witness", "crates/witness-rules", "crates/server"]
 
 [workspace.package]
 edition = "2024"
@@ -12,6 +12,7 @@ rust-version = "1.90"
 sealstone-policy = { path = "crates/policy" }
 sealstone-core = { path = "crates/core" }
 sealstone-witness-rules = { path = "crates/witness-rules" }
+sealstone-tlog = { path = "crates/tlog" }
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", features = ["alloc"] }
 thiserror = "2"
@@ -24,3 +25,9 @@ lto = true
 codegen-units = 1
 opt-level = 3
 panic = "abort"
+
+# Argon2 (OPAQUE's password hardening) is unusably slow unoptimised; tests run it.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
