@@ -264,10 +264,10 @@ pub async fn per_ip_layer(
     let signed_in = SignedIn::default();
     req.extensions_mut().insert(signed_in.clone());
     let resp = next.run(req).await;
-    if !signed_in.get() {
-        if let Err(e) = check(&lim.per_ip, &key) {
-            return e.into_response();
-        }
+    if !signed_in.get()
+        && let Err(e) = check(&lim.per_ip, &key)
+    {
+        return e.into_response();
     }
     resp
 }
