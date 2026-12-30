@@ -270,6 +270,34 @@ async fn login_attempts_are_single_use_and_throttled() {
     Session::login(&srv.device(), srv.cfg.clone(), "ali", PW).await.unwrap();
     let r = Session::login(&srv.device(), srv.cfg.clone(), "sara", PW).await;
     assert!(matches!(r, Err(ClientError::Server { status: 429, .. })), "{:?}", r.err());
+    // The throttle is per source; that's what keeps strangers from locking the owner out.
+    let n: u32 = sealstone_server::limits::FailureCounter::PER_SOURCE;
+    assert_eq!(n, 10);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recovery_does_not_reveal_accounts() {
+    let srv = TestServer::start().await;
+    let (_d, _s) = user(&srv, "sara").await;
+    let anon = srv.device();
+    let ask = |u: &str| fixed::encode(&api::RecoveryStart { username: u.into() });
+    let real1: api::RecoveryChallenge = fixed::decode(&anon.post("/recovery/start", ask("sara")).await.unwrap()).unwrap();
+    let real2: api::RecoveryChallenge = fixed::decode(&anon.post("/recovery/start", ask("sara")).await.unwrap()).unwrap();
+    let fake1: api::RecoveryChallenge = fixed::decode(&anon.post("/recovery/start", ask("nobody")).await.unwrap()).unwrap();
+    let fake2: api::RecoveryChallenge = fixed::decode(&anon.post("/recovery/start", ask("nobody")).await.unwrap()).unwrap();
+    assert_eq!(real1.recovery_bundle.0, real2.recovery_bundle.0);
+    assert_eq!(fake1.recovery_bundle.0, fake2.recovery_bundle.0, "decoys are stable");
+    assert_eq!(fake1.identity, fake2.identity);
+    assert_eq!(real1.recovery_bundle.0.len(), fake1.recovery_bundle.0.len());
+    fake1.identity.verify().unwrap();
+    assert_ne!(real1.challenge, real2.challenge);
+    // Many recovery requests don't evict a password-change challenge.
+    for _ in 0..10 {
+        anon.post("/recovery/start", ask("sara")).await.unwrap();
+    }
+    let (n,): (i64,) = sqlx::query_as("SELECT count(*) FROM pending_registrations WHERE purpose = 'recovery'").fetch_one(&srv.state.db).await.unwrap();
+    assert!(n <= 4);
+
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

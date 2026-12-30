@@ -107,10 +107,10 @@ impl IntoResponse for ApiError {
         }
         let body = sealstone_core::fixed::encode(&sealstone_core::api::ApiError { code: self.code().to_string(), message: self.message() });
         let mut resp = (status, [(header::CONTENT_TYPE, sealstone_core::api::CONTENT_TYPE)], body).into_response();
-        if let ApiError::RateLimited { retry_after_secs } = self {
-            if let Ok(v) = HeaderValue::from_str(&retry_after_secs.max(1).to_string()) {
-                resp.headers_mut().insert(header::RETRY_AFTER, v);
-            }
+        if let ApiError::RateLimited { retry_after_secs } = self
+            && let Ok(v) = HeaderValue::from_str(&retry_after_secs.max(1).to_string())
+        {
+            resp.headers_mut().insert(header::RETRY_AFTER, v);
         }
         resp
     }

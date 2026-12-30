@@ -175,6 +175,9 @@ impl Config {
         if self.witness_quorum > witnesses {
             anyhow::bail!("SEALSTONE_WITNESS_QUORUM ({}) is larger than the number of witnesses ({witnesses})", self.witness_quorum);
         }
+        if self.witness_quorum > 0 && self.witness_max_age_secs <= sealstone_tlog::publish::REFRESH_SECS {
+            anyhow::bail!("SEALSTONE_WITNESS_MAX_AGE_SECS must be above {}", sealstone_tlog::publish::REFRESH_SECS);
+        }
         if self.session_idle_min == 0 || self.session_max_hours == 0 {
             anyhow::bail!("session timeouts must be at least 1");
         }

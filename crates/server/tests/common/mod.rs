@@ -10,7 +10,7 @@ use std::time::Duration;
 use sealstone_core::api;
 use sealstone_core::client::{ClientConfig, ClientError, Result, Transport};
 use sealstone_core::crypto::SigningKey;
-use sealstone_core::note::{NoteVerifier, TrustPolicy, VerifierKind};
+use sealstone_core::note::{NoteVerifier, TrustPolicy};
 use sealstone_server::config::{Config, SignupMode};
 use sealstone_server::state::AppState;
 

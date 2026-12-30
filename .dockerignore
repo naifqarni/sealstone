@@ -1,0 +1,6 @@
+target
+**/target
+.git
+deploy/data
+deploy/.env
+crates/web/dist

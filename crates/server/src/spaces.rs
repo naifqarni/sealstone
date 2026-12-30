@@ -157,7 +157,7 @@ pub async fn append(
     let (log_size, _) = tlog::lock_head(&mut tx).await?;
     let index = store_entry(&mut tx, &space, head.next_seq, &req.entry, &hash, s.account_id, log_size).await?;
     if let Some(who) = membership_change {
-        events::notify(&mut *tx, &Event::Membership { space, account: who }).await?;
+        events::notify(&mut tx, &Event::Membership { space, account: who }).await?;
     }
     tx.commit().await?;
     state.log_grew.notify_one();
@@ -195,7 +195,7 @@ async fn create(state: &AppState, s: &Session, space: [u8; 32], req: &api::Appen
         .await?;
     let (log_size, _) = tlog::lock_head(&mut tx).await?;
     let index = store_entry(&mut tx, &space, 0, &req.entry, &hash, s.account_id, log_size).await?;
-    events::notify(&mut *tx, &Event::Membership { space, account: s.account_id }).await?;
+    events::notify(&mut tx, &Event::Membership { space, account: s.account_id }).await?;
     tx.commit().await?;
     state.log_grew.notify_one();
     Ok(Pc(api::AppendResult { seq: 0, log_index: index }))

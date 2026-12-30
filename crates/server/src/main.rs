@@ -14,10 +14,10 @@ struct Cli {
 enum Cmd {
     /// Run the server.
     Serve(Config),
-    /// Print the transparency log's verifier key.
-    LogKey(Config),
+    /// Make the server keys if needed and print the log's verifier key.
+    LogKey(KeyArgs),
     /// Print the trust policy file the web app is built with (SEALSTONE_TRUST).
-    TrustPolicy(Config),
+    TrustPolicy(KeyArgs),
     /// Create a one-time sign-up invite code.
     Invite {
         #[command(flatten)]
@@ -31,11 +31,27 @@ enum Cmd {
     },
 }
 
+#[derive(clap::Args)]
+struct KeyArgs {
+    #[arg(long, env = "SEALSTONE_KEY_DIR", default_value = "/var/lib/sealstone/keys")]
+    key_dir: std::path::PathBuf,
+    #[arg(long, env = "SEALSTONE_LOG_ORIGIN")]
+    log_origin: String,
+    #[arg(long, env = "SEALSTONE_WITNESSES", default_value = "", value_delimiter = ',')]
+    witnesses: Vec<String>,
+    #[arg(long, env = "SEALSTONE_WITNESS_QUORUM", default_value_t = 1)]
+    witness_quorum: usize,
+    #[arg(long, env = "SEALSTONE_WITNESS_MAX_AGE_SECS", default_value_t = 3600)]
+    witness_max_age_secs: u64,
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,sqlx=warn".into()))
         .json()
+        // Logs on stderr; stdout is for values commands print (keys, invites).
+        .with_writer(std::io::stderr)
         .init();
     match Cli::parse().cmd {
         Cmd::Serve(cfg) => {
@@ -50,13 +66,14 @@ async fn main() -> anyhow::Result<()> {
                 .with_graceful_shutdown(shutdown())
                 .await?;
         }
-        Cmd::LogKey(cfg) => {
-            let state = sealstone_server::build_state(cfg).await?;
-            println!("{}", state.keys.log_verifier.to_vkey());
+        Cmd::LogKey(k) => {
+            // Makes the keys if they don't exist yet; needs no database.
+            let keys = sealstone_server::keys::ServerKeys::load_or_create(&k.key_dir, &k.log_origin)?;
+            println!("{}", keys.log_verifier.to_vkey());
         }
-        Cmd::TrustPolicy(cfg) => {
-            let state = sealstone_server::build_state(cfg).await?;
-            print!("{}", sealstone_server::checkpoints::trust_policy_file(&state)?);
+        Cmd::TrustPolicy(k) => {
+            let keys = sealstone_server::keys::ServerKeys::load_or_create(&k.key_dir, &k.log_origin)?;
+            print!("{}", sealstone_server::checkpoints::trust_policy_file(&keys.log_verifier, &k.log_origin, &k.witnesses, k.witness_quorum, k.witness_max_age_secs)?);
         }
         Cmd::Invite { cfg, days, note } => {
             let state = sealstone_server::build_state(cfg).await?;

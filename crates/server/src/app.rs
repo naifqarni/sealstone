@@ -22,7 +22,8 @@ use crate::{auth, blobs, events, limits as rate, log, session, spaces};
 /// Content-Security-Policy for the web app: only our own scripts, WASM
 /// allowed, nothing inline, no framing, no plugins.
 /// Agreed with the web app thread; the build has no inline scripts or styles.
-pub const WEB_CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; img-src 'self' blob:; style-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+/// Trusted Types (SEAL-23): no string can reach an HTML or script sink.
+pub const WEB_CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; img-src 'self' blob:; style-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'";
 /// API responses are never documents.
 pub const API_CSP: &str = "default-src 'none'; frame-ancestors 'none'; sandbox";
 
@@ -84,7 +85,7 @@ pub fn router(state: AppState) -> Router {
         let serve = tower_http::services::ServeDir::new(dir)
             .precompressed_br()
             .precompressed_gzip()
-            .not_found_service(tower_http::services::ServeFile::new(index));
+            .fallback(tower_http::services::ServeFile::new(index));
         app = app.fallback_service(
             ServiceBuilder::new()
                 .layer(middleware::from_fn(web_headers))

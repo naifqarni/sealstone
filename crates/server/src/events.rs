@@ -201,10 +201,10 @@ async fn run_socket(state: AppState, s: Session, mut spaces: HashSet<[u8; 32]>, 
                 None
             }
         };
-        if let Some(ev) = out {
-            if socket.send(frame(&ev)).await.is_err() {
-                break;
-            }
+        if let Some(ev) = out
+            && socket.send(frame(&ev)).await.is_err()
+        {
+            break;
         }
     }
     let _ = socket.send(Message::Close(None)).await;

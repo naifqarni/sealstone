@@ -191,6 +191,54 @@ pub async fn sweep(state: &AppState) -> anyhow::Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Known-device cookies (OWASP "device cookies" for login throttling)
+// ---------------------------------------------------------------------------
+
+const KNOWN_MAX_AGE_SECS: u64 = 180 * 24 * 3600;
+
+fn known_cookie_name(state: &AppState, username: &str) -> String {
+    let tag = state.keys.prf("sealstone/v1/known-device-name", &[username.as_bytes()]);
+    let prefix = if state.cfg.secure_cookies() { "__Host-sealstone-known-" } else { "sealstone_known_" };
+    format!("{prefix}{}", hex::encode(&tag[..6]))
+}
+
+/// A cookie proving this browser signed in to `username` before. It holds no
+/// session and opens nothing; it only exempts the browser from the
+/// account-wide sign-in throttle.
+pub fn known_device_cookie(state: &AppState, username: &str) -> HeaderValue {
+    let nonce = crypto::random::<16>();
+    let tag = state.keys.prf("sealstone/v1/known-device", &[username.as_bytes(), &nonce]);
+    let mut v = nonce.to_vec();
+    v.extend_from_slice(&tag);
+    let secure = if state.cfg.secure_cookies() { "; Secure" } else { "" };
+    HeaderValue::from_str(&format!(
+        "{}={}; Path=/; HttpOnly; SameSite=Strict; Max-Age={KNOWN_MAX_AGE_SECS}{secure}",
+        known_cookie_name(state, username),
+        hex::encode(v)
+    ))
+    .expect("cookie is ASCII")
+}
+
+pub fn is_known_device(state: &AppState, headers: &HeaderMap, username: &str) -> bool {
+    let name = known_cookie_name(state, username);
+    for v in headers.get_all(header::COOKIE) {
+        let Ok(s) = v.to_str() else { continue };
+        for part in s.split(';') {
+            let Some(val) = part.trim().strip_prefix(name.as_str()).and_then(|r| r.strip_prefix('=')) else { continue };
+            let mut b = [0u8; 48];
+            if val.len() != 96 || hex::decode_to_slice(val, &mut b).is_err() {
+                continue;
+            }
+            let want = state.keys.prf("sealstone/v1/known-device", &[username.as_bytes(), &b[..16]]);
+            if crypto::ct_eq(&want, &b[16..]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

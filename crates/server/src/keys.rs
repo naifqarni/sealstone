@@ -18,10 +18,14 @@ pub struct ServerKeys {
     pub log_key: SigningKey,
     pub log_verifier: NoteVerifier,
     pub opaque: ServerSetup<Suite>,
+    /// For values only this server must be able to make: known-device
+    /// cookies and decoy answers for unknown usernames.
+    pub secret: Zeroizing<[u8; 32]>,
 }
 
 const LOG_KEY_FILE: &str = "log.key";
 const OPAQUE_FILE: &str = "opaque.setup";
+const SECRET_FILE: &str = "server.secret";
 
 impl ServerKeys {
     /// Loads the keys, making any that are missing. `log_origin` names the log
@@ -38,7 +42,9 @@ impl ServerKeys {
         let opaque = ServerSetup::<Suite>::deserialize(&opaque_bytes).map_err(|e| anyhow::anyhow!("opaque.setup is corrupt: {e:?}"))?;
         let log_verifier = NoteVerifier::new(log_origin, log_key.public(), VerifierKind::Ed25519)
             .map_err(|e| anyhow::anyhow!("log verifier: {e}"))?;
-        Ok(ServerKeys { log_key, log_verifier, opaque })
+        let secret = read_or_create(&dir.join(SECRET_FILE), || Zeroizing::new(crypto::random::<32>().to_vec()))?;
+        let secret = Zeroizing::new(<[u8; 32]>::try_from(secret.as_slice()).context("server.secret must be 32 bytes")?);
+        Ok(ServerKeys { log_key, log_verifier, opaque, secret })
     }
 }
 
@@ -84,5 +90,12 @@ fn read_or_create(path: &Path, make: impl FnOnce() -> Zeroizing<Vec<u8>>) -> any
             Ok(bytes)
         }
         Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+impl ServerKeys {
+    /// A keyed pseudo-random value for `label` and `parts` (HKDF-SHA-256).
+    pub fn prf(&self, label: &str, parts: &[&[u8]]) -> [u8; 32] {
+        *crypto::hkdf(self.secret.as_slice(), b"sealstone/v1/server-prf", label, parts).as_bytes()
     }
 }

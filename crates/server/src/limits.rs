@@ -97,41 +97,68 @@ fn canonical(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// Counts sign-ins that didn't succeed, per username, in a fixed window. After
-/// `MAX_FAILURES` within `WINDOW`, new attempts wait until the window ends
-/// (OWASP: throttle rather than lock out permanently).
+/// Counts sign-ins that didn't succeed, in fixed windows, two ways:
+///
+/// * per (username, client network): 10 per 15 minutes. Slows one guesser
+///   without affecting the owner signing in from elsewhere.
+/// * per username from everywhere: 100 per 15 minutes, which only devices
+///   that have signed in to that account before (known-device cookie) skip.
+///   So a botnet can't lock the owner out, and can't guess fast either.
+///
+/// OPAQUE has no offline attack, so slowing online guesses is the whole job
+/// (OWASP Authentication Cheat Sheet: throttle, device cookies).
 #[derive(Default)]
-pub struct FailureCounter(dashmap::DashMap<String, (u32, std::time::Instant)>);
+pub struct FailureCounter {
+    per_source: dashmap::DashMap<(String, IpAddr), (u32, std::time::Instant)>,
+    per_user: dashmap::DashMap<String, (u32, std::time::Instant)>,
+}
+
+fn bump<K: std::hash::Hash + Eq>(m: &dashmap::DashMap<K, (u32, std::time::Instant)>, k: K) {
+    let mut e = m.entry(k).or_insert((0, std::time::Instant::now()));
+    if e.1.elapsed() >= FailureCounter::WINDOW {
+        *e = (0, std::time::Instant::now());
+    }
+    e.0 += 1;
+}
+
+fn over<K: std::hash::Hash + Eq>(m: &dashmap::DashMap<K, (u32, std::time::Instant)>, k: &K, max: u32) -> Result<(), ApiError> {
+    if let Some(e) = m.get(k) {
+        let (n, since) = *e;
+        let left = FailureCounter::WINDOW.saturating_sub(since.elapsed());
+        if n >= max && !left.is_zero() {
+            return Err(ApiError::RateLimited { retry_after_secs: left.as_secs() + 1 });
+        }
+    }
+    Ok(())
+}
 
 impl FailureCounter {
-    pub const MAX_FAILURES: u32 = 10;
+    pub const PER_SOURCE: u32 = 10;
+    pub const PER_USER: u32 = 100;
     pub const WINDOW: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
-    pub fn check(&self, user: &str) -> Result<(), ApiError> {
-        if let Some(e) = self.0.get(user) {
-            let (n, since) = *e;
-            let left = Self::WINDOW.saturating_sub(since.elapsed());
-            if n >= Self::MAX_FAILURES && !left.is_zero() {
-                return Err(ApiError::RateLimited { retry_after_secs: left.as_secs() + 1 });
-            }
+    pub fn check(&self, user: &str, ip: IpAddr, known_device: bool) -> Result<(), ApiError> {
+        over(&self.per_source, &(user.to_string(), rate_key(ip)), Self::PER_SOURCE)?;
+        if !known_device {
+            over(&self.per_user, &user.to_string(), Self::PER_USER)?;
         }
         Ok(())
     }
 
-    pub fn failed(&self, user: &str) {
-        let mut e = self.0.entry(user.to_string()).or_insert((0, std::time::Instant::now()));
-        if e.1.elapsed() >= Self::WINDOW {
-            *e = (0, std::time::Instant::now());
-        }
-        e.0 += 1;
+    pub fn failed(&self, user: &str, ip: IpAddr) {
+        bump(&self.per_source, (user.to_string(), rate_key(ip)));
+        bump(&self.per_user, user.to_string());
     }
 
-    pub fn succeeded(&self, user: &str) {
-        self.0.remove(user);
+    pub fn succeeded(&self, user: &str, ip: IpAddr) {
+        self.per_source.remove(&(user.to_string(), rate_key(ip)));
+        // The per-user count is left alone: one success elsewhere must not
+        // reset a distributed guesser's budget.
     }
 
     fn sweep(&self) {
-        self.0.retain(|_, (_, since)| since.elapsed() < Self::WINDOW);
+        self.per_source.retain(|_, (_, since)| since.elapsed() < Self::WINDOW);
+        self.per_user.retain(|_, (_, since)| since.elapsed() < Self::WINDOW);
     }
 }
 
@@ -225,15 +252,31 @@ mod tests {
     }
 
     #[test]
-    fn failures_throttle_then_reset() {
+    fn failures_throttle_per_source_then_reset() {
         let f = FailureCounter::default();
-        for _ in 0..FailureCounter::MAX_FAILURES {
-            f.check("bob").unwrap();
-            f.failed("bob");
+        let a: IpAddr = "198.51.100.1".parse().unwrap();
+        let b: IpAddr = "203.0.113.1".parse().unwrap();
+        for _ in 0..FailureCounter::PER_SOURCE {
+            f.check("bob", a, false).unwrap();
+            f.failed("bob", a);
         }
-        assert!(f.check("bob").is_err());
-        assert!(f.check("carol").is_ok());
-        f.succeeded("bob");
-        assert!(f.check("bob").is_ok());
+        assert!(f.check("bob", a, false).is_err());
+        // The owner elsewhere is not locked out.
+        assert!(f.check("bob", b, false).is_ok());
+        assert!(f.check("carol", a, false).is_ok());
+        f.succeeded("bob", a);
+        assert!(f.check("bob", a, false).is_ok());
+    }
+
+    #[test]
+    fn distributed_guessing_is_capped_but_known_devices_pass() {
+        let f = FailureCounter::default();
+        for i in 0..FailureCounter::PER_USER {
+            let ip = IpAddr::from([10, (i >> 8) as u8, i as u8, 1]);
+            f.failed("bob", ip);
+        }
+        let fresh: IpAddr = "192.0.2.77".parse().unwrap();
+        assert!(f.check("bob", fresh, false).is_err());
+        assert!(f.check("bob", fresh, true).is_ok());
     }
 }

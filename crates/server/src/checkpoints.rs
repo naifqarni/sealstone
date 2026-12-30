@@ -43,17 +43,22 @@ pub fn trust_policy(state: &AppState, witnesses: &[WitnessConfig]) -> TrustPolic
 }
 
 /// The policy as the web build reads it (lines: origin, log, witness..., quorum, max-age).
-pub fn trust_policy_file(state: &AppState) -> anyhow::Result<String> {
-    let witnesses = parse_witnesses(&state.cfg.witnesses)?;
-    if state.cfg.witness_quorum == 0 || witnesses.is_empty() {
-        anyhow::bail!("configure at least one witness and SEALSTONE_WITNESS_QUORUM >= 1 first");
+pub fn trust_policy_file(log: &NoteVerifier, origin: &str, witness_specs: &[String], quorum: usize, max_age: u64) -> anyhow::Result<String> {
+    let witnesses = parse_witnesses(witness_specs)?;
+    if quorum == 0 || quorum > witnesses.len() {
+        anyhow::bail!("configure at least SEALSTONE_WITNESS_QUORUM (>= 1) witnesses in SEALSTONE_WITNESSES first");
     }
-    let p = trust_policy(state, &witnesses);
-    let mut out = format!("origin {}\nlog {}\n", p.origin, p.log.to_vkey());
-    for w in &p.witnesses {
-        out.push_str(&format!("witness {}\n", w.to_vkey()));
+    if max_age <= publish::REFRESH_SECS {
+        anyhow::bail!("SEALSTONE_WITNESS_MAX_AGE_SECS must be above {}", publish::REFRESH_SECS);
     }
-    out.push_str(&format!("quorum {}\nmax-age {}\n", p.quorum, p.max_age_secs));
+    // Same checks devices run.
+    TrustPolicy::new(origin, log.clone(), witnesses.iter().map(|w| w.verifier.clone()).collect(), quorum, max_age)
+        .map_err(|e| anyhow::anyhow!("trust policy: {e}"))?;
+    let mut out = format!("origin {origin}\nlog {}\n", log.to_vkey());
+    for w in &witnesses {
+        out.push_str(&format!("witness {}\n", w.verifier.to_vkey()));
+    }
+    out.push_str(&format!("quorum {quorum}\nmax-age {max_age}\n"));
     Ok(out)
 }
 
