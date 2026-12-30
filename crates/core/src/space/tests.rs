@@ -475,3 +475,110 @@ fn key_changes_stay_small_and_old_entries_still_read() {
         assert_eq!(v.nodes.len(), 1);
     }
 }
+
+/// A rekey whose wraps hold a working key only for its author (`co`).
+fn junk_rekey(log: &Log, co: &Account, members: &[&PublicIdentity]) -> (SignedEntry, Keyring) {
+    let v = log.view(co);
+    let mut ring = v.keyring().unwrap();
+    ring.push(&SecretKey::generate());
+    let epoch = v.epoch + 1;
+    let (space, seq, prev, author) = (v.id, v.next_seq, v.head, co.sign_pk());
+    let real = fixed::encode(&KeyRun { first: epoch, keys: vec![ring.0[epoch as usize].clone()] });
+    let mut junk_ring = Keyring::default();
+    junk_ring.push(&SecretKey::generate());
+    let junk = fixed::encode(&KeyRun { first: epoch, keys: junk_ring.0.clone() });
+    let wraps = members
+        .iter()
+        .map(|r| {
+            Wrap(crypto::kem_seal(&r.kem_pk, if r.sign_pk == author { &real } else { &junk }, &wrap_context(&space, seq, &prev, &author, &r.sign_pk)).unwrap())
+        })
+        .collect();
+    let key = ring.key(epoch).unwrap();
+    let op = Op::Rekey { recipients: members.iter().map(|p| Recipient(p.sign_pk)).collect() };
+    let mut header =
+        EntryHeader { version: ENTRY_VERSION, space, seq, prev, author, epoch, key_commit: key_commit(&space, epoch, &key), wraps, body: Vec::new() };
+    header.body = fixed::encode(&Body::Open(fixed::encode(&op)));
+    let sig = co.signing.sign(ENTRY_SIG_LABEL, &fixed::encode(&header));
+    (SignedEntry { header, sig }, ring)
+}
+
+/// SEAL-48: a member's key change with keys that don't open leaves a gap
+/// and a problem naming them. Nobody loses access, everyone still agrees on
+/// the members and the epoch, and an owner's next key change heals it.
+#[test]
+fn junk_key_change_leaves_a_gap_not_a_lockout() {
+    let (owner, co, bob) = (acct("owner"), acct("cora"), acct("bobby"));
+    let mut log = new_space(&owner);
+    for (m, r) in [(&co, Role::Owner), (&bob, Role::Editor)] {
+        let v = log.view(&owner);
+        let ring = v.keyring().unwrap();
+        log.push(v.writer(&owner, &ring).add_member(&m.record, r, 0).unwrap());
+    }
+    let (e, co_ring) = junk_rekey(&log, &co, &[owner.identity(), co.identity(), bob.identity()]);
+    let bad_seq = e.header.seq;
+    log.push(e);
+    // The author writes a file at the epoch only they can read.
+    let cv = log.view(&co);
+    log.push(cv.writer(&co, &co_ring).op(&Op::Content(ContentOp::NewFolder { id: [7; 16], parent: None, name: "x".into() })).unwrap());
+    for who in [&owner, &bob] {
+        let v = log.view(who);
+        assert_eq!(v.access_ended_at, None);
+        assert_eq!(v.epoch, 1);
+        assert_eq!(v.next_seq, 5);
+        assert!(!v.has_key(1));
+        assert_eq!(v.members.len(), 3);
+        assert!(v.nodes.is_empty());
+        assert_eq!(v.problems.len(), 1);
+        assert_eq!((v.problems[0].seq, v.problems[0].author), (bad_seq, co.sign_pk()));
+    }
+    // The owner moves everyone to a new key without having the missing one.
+    let ov = log.view(&owner);
+    let ring = ov.keyring_with_gaps();
+    let all: Vec<&PublicIdentity> = ov.members.iter().map(|(p, _)| p).collect();
+    let (e, _) = ov.writer(&owner, &ring).rekey(&all).unwrap();
+    log.push(e);
+    for who in [&owner, &bob, &co] {
+        let v = log.view(who);
+        assert_eq!(v.epoch, 2);
+        assert!(v.has_key(2), "everyone has the new key");
+        assert_eq!(v.access_ended_at, None);
+    }
+    // And can remove the member who sent the junk.
+    let ov = log.view(&owner);
+    let ring = ov.keyring_with_gaps();
+    let rest: Vec<&PublicIdentity> = ov.members.iter().filter(|(p, _)| p.sign_pk != co.sign_pk()).map(|(p, _)| p).collect();
+    let (e, _) = ov.writer(&owner, &ring).remove_member(&co.sign_pk(), &rest).unwrap();
+    log.push(e);
+    assert_eq!(log.view(&bob).epoch, 3);
+    assert!(log.view(&bob).has_key(3));
+    assert!(log.view(&co).access_ended_at.is_some());
+    // A newcomer gets a stand-in for the missing epoch and the rest for real.
+    let dan = acct("danny");
+    let ov = log.view(&owner);
+    let ring = ov.keyring_with_gaps();
+    log.push(ov.writer(&owner, &ring).add_member(&dan.record, Role::Viewer, 0).unwrap());
+    let dv = log.view(&dan);
+    assert_eq!(dv.access_ended_at, None);
+    assert!(dv.has_key(3) && dv.has_key(2) && !dv.has_key(1) && dv.has_key(0));
+}
+
+/// SEAL-48: once a space has newer entries, an older-format entry (whose
+/// rules end access when a key is missing) is refused.
+#[test]
+fn older_format_entry_after_newer_ones_is_refused() {
+    let (owner, bob) = (acct("owner"), acct("bobby"));
+    let mut log = new_space(&owner);
+    let v = log.view(&owner);
+    let ring = v.keyring().unwrap();
+    log.push(v.writer(&owner, &ring).add_member(&bob.record, Role::Owner, 0).unwrap());
+    let v = log.view(&bob);
+    let mut ring = v.keyring().unwrap();
+    ring.push(&SecretKey::generate());
+    let op = Op::Rekey { recipients: vec![Recipient(owner.sign_pk()), Recipient(bob.sign_pk())] };
+    let e = build_as(1, &bob, v.id, v.next_seq, v.head, v.epoch + 1, &ring, &[owner.identity(), bob.identity()], &[], &op).unwrap();
+    log.push(e);
+    let ov = log.view(&owner);
+    assert_eq!(ov.epoch, 0);
+    assert_eq!(ov.problems.len(), 1);
+    assert_eq!(ov.access_ended_at, None);
+}

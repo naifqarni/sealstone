@@ -837,7 +837,7 @@ impl Session {
                 return Err(ClientError::NotAllowed { code: "already_replaced", message: "Already done." });
             }
             let rest: Vec<&PublicIdentity> = v.members.iter().filter(|(p, _)| p.sign_pk != old).map(|(p, _)| p).collect();
-            let ring = Self::keyring(v)?;
+            let ring = v.keyring_with_gaps();
             let (e, _) = v.writer(a, &ring).remove_member(&old, &rest)?;
             Ok((e, Some(AclChange::Remove { username: user.clone() })))
         })
@@ -866,7 +866,7 @@ impl Session {
             if !v.members.iter().any(|(p, _)| p.sign_pk == old) {
                 return Err(ClientError::NotAllowed { code: "already_replaced", message: "Already done." });
             }
-            let ring = Self::keyring(v)?;
+            let ring = v.keyring_with_gaps();
             let after: Vec<PublicIdentity> = v.members.iter().map(|(p, _)| if p.sign_pk == old { new.identity.clone() } else { p.clone() }).collect();
             let refs: Vec<&PublicIdentity> = after.iter().collect();
             let (e, _) = v.writer(a, &ring).replace_member(&old, &between, &new, log_index, &refs)?;
@@ -1269,7 +1269,36 @@ impl Session {
         self.move_spaces_to_new_keys(t).await?;
         self.replace_stale_members(t).await?;
         self.find_suspended(t).await?;
+        self.replace_missing_keys(t).await;
         Ok(ids)
+    }
+
+    /// As an owner, moves a space to a fresh key when the current one never
+    /// reached this device (a member sent a key change with keys that don't
+    /// open, SEAL-48). Everyone gets the new key; the author shows in the
+    /// space's problems so an owner can remove them.
+    async fn replace_missing_keys<T: Transport>(&mut self, t: &T) {
+        let me = self.account.sign_pk();
+        let todo: Vec<SpaceId> = self
+            .spaces
+            .iter()
+            .filter(|(_, s)| s.view.access_ended_at.is_none() && s.view.role_of(&me) == Some(Role::Owner) && !s.view.has_key(s.view.epoch))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in todo {
+            // One space failing must not stop the sync (as SEAL-47).
+            let _ = self
+                .append(t, &id, |v, a| {
+                    if v.has_key(v.epoch) {
+                        return Err(ClientError::NotAllowed { code: "already_done", message: "Already done." });
+                    }
+                    let all: Vec<&PublicIdentity> = v.members.iter().map(|(p, _)| p).collect();
+                    let ring = v.keyring_with_gaps();
+                    let (e, _) = v.writer(a, &ring).rekey(&all)?;
+                    Ok((e, None))
+                })
+                .await;
+        }
     }
 
     /// Owners replace members whose keys changed (a newer logged version),
@@ -1653,8 +1682,17 @@ impl Session {
         Err(ClientError::Server { status: 409, code: "busy".into(), message: "Others are changing this space right now. Try again.".into() })
     }
 
+    /// The keyring for writing at the current epoch: needs its real key.
+    /// Key changes use [`SpaceView::keyring_with_gaps`] instead, so an owner
+    /// missing a key (SEAL-48) can still move everyone to a new one.
     fn keyring(view: &SpaceView) -> Result<space::Keyring> {
-        view.keyring().ok_or(ClientError::NotAllowed { code: "no_keys", message: "This device doesn't have this space's keys." })
+        if !view.has_key(view.epoch) {
+            return Err(ClientError::NotAllowed {
+                code: "no_keys",
+                message: "This device doesn't have this space's current key. An owner needs to change the keys.",
+            });
+        }
+        Ok(view.keyring_with_gaps())
     }
 
     fn require(view: &SpaceView, me: &[u8; 32], need_owner: bool) -> Result<()> {
@@ -1845,7 +1883,7 @@ impl Session {
                 return Err(ClientError::NotAllowed { code: "no_self_removal", message: "Ask another owner to remove you." });
             }
             let rest: Vec<&PublicIdentity> = v.members.iter().filter(|(p, _)| p.sign_pk != gone.sign_pk).map(|(p, _)| p).collect();
-            let ring = Self::keyring(v)?;
+            let ring = v.keyring_with_gaps();
             let (e, _) = v.writer(a, &ring).remove_member(&gone.sign_pk, &rest)?;
             Ok((e, Some(AclChange::Remove { username: user.clone() })))
         })
