@@ -1389,12 +1389,21 @@ impl Session {
         if !new_raw.is_empty() {
             sync.view.apply_entries(&reader, &new_raw)?;
             sync.log_indices.extend(new_idx);
-            // Removed and later added back: the new wrap holds every
-            // epoch's key, so replay the whole history with it.
-            if sync.view.rejoined {
-                let view = sync.view.restart();
-                *sync = SpaceSync { view, log_indices: Vec::new(), checked_members: BTreeMap::new(), stale: Vec::new(), checked_root: None };
-                return Box::pin(self.fetch_space(t, id)).await;
+            // Possibly added back after a removal: the re-add's wrap holds
+            // every epoch's key, so replay the whole history with it, and
+            // use the replay only if an accepted entry really added us
+            // back (SEAL-46).
+            if sync.view.maybe_rejoined {
+                sync.view.maybe_rejoined = false;
+                let fresh =
+                    SpaceSync { view: sync.view.restart(), log_indices: Vec::new(), checked_members: BTreeMap::new(), stale: Vec::new(), checked_root: None };
+                let old = core::mem::replace(sync, fresh);
+                Box::pin(self.fetch_space(t, id)).await?;
+                let s = self.spaces.get_mut(id).expect("exists");
+                if !s.view.settle() {
+                    *s = old;
+                }
+                return Ok(());
             }
         }
         let leaves: Vec<(u64, Hash)> = sync

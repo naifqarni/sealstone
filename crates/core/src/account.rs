@@ -198,7 +198,6 @@ pub fn parse_approval_code(s: &str) -> Result<[u8; 16], Error> {
     v.try_into().map_err(|_| Error::Invalid("a device code has 26 letters and digits"))
 }
 
-
 // ---------------------------------------------------------------------------
 // Recovery codes: 160 random bits as 32 Crockford base32 characters.
 // ---------------------------------------------------------------------------

@@ -518,10 +518,14 @@ pub struct SpaceView {
     /// True if this account was removed: entries after that can't be read.
     pub access_ended_at: Option<u64>,
     /// After access ended, a later entry wrapped keys to this account (it
-    /// was added back). Replay from the start with [`SpaceView::restart`].
-    pub rejoined: bool,
-    /// Replaying after a rejoin: a removal of our keys doesn't stop reading.
+    /// may have been added back). Replay with [`SpaceView::restart`] and
+    /// adopt the replay only if [`SpaceView::settle`] says it was.
+    pub maybe_rejoined: bool,
+    /// Replaying after a possible rejoin: our removal is noted in
+    /// `removed_at` instead of stopping, and an accepted re-add clears it.
     keep_reading: bool,
+    removed_at: Option<u64>,
+    readded: bool,
     /// Entries already checked, with their hashes and header epochs (for
     /// transparency checks).
     pub entry_hashes: Vec<Hash>,
@@ -564,8 +568,10 @@ impl SpaceView {
             nodes: BTreeMap::new(),
             problems: Vec::new(),
             access_ended_at: None,
-            rejoined: false,
+            maybe_rejoined: false,
             keep_reading: false,
+            removed_at: None,
+            readded: false,
             entry_hashes: Vec::new(),
             entry_epochs: Vec::new(),
             verified: BTreeMap::new(),
@@ -585,6 +591,22 @@ impl SpaceView {
         v.candidates = self.candidates.clone();
         v.keep_reading = true;
         v
+    }
+
+    /// Ends a replay from [`SpaceView::restart`]. True if an accepted entry
+    /// added our keys back after a removal (SEAL-46); then the view is used,
+    /// with access ended again if a later removal stands. False: keep the
+    /// old view (nothing really added us back).
+    pub fn settle(&mut self) -> bool {
+        self.keep_reading = false;
+        if !self.readded {
+            return false;
+        }
+        self.readded = false;
+        if let Some(r) = self.removed_at.take() {
+            self.access_ended_at = Some(r);
+        }
+        true
     }
 
     /// The verified keyring for epochs 0..=current, if this device has all of it.
@@ -710,8 +732,8 @@ impl SpaceView {
         self.entry_hashes.push(hash);
         self.entry_epochs.push(h.epoch);
         if self.access_ended_at.is_some() {
-            if self.try_take_keyring(account, &e) {
-                self.rejoined = true;
+            if self.try_take_keyring(account, &e) && !self.keep_reading {
+                self.maybe_rejoined = true;
             }
             return Ok(());
         }
@@ -988,6 +1010,10 @@ impl SpaceView {
                 self.members = vec![(owner.identity, Role::Owner)];
             }
             Op::AddMember { member, role, log_index } => {
+                if self.removed_at.is_some() && account.is_mine(&member.identity.sign_pk) {
+                    self.removed_at = None;
+                    self.readded = true;
+                }
                 self.log_indices.insert(member.identity.sign_pk, log_index);
                 self.identities.insert(member.identity.sign_pk, member.clone());
                 self.members.push((member.identity, role));
@@ -1001,11 +1027,19 @@ impl SpaceView {
             }
             Op::RemoveMember { member, .. } => {
                 self.members.retain(|(p, _)| p.sign_pk != member);
-                if account.is_mine(&member) && !self.keep_reading {
-                    self.access_ended_at = Some(seq);
+                if account.is_mine(&member) {
+                    if self.keep_reading {
+                        self.removed_at = Some(seq);
+                    } else {
+                        self.access_ended_at = Some(seq);
+                    }
                 }
             }
             Op::ReplaceMember { old, new, log_index, between: _, .. } => {
+                if self.removed_at.is_some() && account.is_mine(&new.identity.sign_pk) {
+                    self.removed_at = None;
+                    self.readded = true;
+                }
                 for (p, _) in &mut self.members {
                     if p.sign_pk == old {
                         *p = new.identity.clone();
