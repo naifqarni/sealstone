@@ -1,0 +1,270 @@
+# Sealstone security findings
+
+Kept by the independent test and review thread. Each finding has an owner (the thread that
+fixes it), a severity, and, where possible, a test in `crates/attack` that fails until it is
+fixed (`#[ignore = "open finding SEAL-NN"]`; CI's "open findings" job runs them). The owning
+thread removes the `ignore` in its fix PR; the review thread then re-checks and closes the
+finding here. **Sealstone is not called ready while any High finding is open.**
+
+Severity: **High** = breaks a promise in DESIGN.md section 1 against a malicious server or
+member; **Medium** = weakens a defence or a proof claim; **Low** = hardening.
+
+Review 1: design document and core at commit `1d6e95f` (2026-12-30).
+Review 2: core at `b31d840` (space logs, content, accounts, API types, Verus build).
+
+| ID | Severity | Owner | Status | Title |
+|---|---|---|---|---|
+| SEAL-01 | High | core | open | No proof of a space's latest head or of a username's only identity (global log has no verifiable map) |
+| SEAL-02 | High | core | partly fixed in `908568c` | "Skip a rejected entry" is not in the proven policy; decryption-dependent skips let devices disagree |
+| SEAL-03 | Medium | core | open | Verus `ensures` for SetRole and RemoveMember don't pin the other members |
+| SEAL-04 | Medium | core | fixed in `ceb4bda` | `witnessed_at` takes one witness's timestamp: one colluding witness hides a freeze |
+| SEAL-05 | High | core | open | One account key, unlocked only by a password the server can attack offline; no rotation or device revocation |
+| SEAL-06 | Medium | core | open | Small-order Ed25519 public keys accepted (anyone can sign as such a key) |
+| SEAL-07 | Medium | server | open | Server ACL changes come from client claims; any member could make the server re-admit a removed member |
+| SEAL-08 | Medium | core | fixed in `908568c` (key_commit, wrap context) | Proofs cover recipient ids, not the wraps: members can be given different epoch keys |
+| SEAL-09 | Low | core | fixed in `908568c` (body_aad) | Entry body AAD not specified |
+| SEAL-10 | High (known) | web + core | open | The web bundle is served by the untrusted server |
+| SEAL-11 | Low | core | open | `test-fast-ksf` feature makes a no-cost password suite available outside tests |
+| SEAL-12 | Low | web | open | Session unlock key kept in `sessionStorage` |
+| SEAL-13 | High | core | open | Any member, even a viewer, can end every member's access to a space (and poison the next epoch key) |
+| SEAL-14 | Low | core | open | File and space names may contain bidi controls and invisible characters |
+| SEAL-16 | Low | core | open | One future-dated cosignature (from a single witness) rejects the whole checkpoint |
+| SEAL-15 | Medium | web | open | `AddMember.log_index` is not checked by the core; the app must check the identity's inclusion (and, with SEAL-01, that it is the only one) |
+
+---
+
+### SEAL-01 (High, core): no proof of "latest" or "only"
+
+**What.** The transparency log is one global RFC 9162 tree of `Identity` and `Entry{space, seq,
+entry_hash}` leaves. An inclusion proof shows a leaf **is** in the log. Nothing shows a leaf is
+the **latest** for its space, or the **only** identity for a username. A Merkle log can't prove
+absence; that is why key transparency systems (CONIKS, Google/Apple KT, IETF keytrans, AKD)
+add a verifiable map.
+
+**Attacks.**
+1. *Hide a removal (confidentiality).* Alice (owner) removes Omar at seq 40 (new epoch 3). The
+   server logs it but keeps serving Bob the space as of seq 39. Bob keeps uploading under epoch
+   2, which Omar holds. The server hands Omar Bob's entry body and blobs (it never needs to log
+   them). Omar reads files written after his removal. Bob sees no error until much later, if
+   ever. DESIGN section 9 calls this "freeze a space at an older head" and treats it as
+   availability; it is a confidentiality break.
+2. *Second identity for a real user.* The server appends `Identity{username: "sara", sign_pk:
+   server's, kem_pk: server's}`. Alice adds "sara"; the server returns this record with a valid
+   inclusion proof; Alice wraps the keyring to the server. The safety number would catch it
+   only if Alice and Sara compare numbers. Sara's device can't notice without scanning the
+   whole global log.
+3. *Second genesis for a space id.* Same mechanism: two seq-0 leaves for one space.
+
+**Fix (recommended).** Commit a verifiable map in each checkpoint, keyed by
+`H("user", username)` and `H("space", space_id)`, valued by the identity hash and by `(seq,
+entry_hash)` of the space's head. A sparse Merkle tree or a prefix tree (as in AKD / keytrans)
+works; its root can go into each checkpoint as a C2SP extension line, so existing witnesses
+still cosign it. Then:
+* **AddMember** requires a map lookup proof that this record is *the* value for the username
+  under a fresh, witnessed checkpoint.
+* **Before writing content**, a device requires a map proof of the space's head under a
+  checkpoint witnessed within N minutes (N stated in the design; a few minutes is typical), and
+  refuses to encrypt if its view is older.
+* **Each device checks its own username** in the map at every sign-in (KT monitoring).
+* Somebody must check the map was updated consistently with the log (an auditor, or the
+  witnesses if they're extended; at minimum each device checks the map values for its own
+  spaces equal what it replayed).
+
+### SEAL-02 (High, core): skips are not proven, and can diverge
+
+*Update after `908568c`:* `SpaceView::apply_one` now skips a rejected entry by bumping the
+policy state's `next_seq` (DESIGN 8a). That fixes the freeze, but the skip is outside the
+proven code (PROOFS.md says so), and the "decryption-dependent" half is now SEAL-13. Remaining
+ask: put `skip` in the policy crate and prove `replay` with skips, or at least move the
+`next_seq` bump into a policy function so the glue can't change state any other way.
+
+
+DESIGN section 6: "An entry that breaks the rules, fails its signature, or fails to decrypt
+with a key the device has is **skipped** deterministically". But `sealstone_policy::apply`
+rejects any step whose `seq != next_seq`, and a rejected step leaves `next_seq` unchanged, so
+after one bad entry every later entry fails `BadSeq`. `replay` (the proven one) stops at the
+first error. So either one garbage entry from any member (the server can't read bodies, so it
+can't filter a viewer's "Content") freezes the space for everyone, or the shipped replay is a
+different, unproven function. Test: `policy_attacks::rejected_entry_is_skipped_and_later_entries_apply`.
+
+Second problem: "fails to decrypt with a key the device has" makes the outcome depend on the
+device. An owner device (buggy or compromised) can send a `RemoveMember` whose wrap to Bob is
+garbage: Bob skips it and still sees Omar as a member and epoch 2; Carol applies it. The space
+has split, and Bob may keep writing under epoch 2 (see SEAL-01, attack 1).
+
+**Fix.** Add `skip(s, seq) -> s'` to the policy (advances `next_seq`, nothing else) and prove
+`replay` with skips. Make every skip decision depend only on what every member can check
+(signature, body decrypts under the epoch key that all current members hold, policy). A wrap
+that fails for *me* is an alarm ("an owner sent you a broken key; this space is unsafe"), not a
+skip. The server should also refuse appends from authors its own records say are viewers.
+
+### SEAL-03 (Medium, core): the proof is weaker than the claim
+
+`apply`'s `ensures` for `SetRole` says the target has the new role and the member count is the
+same. It doesn't say the other members are unchanged, so code that also promoted the author
+to Owner would still verify. Same for `RemoveMember`: ids are pinned, roles of the remaining
+members are not. The current code is right (the property test
+`policy_attacks::random_logs_keep_the_rules` checks it in plain Rust), but "proven" should mean
+the spec says it.
+
+**Fix.** `t.members@ == s.members@.update(m, Member{id: member, role})` and
+`t.members@ == s.members@.remove(m)`; similarly assert `t.members@ == s.members@` for Content,
+Settings and Rekey (already there via `same_members`).
+
+### SEAL-04 (Medium, core): one witness can fake freshness
+
+`TrustPolicy::verify` returns `witnessed_at` = the newest timestamp among counted cosignatures.
+With quorum 2 of 3, the server serves an old checkpoint that two honest witnesses cosigned long
+ago plus a fresh cosignature from one colluding witness, and `witnessed_at` looks current: the
+freeze defence (and the fix for SEAL-01) is beaten by fewer than quorum witnesses. Test:
+`core_attacks::freshness_needs_a_quorum_not_one_witness`.
+
+**Fix.** Return the quorum-th newest timestamp (sort counted timestamps descending, take index
+`quorum - 1`). The caller must also compare with its own clock and treat a timestamp more than
+a few minutes in the future as invalid.
+
+### SEAL-05 (High, core): the whole account rests on one password
+
+Each account has one signing key and one KEM key, shared by all its devices, sealed under a key
+derived from the OPAQUE export key. OPAQUE protects the password from the network and from a
+passive server, but **a malicious server holds the OPAQUE record and the sealed bundle, so it
+can run an offline dictionary attack** at the cost of one Argon2id (64 MiB, t=3) per guess. A
+weak or reused password gives the server every key of the account and therefore every space
+the account is in. On top of that:
+* there are no device keys, so a lost or stolen device can't be revoked;
+* a password change "doesn't change keys", so anyone who ever had an old password and an old
+  bundle keeps access forever;
+* `IdentityRecord` has no rotation, so a leaked account key can never be replaced.
+
+**Fix (pick and write down).** At minimum: enforce a strong password at sign-up (zxcvbn score 4,
+or a generated passphrase), and say plainly in the UI that the password protects the files
+against the server. Better: passkey with the PRF extension as the primary unlock (no offline
+attack), and per-device keys under a signed device list (memo Idea 2), so devices can be
+revoked. Add an identity rotation entry (new keys signed by old keys, logged, re-wrapped
+spaces) before the first customer, because the format is hard to change later.
+
+### SEAL-06 (Medium, core): small-order Ed25519 keys
+
+libcrux's `ed25519::verify` accepts the neutral element as a public key, and with `R =
+neutral, S = 0` every message verifies. A self-signed `IdentityRecord` with such a key passes
+`verify()`. Anyone (including the server) can then write entries "by" that identity. Tests:
+`core_attacks::ed25519_rejects_small_order_key_universal_forgery`,
+`core_attacks::identity_record_with_small_order_key_is_rejected`. (`S + L` malleability is
+correctly rejected.)
+
+**Fix.** Reject the eight small-order points and non-canonical point encodings wherever a key
+is accepted from outside (`IdentityRecord::verify`, `NoteVerifier::new`/`from_vkey`, and in
+`crypto::verify` itself as a guard), as libsodium does.
+
+### SEAL-07 (Medium, server): ACL changes taken on the client's word
+
+DESIGN section 7: membership appends "include plaintext ACL change for membership ops (server
+can't read the body)". If the server applies whatever plaintext change any member sends, an
+editor or viewer can re-admit a removed member (or add anyone) to the server ACL. That member
+still lacks new keys, but can fetch every new ciphertext and blob, which defeats the "server
+stops serving removed members" layer and helps SEAL-01-style attacks by a non-server attacker.
+
+**Fix.** The server keeps its own role table from previous plaintext claims and accepts a
+membership change only from an account it records as owner (mirroring the policy), refuses
+appends from viewers, and has contract tests for each case.
+
+### SEAL-08 (Medium, core): wraps aren't checked against each other
+
+The policy checks that the *recipient id list* equals the members. Nothing makes the wrap
+ciphertexts agree: an owner device (buggy or compromised) could wrap different epoch keys to
+different members, or wrap the right key under the wrong recipient's KEM key. Recipients can't
+check each other's wraps.
+
+**Fix.** Put a key commitment `H("sealstone/v1/epoch-key", space, epoch, k_epoch)` in the signed
+body of every `Create`/`RemoveMember`/`Rekey`; every recipient checks its decrypted key
+against it (and rejects the space as unsafe if not). Bind each wrap's KEM context to `(space,
+epoch, seq, recipient sign_pk, author sign_pk)`.
+
+### SEAL-09 (Low, core): body AAD
+
+DESIGN section 6 says `seal(epoch body key, postcard(Op), aad)` without saying what `aad` is.
+Use the postcard encoding of the header without `body` and `sig` (space, seq, prev, author,
+epoch, wraps hash), so a body can't be decrypted in any other context even before the signature
+check.
+
+### SEAL-10 (High, known; web + core): code delivery
+
+Already in DESIGN section 9. Everything else in this list assumes the browser runs the genuine
+bundle; a malicious server can serve a different one to one user. Recommended steps, best
+value first: (1) serve the static bundle from a separate origin the deployment controls (it can
+be a plain static host or CDN) and keep the API origin separate, so an API compromise alone
+doesn't change code; (2) a strict CSP (`default-src 'none'; script-src 'self'
+'wasm-unsafe-eval'` with hashes; `connect-src` only the API; `frame-ancestors 'none'`;
+`base-uri 'none'`; `require-trusted-types-for 'script'`) and SRI on every script and the WASM
+file; (3) reproducible builds with the release hash published in the Sealstone log as its own
+leaf type, and a service worker that pins the installed hash and shows "a new version is
+available, published at log index N" instead of updating silently; (4) state the remaining
+limit in the README and UI. The test thread will check (2) and (3) in the browser.
+
+### SEAL-11 (Low, core): fast KSF feature
+
+`auth::TestSuite` (OPAQUE with no password hardening) is compiled whenever feature
+`test-fast-ksf` is on, not only under `cfg(test)`. If any shipped crate enables it (for
+example the server's dev-dependencies leaking through feature unification), the type exists in
+the release and one wrong generic parameter makes passwords free to guess. CI will check
+`cargo tree -e features` for the release builds.
+
+### SEAL-12 (Low, web): unlock key in sessionStorage
+
+Any script on the origin reads `sessionStorage`. Prefer a non-extractable WebCrypto AES key in
+IndexedDB that wraps the bundle key, so even an injected script can only use the key while the
+page is open, not copy it.
+
+### SEAL-13 (High, core): any member can end everyone's access to a space
+
+`SpaceView::check_and_apply` looks up the epoch key (`key_for`) **before** it checks that the
+author may write at all, and treats "no key matches this entry's `key_commit`" as "my access has
+ended" (`Skip::NoKey` sets `access_ended_at` and every later entry is ignored, silently). A
+correctly chained, correctly signed entry is all it takes, and any member can append one
+because the server can't read bodies. Three variants, each with a test in
+`crates/attack/tests/space_attacks.rs`, all reproduced against `b31d840`:
+
+1. A **viewer** appends an entry at the current epoch with a wrong `key_commit`: every device,
+   including the owner's, sets `access_ended_at` and stops reading the space.
+2. A viewer appends an entry claiming epoch + 1: nobody has that key, same result.
+3. An **editor** wraps its own key to everyone with a matching commitment for epoch + 1.
+   `key_for` stores it in `verified` before the rules reject the entry; the owner's real
+   rotation later fails the commitment check, and everyone's access ends.
+
+Related: `try_take_keyring` collects up to 16 candidate keys per epoch from wraps in **any**
+entry by **any** author, so a member can also fill the 16 slots with junk before the real wrap.
+
+**Fix.** Order the checks so only entries that could legitimately change keys can affect keys:
+signature, then the author's role in the current policy state (from the plaintext header), then
+keys. A key-commit mismatch at an epoch the device already holds is `Bad` (skip), never `NoKey`.
+An unknown epoch is only `NoKey` if the author is an owner and `epoch == current + 1`. Insert
+into `verified` only after the entry is accepted by the policy, and take candidates only from
+wraps in entries by current owners (or the creator, or the adder in `AddMember`). Show
+`access_ended_at` to the user with its reason, and don't treat it as final until a later valid
+entry by an owner confirms it (a removed member still can't read anything new either way).
+
+### SEAL-14 (Low, core): spoofable names
+
+`check_name` rejects `char::is_control` (category Cc) but not format characters (Cf) such as
+U+202E RIGHT-TO-LEFT OVERRIDE, U+2066..2069 isolates, U+200B zero width space, U+FEFF, or line
+separators U+2028/2029. "invoice\u{202E}fdp.exe" shows as "invoiceexe.pdf". Also no Unicode
+normalization, so "é" and "e\u{301}" are two different names that look the same (the duplicate
+check uses `to_lowercase` only). **Fix:** reject Cf/Zl/Zp characters and require NFC. Test:
+`space_attacks::file_names_reject_bidi_and_invisible_characters`.
+
+### SEAL-15 (Medium, web): adding a member needs the log check
+
+`Writer::add_member` checks the identity's self-signature but not its place in the log (the
+`log_index` field is carried, not checked). The web app must fetch and verify the inclusion
+proof under a witnessed checkpoint before calling it, and must refuse if it can't. With
+SEAL-01 open, even that doesn't show the record is the only one for the username, so the UI
+should show the safety number on first share.
+
+### SEAL-16 (Low, core): one witness can stop verification
+
+Since `ceb4bda`, `TrustPolicy::verify` returns an error as soon as **any** counted witness's
+cosignature is dated more than `MAX_CLOCK_SKEW_SECS` in the future. A single faulty or hostile
+witness (below quorum) can then make every checkpoint unusable for every device, which turns a
+minority witness into a kill switch. **Fix:** ignore that witness's cosignature (don't count it)
+and report it, and fail only if the remaining witnesses don't reach the quorum. Test:
+`core_attacks::one_future_dated_witness_does_not_block_a_quorum`.
