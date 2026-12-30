@@ -12,6 +12,7 @@ struct Node {
     item: Item,
     parent: Option<Id>,
     bytes: Vec<u8>,
+    trashed: bool,
 }
 
 struct SpaceRec {
@@ -412,7 +413,7 @@ impl DriveClient for FakeClient {
         let mut v = self.with_space(space, |s| {
             s.nodes
                 .values()
-                .filter(|n| n.parent.as_deref() == folder)
+                .filter(|n| n.parent.as_deref() == folder && !n.trashed)
                 .map(|n| n.item.clone())
                 .collect::<Vec<_>>()
         })?;
@@ -444,7 +445,7 @@ impl DriveClient for FakeClient {
         let me = self.me()?;
         let id = self.id();
         self.with_space(space, |s| {
-            if s.nodes.values().any(|n| n.parent.as_deref() == parent && n.item.name == name) {
+            if s.nodes.values().any(|n| !n.trashed && n.parent.as_deref() == parent && n.item.name == name) {
                 return Err(ClientError::NameTaken);
             }
             let item = Item {
@@ -455,7 +456,7 @@ impl DriveClient for FakeClient {
                 modified: now(),
                 modified_by: me,
             };
-            s.nodes.insert(id, Node { item: item.clone(), parent: parent.map(String::from), bytes: vec![] });
+            s.nodes.insert(id, Node { item: item.clone(), parent: parent.map(String::from), bytes: vec![], trashed: false });
             Ok(item)
         })?
     }
@@ -481,7 +482,7 @@ impl DriveClient for FakeClient {
             let existing = s
                 .nodes
                 .values()
-                .find(|n| n.parent.as_deref() == parent && n.item.name == name)
+                .find(|n| !n.trashed && n.parent.as_deref() == parent && n.item.name == name)
                 .map(|n| n.item.id.clone());
             let id = existing.unwrap_or(id);
             let item = Item {
@@ -492,7 +493,7 @@ impl DriveClient for FakeClient {
                 modified: now(),
                 modified_by: me,
             };
-            s.nodes.insert(id, Node { item: item.clone(), parent: parent.map(String::from), bytes });
+            s.nodes.insert(id, Node { item: item.clone(), parent: parent.map(String::from), bytes, trashed: false });
             item
         })
     }
@@ -543,6 +544,32 @@ impl DriveClient for FakeClient {
         self.wait().await;
         self.can_write(&item.space)?;
         self.with_space(&item.space, |s| {
+            if let Some(n) = s.nodes.get_mut(&item.id) {
+                n.trashed = true;
+            }
+        })
+    }
+
+    async fn trashed(&self, space: &str) -> Result<Vec<Item>> {
+        self.wait().await;
+        self.role(space)?;
+        self.with_space(space, |s| s.nodes.values().filter(|n| n.trashed).map(|n| n.item.clone()).collect())
+    }
+
+    async fn restore(&self, item: &Item) -> Result<()> {
+        self.wait().await;
+        self.can_write(&item.space)?;
+        self.with_space(&item.space, |s| {
+            if let Some(n) = s.nodes.get_mut(&item.id) {
+                n.trashed = false;
+            }
+        })
+    }
+
+    async fn purge(&self, item: &Item) -> Result<()> {
+        self.wait().await;
+        self.can_write(&item.space)?;
+        self.with_space(&item.space, |s| {
             let mut gone = vec![item.id.clone()];
             let mut i = 0;
             while i < gone.len() {
@@ -554,6 +581,16 @@ impl DriveClient for FakeClient {
                 s.nodes.remove(&g);
             }
         })
+    }
+
+    async fn ensure_folder(&self, space: &str, parent: Option<&str>, name: &str) -> Result<Item> {
+        let found = self.with_space(space, |s| {
+            s.nodes.values().find(|n| !n.trashed && n.parent.as_deref() == parent && n.item.name == name && n.item.is_folder()).map(|n| n.item.clone())
+        })?;
+        match found {
+            Some(i) => Ok(i),
+            None => self.create_folder(space, parent, name).await,
+        }
     }
 
     async fn integrity(&self, space: &str) -> Result<Integrity> {

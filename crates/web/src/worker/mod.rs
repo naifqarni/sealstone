@@ -2,6 +2,7 @@
 //! core's `Session` (keys, encryption, every check) lives here and nowhere
 //! else. The page sends `protocol::Request`s and gets display data back.
 
+mod live;
 mod store;
 mod transport;
 
@@ -61,8 +62,8 @@ fn config() -> Result<ClientConfig, p::ClientError> {
     Ok(ClientConfig { trust, now })
 }
 
-struct State {
-    session: Option<Session>,
+pub(crate) struct State {
+    pub(crate) session: Option<Session>,
     /// Signed in with the password, waiting for another device's approval.
     pending: Option<Pending>,
     /// The recovery code just shown, until the person confirms a group.
@@ -72,7 +73,7 @@ struct State {
 }
 
 thread_local! {
-    static STATE: RefCell<State> =
+    pub(crate) static STATE: RefCell<State> =
         const { RefCell::new(State { session: None, pending: None, shown_code: None, broken: BTreeMap::new() }) };
 }
 
@@ -122,7 +123,7 @@ fn pump() {
     });
 }
 
-fn post(ev: &Event, extra: Option<js_sys::ArrayBuffer>) {
+pub(crate) fn post(ev: &Event, extra: Option<js_sys::ArrayBuffer>) {
     let scope: web_sys::DedicatedWorkerGlobalScope = js_sys::global().unchecked_into();
     let msg = Object::new();
     let bytes = Uint8Array::from(p::encode(ev).as_slice());
@@ -258,6 +259,9 @@ async fn with_session<R>(f: impl AsyncFnOnce(&mut Session) -> Result<R, p::Clien
         Err(p::ClientError::KeyChanged(u)) if u == s.username() => Err(p::ClientError::Impersonation),
         r => r,
     };
+    if matches!(r, Err(p::ClientError::Impersonation | p::ClientError::TrustConflict | p::ClientError::SignedOut)) {
+        live::stop();
+    }
     if matches!(r, Err(p::ClientError::Impersonation | p::ClientError::TrustConflict)) {
         // Stop here: no more requests with this session.
         let _ = store::delete("reload").await;
@@ -320,6 +324,7 @@ async fn opened(mut s: Session, fresh_device: bool) -> Result<p::Account, p::Cli
     rec.iter_mut().for_each(|b| *b = 0);
     let a = account(&s);
     put(s);
+    live::start();
     Ok(a)
 }
 
@@ -456,6 +461,7 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
             Ok(Reply::AccountAndCode(a, code, group))
         }
         Cmd::Logout { forget } => {
+            live::stop();
             STATE.with(|st| st.borrow_mut().pending = None);
             if let Ok(s) = take() {
                 let user = s.username().to_string();
@@ -643,6 +649,60 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
             let sid = id32(&space)?;
             s.trash(t, &sid, id16(&node)?).await.map_err(map_err)?;
             Ok(Reply::Done)
+        })
+        .await,
+        Cmd::Trashed { space } => with_session(async |s| {
+            let sid = id32(&space)?;
+            sync(t, s, &sid).await?;
+            let v = s.space(&sid).ok_or(p::ClientError::NotAllowed)?;
+            // Top-level trashed items: trashed, and nothing above them is.
+            let mut items: Vec<p::Item> = v
+                .nodes
+                .values()
+                .filter(|n| n.trashed && n.parent.is_none_or(|p| !v.is_hidden(&p)))
+                .map(|n| item(s, v, n))
+                .collect();
+            items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            Ok(Reply::Items(items))
+        })
+        .await,
+        Cmd::Restore { space, node } => with_session(async |s| {
+            let sid = id32(&space)?;
+            let nid = id16(&node)?;
+            if let Some(v) = s.space(&sid) {
+                let Some(n) = v.nodes.get(&nid) else { return Err(p::ClientError::Other("not found".into())) };
+                // It goes back where it was, or to the top if that folder is gone.
+                let parent = n.parent.filter(|p| !v.is_hidden(p));
+                if v.children(parent).any(|o| o.id != nid && !v.is_hidden(&o.id) && o.name == n.name) {
+                    return Err(p::ClientError::NameTaken);
+                }
+            }
+            s.restore(t, &sid, nid).await.map_err(map_err)?;
+            Ok(Reply::Done)
+        })
+        .await,
+        Cmd::Purge { space, node } => with_session(async |s| {
+            let sid = id32(&space)?;
+            s.purge(t, &sid, id16(&node)?).await.map_err(map_err)?;
+            Ok(Reply::Done)
+        })
+        .await,
+        Cmd::EnsureFolder { space, parent, name } => with_session(async |s| {
+            let sid = id32(&space)?;
+            let parent = opt16(&parent)?;
+            let name = nfc(&name);
+            sync(t, s, &sid).await?;
+            let v = s.space(&sid).ok_or(p::ClientError::NotAllowed)?;
+            if let Some(n) = v.children(parent).find(|n| !v.is_hidden(&n.id) && n.name == name) {
+                return match n.kind {
+                    NodeKind::Folder => Ok(Reply::Item(item(s, v, n))),
+                    _ => Err(p::ClientError::NameTaken),
+                };
+            }
+            let nid = s.new_folder(t, &sid, parent, &name).await.map_err(map_err)?;
+            let v = s.space(&sid).ok_or(p::ClientError::NotAllowed)?;
+            let n = v.nodes.get(&nid).ok_or(p::ClientError::Other("folder".into()))?;
+            Ok(Reply::Item(item(s, v, n)))
         })
         .await,
         Cmd::Integrity { space } => with_session(async |s| {

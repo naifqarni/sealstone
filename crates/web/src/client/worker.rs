@@ -52,6 +52,7 @@ impl WorkerClient {
                         f(done);
                     }
                 }
+                Event::Changed { space } => super::changed(space),
                 Event::Answer { id, result } => {
                     let extra = Reflect::get(&data, &"b".into()).ok().filter(|v| !v.is_undefined());
                     if let Err(e) = &result {
@@ -217,6 +218,18 @@ impl DriveClient for WorkerClient {
     }
     async fn delete(&self, item: &Item) -> Result<()> {
         expect!(self.send(Cmd::Trash { space: item.space.clone(), node: item.id.clone() }).await, Reply::Done => ())
+    }
+    async fn trashed(&self, space: &str) -> Result<Vec<Item>> {
+        expect!(self.send(Cmd::Trashed { space: space.into() }).await, Reply::Items(v) => v)
+    }
+    async fn restore(&self, item: &Item) -> Result<()> {
+        expect!(self.send(Cmd::Restore { space: item.space.clone(), node: item.id.clone() }).await, Reply::Done => ())
+    }
+    async fn purge(&self, item: &Item) -> Result<()> {
+        expect!(self.send(Cmd::Purge { space: item.space.clone(), node: item.id.clone() }).await, Reply::Done => ())
+    }
+    async fn ensure_folder(&self, space: &str, parent: Option<&str>, name: &str) -> Result<Item> {
+        expect!(self.send(Cmd::EnsureFolder { space: space.into(), parent: parent.map(Into::into), name: name.into() }).await, Reply::Item(i) => i)
     }
     async fn integrity(&self, space: &str) -> Result<Integrity> {
         expect!(self.send(Cmd::Integrity { space: space.into() }).await, Reply::Integrity(i) => i)

@@ -21,6 +21,7 @@ pub enum Icon {
     Close,
     ChevronEnd,
     ChevronDown,
+    Restore,
     Seal,
     Alert,
     Gear,
@@ -70,6 +71,7 @@ impl Icon {
             ],
             Icon::Trash => &["M4.5 7h15", "M9.5 7V4.5h5V7", "M6.5 7l.8 11.2a2 2 0 0 0 2 1.8h5.4a2 2 0 0 0 2-1.8L17.5 7"],
             Icon::Close => &["M6.5 6.5l11 11M17.5 6.5l-11 11"],
+            Icon::Restore => &["M4.5 12a7.5 7.5 0 1 0 2.2-5.3", "M4.5 4.5v3.5h3.5"],
             Icon::ChevronEnd => &["M10 6.5l5.5 5.5-5.5 5.5"],
             Icon::ChevronDown => &["M6.5 10l5.5 5.5 5.5-5.5"],
             // A wax seal: scalloped rim, an inner ring and a mark.

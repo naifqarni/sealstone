@@ -33,6 +33,22 @@ pub fn on_alarm(f: Rc<dyn Fn(Alarm)>) {
     ALARM.with(|a| *a.borrow_mut() = Some(f));
 }
 
+thread_local! {
+    static CHANGED: std::cell::RefCell<Option<Rc<dyn Fn(Option<String>)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Called by the app once: someone else changed a space (None: which
+/// spaces you're in). Lists reload, and the reload checks the log.
+pub fn on_change(f: Rc<dyn Fn(Option<String>)>) {
+    CHANGED.with(|a| *a.borrow_mut() = Some(f));
+}
+
+pub(crate) fn changed(space: Option<String>) {
+    if let Some(f) = CHANGED.with(|a| a.borrow().clone()) {
+        f(space);
+    }
+}
+
 pub(crate) fn raise(e: &ClientError) {
     let kind = match e {
         ClientError::TrustConflict => Alarm::History,
@@ -108,6 +124,15 @@ pub trait DriveClient {
     async fn rename(&self, item: &Item, name: &str) -> Result<()>;
     async fn move_to(&self, item: &Item, folder: Option<&str>) -> Result<()>;
     async fn delete(&self, item: &Item) -> Result<()>;
+    /// Items in a space's trash.
+    async fn trashed(&self, space: &str) -> Result<Vec<Item>>;
+    /// Puts a trashed item back where it was (or at the top, if that
+    /// folder is gone too).
+    async fn restore(&self, item: &Item) -> Result<()>;
+    /// Deletes a trashed item for good, for everyone.
+    async fn purge(&self, item: &Item) -> Result<()>;
+    /// The folder `name` under `parent`, made if it doesn't exist yet.
+    async fn ensure_folder(&self, space: &str, parent: Option<&str>, name: &str) -> Result<Item>;
     async fn integrity(&self, space: &str) -> Result<Integrity>;
 
     // Sharing
