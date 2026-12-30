@@ -76,8 +76,12 @@ pub fn People(space: Space, on_close: Callback<()>) -> impl IntoView {
             let app = app.clone();
             leptos::task::spawn_local(async move {
                 match app.client().find_person(&u).await {
-                    Ok(p) => { found.try_set(Some(p)); }
-                    Err(e) => { add_err.try_set(Some(err_text(i, &e))); }
+                    Ok(p) => {
+                        found.try_set(Some(p));
+                    }
+                    Err(e) => {
+                        add_err.try_set(Some(err_text(i, &e)));
+                    }
                 }
                 busy.try_set(false);
             });
@@ -99,7 +103,9 @@ pub fn People(space: Space, on_close: Callback<()>) -> impl IntoView {
                         reload.try_update(|n| *n += 1);
                         app.changed();
                     }
-                    Err(e) => { add_err.try_set(Some(err_text(i, &e))); }
+                    Err(e) => {
+                        add_err.try_set(Some(err_text(i, &e)));
+                    }
                 }
                 busy.try_set(false);
             });

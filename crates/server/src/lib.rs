@@ -11,6 +11,7 @@ pub mod config;
 pub mod devices;
 pub mod error;
 pub mod events;
+pub mod identities;
 pub mod keys;
 pub mod limits;
 pub mod log;

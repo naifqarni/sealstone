@@ -59,9 +59,7 @@ impl Fetch {
         }
         let url = format!("{}{}", self.base, path);
         let scope: web_sys::WorkerGlobalScope = js_sys::global().unchecked_into();
-        let resp = JsFuture::from(scope.fetch_with_str_and_init(&url, &init))
-            .await
-            .map_err(|_| (ClientError::Network("unreachable".into()), None))?;
+        let resp = JsFuture::from(scope.fetch_with_str_and_init(&url, &init)).await.map_err(|_| (ClientError::Network("unreachable".into()), None))?;
         let resp: web_sys::Response = resp.unchecked_into();
         let buf = JsFuture::from(resp.array_buffer().map_err(|_| (ClientError::Network("body".into()), None))?)
             .await

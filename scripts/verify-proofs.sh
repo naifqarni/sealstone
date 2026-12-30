@@ -14,6 +14,10 @@ mutations=(
   's/            if !check_exactly_members(recipients, \&members) {/            if false \&\& !check_exactly_members(recipients, \&members) {/'
   's/            if !is_writer_role(author_role) {/            if false {/'
   's/if is_owner_role(current) \&\& !is_owner_role(\*role) \&\& !other_owner(\&s.members, m) {/if false {/'
+  's/        if !is_owner_role(s.members\[a\].role) {/        if false {/'
+  's/    if find(\&s.members, new).is_some() {/    if false {/'
+  's/    if !successor {/    if false {/'
+  's/    } else if recovered {/    } else if false {/'
 )
 tmp=$(mktemp -d)
 for m in "${mutations[@]}"; do

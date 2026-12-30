@@ -12,7 +12,6 @@ pub mod worker;
 use async_trait::async_trait;
 use std::rc::Rc;
 
-
 pub use crate::protocol::*;
 
 /// Why Sealstone stopped: the server contradicted this browser's memory of
@@ -21,6 +20,9 @@ pub use crate::protocol::*;
 pub enum Alarm {
     History,
     Identity,
+    /// The account's keys changed elsewhere; sign in again. True when the
+    /// recovery code was used.
+    AccountChanged(bool),
 }
 
 thread_local! {
@@ -53,6 +55,7 @@ pub(crate) fn raise(e: &ClientError) {
     let kind = match e {
         ClientError::TrustConflict => Alarm::History,
         ClientError::Impersonation => Alarm::Identity,
+        ClientError::AccountChanged(by_recovery) => Alarm::AccountChanged(*by_recovery),
         _ => return,
     };
     if let Some(f) = ALARM.with(|a| a.borrow().clone()) {
@@ -76,17 +79,22 @@ pub trait DriveClient {
     async fn cancel_pending(&self);
     /// Opens the account with the recovery code and sets a new password.
     /// Returns a new recovery code (the old one stops working) to confirm.
-    async fn recover(&self, username: &str, code: &str, new_password: &str) -> Result<(Account, String, u8)>;
+    async fn recover(&self, username: &str, code: &str, new_password: &str, keep_devices: bool) -> Result<(Account, String, u8)>;
     /// `forget` also deletes this browser's keys, so it must be approved again.
     async fn sign_out(&self, forget: bool);
     async fn devices(&self) -> Result<Vec<Device>>;
-    async fn remove_device(&self, id: &str) -> Result<()>;
+    /// Makes new account keys without that device; needs the password.
+    async fn remove_device(&self, id: &str, password: &str) -> Result<()>;
+    /// New account keys ("my keys may have leaked"); needs the password.
+    async fn rotate_keys(&self, password: &str) -> Result<()>;
+    async fn key_changes(&self) -> Result<Vec<KeyChange>>;
+    async fn clear_key_changes(&self);
     async fn device_requests(&self) -> Result<Vec<DeviceRequest>>;
     async fn approve_device(&self, id: &str, code: &str) -> Result<()>;
     async fn sessions(&self) -> Result<Vec<Session>>;
     async fn end_session(&self, id: &str) -> Result<()>;
     /// Replaces the recovery code; returns it and the group to confirm.
-    async fn new_recovery_code(&self, password: &str) -> Result<(String, u8)>;
+    async fn new_recovery_code(&self, password: &str, current_code: &str) -> Result<(String, u8)>;
     async fn change_password(&self, old: &str, new: &str) -> Result<()>;
     /// How hard a password is to guess (0 to 4), and whether sign-up will
     /// accept it. Runs in the worker; the page never scores passwords.
@@ -100,23 +108,13 @@ pub trait DriveClient {
     async fn list(&self, space: &str, folder: Option<&str>) -> Result<Vec<Item>>;
     async fn path(&self, space: &str, folder: Option<&str>) -> Result<Vec<Crumb>>;
     async fn create_folder(&self, space: &str, parent: Option<&str>, name: &str) -> Result<Item>;
-    async fn upload(
-        &self,
-        space: &str,
-        parent: Option<&str>,
-        name: &str,
-        mime: &str,
-        bytes: Vec<u8>,
-        progress: Rc<dyn Fn(f64)>,
-    ) -> Result<Item>;
+    async fn upload(&self, space: &str, parent: Option<&str>, name: &str, mime: &str, bytes: Vec<u8>, progress: Rc<dyn Fn(f64)>) -> Result<Item>;
     /// Uploads a browser File. The real client passes the File to the
     /// worker, which reads and encrypts it chunk by chunk.
     async fn upload_file(&self, space: &str, parent: Option<&str>, file: web_sys::File, progress: Rc<dyn Fn(f64)>) -> Result<Item> {
         let name = file.name();
         let mime = crate::pages::guess_mime(&name, &file.type_());
-        let buf = wasm_bindgen_futures::JsFuture::from(file.array_buffer())
-            .await
-            .map_err(|_| ClientError::Other("could not read the file".into()))?;
+        let buf = wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await.map_err(|_| ClientError::Other("could not read the file".into()))?;
         let bytes = js_sys::Uint8Array::new(&buf).to_vec();
         self.upload(space, parent, &name, &mime, bytes, progress).await
     }

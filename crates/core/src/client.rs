@@ -11,19 +11,18 @@ use std::collections::BTreeMap;
 use opaque_ke::{ClientLogin, ClientLoginFinishParameters, ClientRegistration, ClientRegistrationFinishParameters, CredentialResponse, RegistrationResponse};
 
 use crate::Error;
-use crate::account::{self, BundleKind, DeviceState, RecoveryCode};
+use crate::account::{self, DeviceState, KeyHistory, RecoveryCode, SealedBundle};
 use crate::api::{self, AclChange, LogLeaf};
 use crate::auth::{self, ActiveSuite as Suite};
 use crate::content::{CHUNK_SIZE, Decryptor, Encryptor};
-use crate::crypto::{self, Hash, KemSecret, SecretKey};
+use crate::crypto::{self, Hash, SecretKey};
 use crate::fixed;
-use crate::identity::{Account, IdentityRecord, PublicIdentity};
+use crate::identity::{Account, Authority, IdentityRecord, PublicIdentity};
 use crate::map::MapValue;
 use crate::merkle;
 use crate::note::{TrustPolicy, VerifiedCheckpoint};
 use crate::space::{self, ContentOp, FileVersion, NodeId, NodeKind, Op, Parent, Role, SignedEntry, SpaceId, SpaceView};
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
 
 // ---------------------------------------------------------------------------
 // Transport
@@ -46,6 +45,10 @@ pub enum ClientError {
     NotAllowed { code: &'static str, message: &'static str },
     /// The item does not exist (or is not visible).
     NotFound,
+    /// This account's keys or device list changed elsewhere (another
+    /// device rotated them, or the recovery code was used). Sign in again;
+    /// if nobody you trust did this, recover the account now.
+    AccountChanged { by_recovery: bool },
 }
 
 impl From<Error> for ClientError {
@@ -64,6 +67,10 @@ impl core::fmt::Display for ClientError {
             ClientError::WrongPassword => f.write_str("That username and password don't match."),
             ClientError::NotAllowed { message, .. } => f.write_str(message),
             ClientError::NotFound => f.write_str("Not found."),
+            ClientError::AccountChanged { by_recovery: true } => {
+                f.write_str("Your account was recovered with its recovery code. If that wasn't you, use your recovery code now.")
+            }
+            ClientError::AccountChanged { by_recovery: false } => f.write_str("Your account's keys changed on another device. Sign in again."),
         }
     }
 }
@@ -127,6 +134,9 @@ pub struct Session {
     pub session_id: [u8; 16],
     pub expires_at: u64,
     identity_log_index: u64,
+    /// The account's secrets, current and older (for spaces not yet moved
+    /// to the newest keys).
+    keys: KeyHistory,
     /// The password half of the device key; kept so the app can reopen the
     /// account after a reload (see [`Session::reload_key`]).
     password_key: SecretKey,
@@ -135,6 +145,10 @@ pub struct Session {
     /// Root of the verifiable map at the current checkpoint (proven by the
     /// checkpoint's last leaf).
     map_root: Hash,
+    /// When `checkpoint` was fetched (device clock), for reuse.
+    checked_at: u64,
+    /// The map root at which our own identity was last confirmed.
+    own_checked_root: Option<Hash>,
     /// From an earlier sign-in on this device ([`Session::import_trust`]):
     /// the log must extend it.
     pinned_log: Option<(u64, Hash)>,
@@ -142,8 +156,37 @@ pub struct Session {
     spaces: BTreeMap<SpaceId, SpaceSync>,
     /// People whose keys this device has seen, by username (pinned).
     contacts: BTreeMap<String, IdentityRecord>,
+    /// Contacts whose keys changed (a newer logged version) since this
+    /// device last saw them; the screens tell the person.
+    key_changes: Vec<KeyChange>,
+    /// Devices added elsewhere during this session.
+    new_devices: Vec<api::DeviceId>,
+    /// Recovered members waiting for an owner here.
+    held: Vec<HeldReplacement>,
     /// Leaf hashes already proven to be in the log, by index.
     proven: BTreeMap<u64, Hash>,
+    /// Reuse a checkpoint this many seconds old instead of fetching again.
+    checkpoint_reuse_secs: u64,
+}
+
+/// A member's account was recovered with its recovery code; an owner must
+/// let the new keys in ([`Session::let_back_in`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldReplacement {
+    pub space: SpaceId,
+    pub username: String,
+    pub old_sign_pk: [u8; 32],
+    pub new_safety_number: String,
+}
+
+/// Someone's account keys changed (a later version is in the log).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyChange {
+    pub username: String,
+    pub old_safety_number: String,
+    pub new_safety_number: String,
+    /// Recovery was used (rather than one of their devices).
+    pub by_recovery: bool,
 }
 
 struct SpaceSync {
@@ -152,6 +195,10 @@ struct SpaceSync {
     log_indices: Vec<u64>,
     /// Identities of members already checked against the log.
     checked_members: BTreeMap<[u8; 32], bool>,
+    /// Members whose keys changed since they were added: (old sign key, username).
+    stale: Vec<([u8; 32], String)>,
+    /// The map root `checked_members` was last brought up to date at.
+    checked_root: Option<Hash>,
 }
 
 /// What [`Session::space_status`] reports for the screens.
@@ -187,7 +234,6 @@ pub enum Login {
 /// Signed in with the password, waiting for another device's approval.
 pub struct Pending {
     config: ClientConfig,
-    info: api::SessionInfo,
     password_key: SecretKey,
     username: String,
     request: Option<PendingRequest>,
@@ -196,8 +242,6 @@ pub struct Pending {
 struct PendingRequest {
     id: [u8; 16],
     device: DeviceState,
-    kem: KemSecret,
-    name: String,
     code: String,
     expires_at: u64,
 }
@@ -230,6 +274,26 @@ fn device_name(name: &str) -> Result<String> {
     Ok(name.into())
 }
 
+/// The next version of `prev` with `f` applied.
+fn next_identity(prev: &IdentityRecord, now: u64, f: impl FnOnce(&mut PublicIdentity)) -> PublicIdentity {
+    let mut id = prev.identity.clone();
+    id.version += 1;
+    id.prev = prev.hash();
+    id.created_at = now;
+    f(&mut id);
+    id
+}
+
+fn bundles_for(keys: &KeyHistory, record: &IdentityRecord, except: Option<&api::DeviceId>) -> Result<Vec<api::DeviceBundle>> {
+    let mut out = Vec::new();
+    for d in &record.identity.devices {
+        if Some(&d.device_id) != except {
+            out.push(api::DeviceBundle { device_id: d.device_id, bundle: account::seal_for_device(keys, d, &record.identity.username)? });
+        }
+    }
+    Ok(out)
+}
+
 impl Session {
     // ----- sign-up, sign-in, resume -------------------------------------
 
@@ -244,7 +308,11 @@ impl Session {
     ) -> Result<Signup> {
         check_password(password, username)?;
         let name = device_name(device_name_)?;
-        let (acct, secrets) = Account::create(username, now)?;
+        let recovery_code = RecoveryCode::generate();
+        let rp = recovery_code.public(username)?;
+        let device = DeviceState::generate(username);
+        let (acct, secrets) = Account::create(username, now, &rp, device.public())?;
+        let keys = KeyHistory::new(secrets);
         let mut rng = auth::rng();
         let start = ClientRegistration::<Suite>::start(&mut rng, password.as_bytes()).map_err(|_| Error::Invalid("password could not be processed"))?;
         let resp: api::OpaqueResponse = call(
@@ -258,9 +326,7 @@ impl Session {
             .state
             .finish(&mut rng, password.as_bytes(), resp, ClientRegistrationFinishParameters::new(auth::identifiers(username, config.server_id()), None))
             .map_err(|_| Error::Invalid("registration failed"))?;
-        let password_key = secrets.password_key();
-        let recovery_code = RecoveryCode::generate();
-        let device = DeviceState::generate(username);
+        let password_key = keys.current.password_key();
         let (personal, _ring) = space::create_space(&acct, "My files", true)?;
         let req = api::SignupFinish {
             username: username.into(),
@@ -268,8 +334,8 @@ impl Session {
             registration_upload: fin.message.serialize().to_vec(),
             identity: acct.record.clone(),
             password_wrap: account::wrap_password_key(&password_key, &fin.export_key, username),
-            recovery_bundle: account::seal_bundle(&secrets, &recovery_code.bundle_key(username)?, username, BundleKind::Recovery),
-            device: api::DeviceRegistration { device_id: device.device_id, name, bundle: device.seal(&secrets) },
+            recovery_bundle: account::seal_for_recovery(&keys, &rp.kem_pk, username)?,
+            device: api::DeviceRegistration { device_id: device.device_id, name, bundle: account::seal_for_device(&keys, &device.public(), username)? },
             personal_space: personal.encode(),
         };
         let info: api::SessionInfo = call(t, "/signup/finish", &req).await?;
@@ -285,33 +351,15 @@ impl Session {
     pub async fn login<T: Transport>(t: &T, config: ClientConfig, username: &str, password: &str, device: Option<&DeviceState>) -> Result<Login> {
         crate::identity::check_username(username).map_err(|_| ClientError::WrongPassword)?;
         let device = device.filter(|d| d.username == username);
-        let mut rng = auth::rng();
-        let start = ClientLogin::<Suite>::start(&mut rng, password.as_bytes()).map_err(|_| Error::Invalid("password could not be processed"))?;
-        let resp: api::LoginStartResponse =
-            call(t, "/login/start", &api::LoginStart { username: username.into(), credential_request: start.message.serialize().to_vec() }).await?;
-        let cr = CredentialResponse::<Suite>::deserialize(&resp.credential_response).map_err(|_| Error::Malformed("credential response"))?;
-        let fin = start
-            .state
-            .finish(
-                &mut rng,
-                password.as_bytes(),
-                cr,
-                ClientLoginFinishParameters::new(Some(auth::CONTEXT), auth::identifiers(username, config.server_id()), None),
-            )
-            .map_err(|_| ClientError::WrongPassword)?;
-        let info: api::SessionInfo = call(
-            t,
-            "/login/finish",
-            &api::LoginFinish { login_id: resp.login_id, credential_finalization: fin.message.serialize().to_vec(), device_id: device.map(|d| d.device_id) },
-        )
-        .await?;
+        let (info, export) = opaque_login(t, &config, username, password, "/login", device.map(|d| d.device_id)).await?;
+        let info: api::SessionInfo = fixed::decode(&info).map_err(|_| Error::Malformed("session"))?;
         if info.identity.identity.username != username {
             return Err(Error::Invalid("the server returned someone else's account").into());
         }
-        let password_key = account::unwrap_password_key(&info.password_wrap, &fin.export_key, username)?;
+        let password_key = account::unwrap_password_key(&info.password_wrap, &export, username)?;
         match (device, &info.device) {
             (Some(d), Some(b)) if b.device_id == d.device_id => Ok(Login::Ready(Session::open(config, info, password_key, d.clone(), username)?)),
-            _ => Ok(Login::NeedsApproval(Pending { config, info, password_key, username: username.into(), request: None })),
+            _ => Ok(Login::NeedsApproval(Pending { config, password_key, username: username.into(), request: None })),
         }
     }
 
@@ -322,9 +370,12 @@ impl Session {
         let Some(b) = info.device.as_ref().filter(|b| b.device_id == device.device_id) else {
             return Err(ClientError::NotAllowed { code: "device_removed", message: "This device was removed from the account. Sign in again." });
         };
-        let secrets = device.open(&b.bundle, &password_key)?;
+        if info.identity.device(&device.device_id) != Some(&device.public()) {
+            return Err(ClientError::NotAllowed { code: "device_removed", message: "This device was removed from the account. Sign in again." });
+        }
+        let keys = device.open(&b.bundle, &password_key)?;
         // The keys must match the published identity, or the server swapped one.
-        let acct = Account::from_secrets(info.identity.identity.clone(), &secrets)?;
+        let acct = Account::from_secrets(info.identity.clone(), &keys.current)?;
         let mut contacts = BTreeMap::new();
         contacts.insert(acct.username.clone(), acct.record.clone());
         Ok(Session {
@@ -334,15 +385,22 @@ impl Session {
             session_id: info.session_id,
             expires_at: info.expires_at,
             identity_log_index: info.identity_log_index,
+            keys,
             password_key,
             device,
             checkpoint: None,
             map_root: crate::map::EMPTY,
+            checked_at: 0,
+            own_checked_root: None,
             pinned_log: None,
             pinned_heads: BTreeMap::new(),
             spaces: BTreeMap::new(),
             contacts,
+            key_changes: Vec::new(),
+            new_devices: Vec::new(),
+            held: Vec::new(),
             proven: BTreeMap::new(),
+            checkpoint_reuse_secs: 0,
         })
     }
 
@@ -379,6 +437,32 @@ impl Session {
         self.account.record.safety_number()
     }
 
+    /// Devices another of this account's devices added during this
+    /// session. Show them ("New device: Phone, added just now").
+    pub fn new_devices(&self) -> &[api::DeviceId] {
+        &self.new_devices
+    }
+
+    /// Contacts whose keys changed since this device last saw them.
+    pub fn key_changes(&self) -> &[KeyChange] {
+        &self.key_changes
+    }
+
+    pub fn clear_key_changes(&mut self) {
+        self.key_changes.clear();
+    }
+
+    /// Lets syncs reuse a witnessed checkpoint fetched within `secs`
+    /// seconds (the app refreshes on the server's events). Never above the
+    /// trust policy's `max_age_secs`. Writes always fetch a fresh one.
+    pub fn set_checkpoint_reuse(&mut self, secs: u64) {
+        self.checkpoint_reuse_secs = secs.min(self.config.trust.max_age_secs);
+    }
+
+    fn reader(&self) -> space::ReaderKeys {
+        space::ReaderKeys::from_history(&self.keys)
+    }
+
     // ----- what this device remembers between sign-ins ------------------
 
     /// The state to save after each sync (log position, pinned contacts,
@@ -408,8 +492,12 @@ impl Session {
         for rec in &state.contacts {
             rec.verify()?;
             let u = rec.identity.username.clone();
-            if u == self.account.username && rec != &self.account.record {
-                return Err(ClientError::KeyChanged { username: u });
+            if u == self.account.username {
+                let mine = &self.account.record.identity;
+                if rec.identity.version > mine.version || (rec.identity.version == mine.version && rec != &self.account.record) {
+                    return Err(ClientError::KeyChanged { username: u });
+                }
+                continue;
             }
             self.contacts.insert(u, rec.clone());
         }
@@ -420,87 +508,90 @@ impl Session {
 
     // ----- password and recovery ------------------------------------------
 
-    /// Changes the password (keys stay the same, and every device keeps
-    /// working). With `new_recovery`, also replaces the recovery code.
-    pub async fn change_password<T: Transport>(
-        &mut self,
-        t: &T,
-        current_password: &str,
-        new_password: &str,
-        new_recovery: bool,
-    ) -> Result<Option<RecoveryCode>> {
+    /// Changes the password. Keys stay the same, and every device keeps
+    /// working.
+    pub async fn change_password<T: Transport>(&mut self, t: &T, current_password: &str, new_password: &str) -> Result<()> {
         check_password(new_password, &self.account.username)?;
         let user = self.account.username.clone();
-        let challenge = self.reauth(t, current_password).await?;
+        let (challenge, _) = self.reauth(t, current_password).await?;
         let (upload, export) = register(t, &self.config, &self.account.signing, &user, new_password, &challenge, "password-start", "/password/start").await?;
         let password_wrap = account::wrap_password_key(&self.password_key, &export, &user);
-        let code = new_recovery.then(RecoveryCode::generate);
-        let recovery_bundle = match &code {
-            Some(c) => Some(account::seal_bundle(&self.secrets(), &c.bundle_key(&user)?, &user, BundleKind::Recovery)),
-            None => None,
-        };
+        let recovery_bundle: Option<SealedBundle> = None;
         let payload = fixed::encode(&(&upload, &password_wrap, &recovery_bundle));
         let signature = api::account_proof(&self.account.signing, &user, &challenge, "password-finish", &payload);
         let _: () =
             call(t, "/password/finish", &api::PasswordFinish { challenge, registration_upload: upload, password_wrap, recovery_bundle, signature }).await?;
-        Ok(code)
+        Ok(())
     }
 
-    /// Re-checks the current password (OPAQUE, no new session) and returns
-    /// a single-use challenge for a sensitive change.
-    pub async fn reauth<T: Transport>(&self, t: &T, password: &str) -> Result<[u8; 32]> {
-        let user = &self.account.username;
-        let mut rng = auth::rng();
-        let start = ClientLogin::<Suite>::start(&mut rng, password.as_bytes()).map_err(|_| Error::Invalid("password could not be processed"))?;
-        let resp: api::LoginStartResponse =
-            call(t, "/reauth/start", &api::LoginStart { username: user.clone(), credential_request: start.message.serialize().to_vec() }).await?;
-        let cr = CredentialResponse::<Suite>::deserialize(&resp.credential_response).map_err(|_| Error::Malformed("credential response"))?;
-        let fin = start
-            .state
-            .finish(
-                &mut rng,
-                password.as_bytes(),
-                cr,
-                ClientLoginFinishParameters::new(Some(auth::CONTEXT), auth::identifiers(user, self.config.server_id()), None),
-            )
-            .map_err(|_| ClientError::WrongPassword)?;
-        let api::Challenge { challenge } = call(
-            t,
-            "/reauth/finish",
-            &api::LoginFinish { login_id: resp.login_id, credential_finalization: fin.message.serialize().to_vec(), device_id: None },
-        )
-        .await?;
-        Ok(challenge)
+    /// Re-checks the current password (OPAQUE, no new session). Returns a
+    /// single-use challenge for a sensitive change, and the export key.
+    pub async fn reauth<T: Transport>(&self, t: &T, password: &str) -> Result<([u8; 32], Vec<u8>)> {
+        let user = self.account.username.clone();
+        let (resp, export) = opaque_login(t, &self.config, &user, password, "/reauth", None).await?;
+        let api::Challenge { challenge } = fixed::decode(&resp).map_err(|_| Error::Malformed("challenge"))?;
+        Ok((challenge, export))
     }
 
-    fn secrets(&self) -> crate::identity::AccountSecrets {
-        crate::identity::AccountSecrets::from_seeds(*self.account.signing.seed(), *self.account.kem.seed())
-    }
-
-    /// Lost password: opens the account with the recovery code, sets a new
-    /// password and a new recovery code, and makes this browser a device.
-    /// Other sessions are signed out; other devices keep working with the
-    /// new password.
-    pub async fn recover<T: Transport>(t: &T, config: ClientConfig, username: &str, code: &str, new_password: &str, device_name_: &str) -> Result<Signup> {
+    /// Lost password, or keys you no longer trust: opens the account with
+    /// the recovery code, sets a new password, **new account keys** and a
+    /// new recovery code, and makes this browser a device. With
+    /// `keep_other_devices` the other devices get the new keys; without it
+    /// they are removed. Spaces move to the new keys on the next sync.
+    pub async fn recover<T: Transport>(
+        t: &T,
+        config: ClientConfig,
+        username: &str,
+        code: &str,
+        new_password: &str,
+        device_name_: &str,
+        keep_other_devices: bool,
+    ) -> Result<Signup> {
         check_password(new_password, username)?;
         let name = device_name(device_name_)?;
         let code = RecoveryCode::parse(code)?;
         let ch: api::RecoveryChallenge = call(t, "/recovery/start", &api::RecoveryStart { username: username.into() }).await?;
-        if ch.identity.identity.username != username {
-            return Err(Error::Invalid("the server returned someone else's account").into());
+        if ch.identity.identity.username != username || ch.identity.identity.recovery_sign_pk != code.public(username)?.sign_pk {
+            return Err(ClientError::NotAllowed { code: "recovery_code_wrong", message: "That recovery code doesn't open this account." });
         }
-        let secrets = account::open_bundle(&ch.recovery_bundle, &code.bundle_key(username)?, username, BundleKind::Recovery)
+        ch.identity.verify()?;
+        let old = code
+            .open(&ch.recovery_bundle, username)
             .map_err(|_| ClientError::NotAllowed { code: "recovery_code_wrong", message: "That recovery code doesn't open this account." })?;
-        let acct = Account::from_secrets(ch.identity.identity.clone(), &secrets)?;
-        let (upload, export) = register(t, &config, &acct.signing, username, new_password, &ch.challenge, "recovery-start", "/recovery/register-start").await?;
-        let password_key = secrets.password_key();
+        // The bundle must hold the keys of the current version.
+        let old_acct = Account::from_secrets(ch.identity.clone(), &old.current)?;
+        let keys = old.rotated(crate::identity::AccountSecrets::generate());
         let new_code = RecoveryCode::generate();
+        let rp = new_code.public(username)?;
         let device = DeviceState::generate(username);
+        let now = (config.now)();
+        let id = next_identity(&ch.identity, now, |id| {
+            id.sign_pk = keys.current.sign_pk();
+            id.kem_pk = keys.current.kem_pk();
+            id.recovery_sign_pk = rp.sign_pk;
+            id.recovery_kem_pk = rp.kem_pk.clone();
+            if !keep_other_devices {
+                id.devices.clear();
+            }
+            id.devices.retain(|d| d.device_id != device.device_id);
+            id.devices.push(device.public());
+            id.devices.truncate(crate::identity::MAX_DEVICES);
+        });
+        let rkey = code.signing_key(username)?;
+        let record = crate::identity::sign_version(id, &keys.current, |m| Authority::Recovery(crate::identity::sign_change(&rkey, m)))?;
+        crate::identity::check_successor(&ch.identity, &record)?;
+        let new_acct = Account::from_secrets(record.clone(), &keys.current)?;
+        // OPAQUE re-registration is signed by the old account key (the
+        // server checks it against the current version).
+        let (upload, export) =
+            register(t, &config, &old_acct.signing, username, new_password, &ch.challenge, "recovery-start", "/recovery/register-start").await?;
+        let password_key = keys.current.password_key();
         let password_wrap = account::wrap_password_key(&password_key, &export, username);
-        let recovery_bundle = account::seal_bundle(&secrets, &new_code.bundle_key(username)?, username, BundleKind::Recovery);
-        let reg = api::DeviceRegistration { device_id: device.device_id, name, bundle: device.seal(&secrets) };
-        let payload = fixed::encode(&(&upload, &password_wrap, &recovery_bundle, &reg));
-        let signature = api::account_proof(&acct.signing, username, &ch.challenge, "recovery-finish", &payload);
+        let recovery_bundle = account::seal_for_recovery(&keys, &rp.kem_pk, username)?;
+        let reg = api::DeviceRegistration { device_id: device.device_id, name, bundle: account::seal_for_device(&keys, &device.public(), username)? };
+        let bundles = bundles_for(&keys, &record, Some(&device.device_id))?;
+        let payload = fixed::encode(&(&upload, &record, &password_wrap, &recovery_bundle, &reg, &bundles));
+        let signature = api::account_proof(&new_acct.signing, username, &ch.challenge, "recovery-finish", &payload);
         let info: api::SessionInfo = call(
             t,
             "/recovery/register-finish",
@@ -508,9 +599,11 @@ impl Session {
                 username: username.into(),
                 challenge: ch.challenge,
                 registration_upload: upload,
+                record,
                 password_wrap,
                 recovery_bundle,
                 device: reg,
+                bundles,
                 signature,
             },
         )
@@ -528,18 +621,113 @@ impl Session {
         Ok(())
     }
 
-    // ----- devices ----------------------------------------------------------
+    // ----- devices and key rotation -------------------------------------------
 
+    /// Devices with their names. The authoritative list is in the logged
+    /// identity ([`Session::account`]`.record.identity.devices`); the
+    /// server's list must match it.
     pub async fn devices<T: Transport>(&self, t: &T) -> Result<api::DeviceList> {
-        fetch(t, "/devices").await
+        let l: api::DeviceList = fetch(t, "/devices").await?;
+        let listed = &self.account.record.identity.devices;
+        if l.devices.len() != listed.len() || !l.devices.iter().all(|d| listed.iter().any(|x| x.device_id == d.device_id)) {
+            return Err(Error::Proof("the server's device list differs from the logged one").into());
+        }
+        Ok(l)
     }
 
-    /// Deletes a device's copy of the keys and signs it out. A device that
-    /// was stolen while unlocked keeps the keys it already has; only new
-    /// account keys (not built yet) would fix that.
-    pub async fn remove_device<T: Transport>(&self, t: &T, id: &api::DeviceId) -> Result<()> {
-        t.delete(&format!("/devices/{}", hex(id))).await?;
-        Ok(())
+    /// Removes devices: makes new account keys, publishes them with the
+    /// shorter device list, gives them to the remaining devices, and moves
+    /// every space to them. A removed device keeps only keys that no longer
+    /// open anything new. Needs the password.
+    pub async fn remove_devices<T: Transport>(&mut self, t: &T, password: &str, remove: &[api::DeviceId]) -> Result<()> {
+        if remove.contains(&self.device.device_id) {
+            return Err(ClientError::NotAllowed { code: "remove_this_device", message: "Remove this device from another one, or sign out here." });
+        }
+        self.rotate_keys(t, password, remove).await
+    }
+
+    /// New account keys (also with nothing removed: "I think my keys
+    /// leaked"). Needs the password.
+    pub async fn rotate_keys<T: Transport>(&mut self, t: &T, password: &str, remove: &[api::DeviceId]) -> Result<()> {
+        // Every space must be readable now, to move it to the new keys.
+        self.sync_all(t).await?;
+        let user = self.account.username.clone();
+        let (challenge, export) = self.reauth(t, password).await?;
+        let keys = self.keys.rotated(crate::identity::AccountSecrets::generate());
+        let now = (self.config.now)();
+        let id = next_identity(&self.account.record, now, |id| {
+            id.sign_pk = keys.current.sign_pk();
+            id.kem_pk = keys.current.kem_pk();
+            id.devices.retain(|d| !remove.contains(&d.device_id));
+        });
+        let old_signing = self.account.signing.clone();
+        let record = crate::identity::sign_version(id, &keys.current, |m| Authority::Account(crate::identity::sign_change(&old_signing, m)))?;
+        crate::identity::check_successor(&self.account.record, &record)?;
+        let acct = Account::from_secrets(record.clone(), &keys.current)?;
+        let password_key = keys.current.password_key();
+        let password_wrap = account::wrap_password_key(&password_key, &export, &user);
+        let recovery_bundle = account::seal_for_recovery(&keys, &record.identity.recovery_kem_pk, &user)?;
+        let bundles = bundles_for(&keys, &record, None)?;
+        let payload = fixed::encode(&(&record, &password_wrap, &recovery_bundle, &bundles));
+        let signature = api::account_proof(&acct.signing, &user, &challenge, "identity-rotate", &payload);
+        let r: api::IdentityUpdated =
+            call(t, "/identity/rotate", &api::IdentityRotate { challenge, record: record.clone(), password_wrap, recovery_bundle, bundles, signature }).await?;
+        self.adopt(acct, keys, password_key, r.log_index);
+        self.refresh_log(t).await?;
+        self.check_own_identity(t).await?;
+        self.move_spaces_to_new_keys(t).await
+    }
+
+    /// Replaces a recovery code that may have been seen: needs the password
+    /// **and the current code** (a device alone must never change the code,
+    /// SEAL-41). The old code stops working at once. Account keys stay the
+    /// same, so contacts see no change; this account's other sessions are
+    /// told the code was used.
+    pub async fn new_recovery_code<T: Transport>(&mut self, t: &T, password: &str, current_code: &str) -> Result<RecoveryCode> {
+        self.sync_identity(t).await?;
+        let user = self.account.username.clone();
+        let (challenge, export) = self.reauth(t, password).await?;
+        let old = RecoveryCode::parse(current_code)?;
+        if old.public(&user)?.sign_pk != self.account.record.identity.recovery_sign_pk {
+            return Err(ClientError::NotAllowed { code: "recovery_code_wrong", message: "That recovery code doesn't open this account." });
+        }
+        let rkey = old.signing_key(&user)?;
+        let code = RecoveryCode::generate();
+        let rp = code.public(&user)?;
+        let now = (self.config.now)();
+        let id = next_identity(&self.account.record, now, |id| {
+            id.recovery_sign_pk = rp.sign_pk;
+            id.recovery_kem_pk = rp.kem_pk.clone();
+        });
+        let signing = self.account.signing.clone();
+        let record = crate::identity::sign_version(id, &self.keys.current, |m| Authority::Recovery(crate::identity::sign_change(&rkey, m)))?;
+        crate::identity::check_successor(&self.account.record, &record)?;
+        let password_wrap = account::wrap_password_key(&self.password_key, &export, &user);
+        let recovery_bundle = account::seal_for_recovery(&self.keys, &rp.kem_pk, &user)?;
+        let bundles = bundles_for(&self.keys, &record, None)?;
+        let payload = fixed::encode(&(&record, &password_wrap, &recovery_bundle, &bundles));
+        let signature = api::account_proof(&signing, &user, &challenge, "identity-rotate", &payload);
+        let r: api::IdentityUpdated =
+            call(t, "/identity/rotate", &api::IdentityRotate { challenge, record: record.clone(), password_wrap, recovery_bundle, bundles, signature }).await?;
+        let acct = Account::from_secrets(record, &self.keys.current)?;
+        let (keys, pk) = (self.keys.clone(), self.password_key.clone());
+        self.adopt(acct, keys, pk, r.log_index);
+        Ok(code)
+    }
+
+    /// Brings this session's own record up to date before a change.
+    async fn sync_identity<T: Transport>(&mut self, t: &T) -> Result<()> {
+        self.fresh_log(t).await?;
+        self.check_own_identity(t).await
+    }
+
+    fn adopt(&mut self, acct: Account, keys: KeyHistory, password_key: SecretKey, log_index: u64) {
+        self.contacts.insert(acct.username.clone(), acct.record.clone());
+        self.account = acct;
+        self.keys = keys;
+        self.password_key = password_key;
+        self.identity_log_index = log_index;
+        self.own_checked_root = None;
     }
 
     /// Devices waiting for approval.
@@ -550,22 +738,117 @@ impl Session {
 
     /// Approves a new device. `typed_code` is what the person reads off the
     /// new device's screen (or its QR code). Only approve a code shown on a
-    /// device you are holding right now.
-    pub async fn approve_device<T: Transport>(&self, t: &T, req: &api::PendingDevice, typed_code: &str) -> Result<()> {
+    /// device you are holding right now. The device is added to the logged
+    /// identity.
+    pub async fn approve_device<T: Transport>(&mut self, t: &T, req: &api::PendingDevice, typed_code: &str) -> Result<()> {
         let typed = account::parse_approval_code(typed_code)?;
-        let user = &self.account.username;
-        let want = account::approval_code(user, &req.request_id, &req.device_id, &req.kem_pk, &req.name);
+        let user = self.account.username.clone();
+        let want = account::approval_code(&user, &req.request_id, &req.device_id, &req.kem_pk, &req.name);
         if !crypto::ct_eq(&typed, &want) {
             return Err(ClientError::NotAllowed { code: "device_code_mismatch", message: "That code doesn't match this request. Don't approve it." });
         }
         if req.expires_at <= (self.config.now)() {
             return Err(ClientError::NotAllowed { code: "device_request_expired", message: "This request has expired. Ask again on the new device." });
         }
-        let mut plain = fixed::encode(&self.secrets());
-        let sealed = crypto::kem_seal(&req.kem_pk, &plain, &account::approval_context(user, &req.request_id, &req.device_id));
-        plain.zeroize();
-        let _: () = call(t, &format!("/devices/requests/{}/approve", hex(&req.request_id)), &api::DeviceApproval { sealed: sealed? }).await?;
+        self.sync_identity(t).await?;
+        if self.account.record.identity.devices.len() >= crate::identity::MAX_DEVICES {
+            return Err(ClientError::NotAllowed { code: "too_many_devices", message: "This account has the most devices it can have. Remove one first." });
+        }
+        let dk = crate::identity::DeviceKey { device_id: req.device_id, kem_pk: req.kem_pk.clone() };
+        let now = (self.config.now)();
+        let id = next_identity(&self.account.record, now, |id| id.devices.push(dk.clone()));
+        let signing = self.account.signing.clone();
+        let record = crate::identity::sign_version(id, &self.keys.current, |m| Authority::Account(crate::identity::sign_change(&signing, m)))?;
+        crate::identity::check_successor(&self.account.record, &record)?;
+        let bundle = account::seal_for_device(&self.keys, &dk, &user)?;
+        let r: api::IdentityUpdated =
+            call(t, &format!("/devices/requests/{}/approve", hex(&req.request_id)), &api::DeviceApproval { record: record.clone(), bundle }).await?;
+        let acct = Account::from_secrets(record, &self.keys.current)?;
+        let (keys, pk) = (self.keys.clone(), self.password_key.clone());
+        self.adopt(acct, keys, pk, r.log_index);
         Ok(())
+    }
+
+    /// Moves every space where this account still appears under older keys
+    /// to the current ones (after a rotation or recovery; also run by
+    /// `sync_all` to finish an interrupted one).
+    async fn move_spaces_to_new_keys<T: Transport>(&mut self, t: &T) -> Result<()> {
+        let mine: Vec<[u8; 32]> = self.keys.older.iter().map(|s| s.sign_pk()).collect();
+        let ids: Vec<SpaceId> = self.spaces.keys().copied().collect();
+        for id in ids {
+            let Some(old) = self.spaces[&id].view.members.iter().find(|(p, _)| mine.contains(&p.sign_pk)).map(|(p, _)| p.sign_pk) else {
+                continue;
+            };
+            if self.spaces[&id].view.access_ended_at.is_some() {
+                continue;
+            }
+            // After recovery we may move ourselves only where we were an
+            // owner; elsewhere an owner lets us back in (SEAL-42).
+            let owner = self.spaces[&id].view.role_of(&old) == Some(Role::Owner);
+            self.replace_member_in(t, &id, old, owner).await?;
+        }
+        Ok(())
+    }
+
+    /// Every logged version of `username` after `from`, each proven to be
+    /// in the log, ending with the current one (proven in the map).
+    async fn identity_chain<T: Transport>(&mut self, t: &T, username: &str, from: u64) -> Result<Vec<(IdentityRecord, u64)>> {
+        let (cur, cur_idx) =
+            if username == self.account.username { (self.account.record.clone(), self.identity_log_index) } else { self.lookup_proven(t, username).await? };
+        let h: api::IdentityHistory = fetch(t, &format!("/identities/{username}/history?from={from}")).await?;
+        if h.records.len() > space::MAX_CHAIN + 1 {
+            return Err(ClientError::NotAllowed { code: "too_many_versions", message: "This member's keys changed too many times to update here." });
+        }
+        let mut leaves = Vec::new();
+        for (n, l) in h.records.iter().enumerate() {
+            l.record.verify()?;
+            if l.record.identity.username != username || l.record.identity.version != from + 1 + n as u64 {
+                return Err(Error::Invalid("the server returned a broken version history").into());
+            }
+            leaves.push((l.log_index, LogLeaf::Identity(l.record.clone()).leaf_hash()));
+        }
+        if h.records.last().map(|l| (&l.record, l.log_index)) != Some((&cur, cur_idx)) {
+            return Err(Error::Proof("the version history does not end at the current keys").into());
+        }
+        if self.checkpoint.as_ref().is_none_or(|c| leaves.iter().any(|(i, _)| *i >= c.checkpoint.size)) {
+            self.refresh_log(t).await?;
+        }
+        self.prove(t, &leaves).await?;
+        if leaves.iter().any(|(i, h)| self.proven.get(i) != Some(h)) {
+            return Err(Error::Proof("a version of these keys is not in the witnessed log").into());
+        }
+        Ok(h.records.into_iter().map(|l| (l.record, l.log_index)).collect())
+    }
+
+    /// Swaps the member signing with `old` for their current keys. Unless
+    /// `allow_recovered`, a chain with a recovery-signed step is not used:
+    /// returns the new safety number instead (held for an owner).
+    async fn replace_member_in<T: Transport>(&mut self, t: &T, id: &SpaceId, old: [u8; 32], allow_recovered: bool) -> Result<Option<String>> {
+        let Some(prev) = self.spaces[id].view.member_record(&old).cloned() else {
+            return Ok(None);
+        };
+        let mut chain = self.identity_chain(t, &prev.identity.username, prev.identity.version).await?;
+        let recovered = chain.iter().any(|(r, _)| matches!(r.authority, Authority::Recovery(_)));
+        let Some((new, log_index)) = chain.pop() else {
+            return Ok(None);
+        };
+        if recovered && !allow_recovered {
+            return Ok(Some(new.safety_number()));
+        }
+        let between: Vec<IdentityRecord> = chain.into_iter().map(|(r, _)| r).collect();
+        self.append(t, id, |v, a| {
+            if !v.members.iter().any(|(p, _)| p.sign_pk == old) {
+                return Err(ClientError::NotAllowed { code: "already_replaced", message: "Already done." });
+            }
+            let ring = Self::keyring(v)?;
+            let after: Vec<PublicIdentity> = v.members.iter().map(|(p, _)| if p.sign_pk == old { new.identity.clone() } else { p.clone() }).collect();
+            let refs: Vec<&PublicIdentity> = after.iter().collect();
+            let (e, _) = v.writer(a, &ring).replace_member(&old, &between, &new, log_index, &refs)?;
+            Ok((e, None))
+        })
+        .await
+        .map(|_| None)
+        .or_else(|e| if matches!(e, ClientError::NotAllowed { code: "already_replaced", .. }) { Ok(None) } else { Err(e) })
     }
 }
 
@@ -579,11 +862,11 @@ impl Pending {
     pub async fn request_device<T: Transport>(&mut self, t: &T, name: &str) -> Result<String> {
         let name = device_name(name)?;
         let device = DeviceState::generate(&self.username);
-        let kem = KemSecret::generate();
+        let kem_pk = device.public().kem_pk;
         let r: api::DeviceRequestCreated =
-            call(t, "/devices/request", &api::DeviceRequest { device_id: device.device_id, name: name.clone(), kem_pk: kem.public().to_vec() }).await?;
-        let code = account::display_approval_code(&account::approval_code(&self.username, &r.request_id, &device.device_id, kem.public(), &name));
-        self.request = Some(PendingRequest { id: r.request_id, device, kem, name, code: code.clone(), expires_at: r.expires_at });
+            call(t, "/devices/request", &api::DeviceRequest { device_id: device.device_id, name: name.clone(), kem_pk: kem_pk.clone() }).await?;
+        let code = account::display_approval_code(&account::approval_code(&self.username, &r.request_id, &device.device_id, &kem_pk, &name));
+        self.request = Some(PendingRequest { id: r.request_id, device, code: code.clone(), expires_at: r.expires_at });
         Ok(code)
     }
 
@@ -592,12 +875,10 @@ impl Pending {
         self.request.as_ref().map(|r| (r.code.as_str(), r.expires_at))
     }
 
-    /// Checks whether another device approved. On approval, registers this
-    /// device and returns the open account and the state to keep.
+    /// Checks whether another device approved. On approval, returns the
+    /// open account and the state to keep on this device.
     pub async fn poll<T: Transport>(&mut self, t: &T) -> Result<Option<(Session, DeviceState)>> {
-        let Some(r) = &self.request else {
-            return Err(Error::Invalid("no device request yet").into());
-        };
+        let Some(r) = &self.request else { return Err(Error::Invalid("no device request yet").into()) };
         let st: api::DeviceRequestStatus = match fetch(t, &format!("/devices/requests/{}", hex(&r.id))).await {
             Ok(s) => s,
             Err(ClientError::NotFound) | Err(ClientError::Server { status: 404, .. }) => {
@@ -605,29 +886,40 @@ impl Pending {
             }
             Err(e) => return Err(e),
         };
-        let Some(sealed) = st.sealed else {
+        if !st.approved {
             return Ok(None);
-        };
-        let user = self.username.clone();
-        let mut plain = crypto::kem_open(&r.kem, &sealed.0, &account::approval_context(&user, &r.id, &r.device.device_id))?;
-        let secrets: core::result::Result<crate::identity::AccountSecrets, Error> = fixed::decode(&plain);
-        plain.zeroize();
-        let secrets = secrets?;
-        // The keys must be this account's published ones.
-        let acct = Account::from_secrets(self.info.identity.identity.clone(), &secrets)?;
-        if !crypto::ct_eq(secrets.password_key().as_bytes(), self.password_key.as_bytes()) {
-            return Err(Error::Invalid("the approved keys don't match this account").into());
         }
-        let reg = api::DeviceRegistration { device_id: r.device.device_id, name: r.name.clone(), bundle: r.device.seal(&secrets) };
-        let mut ch = [0u8; 32];
-        ch.copy_from_slice(&crypto::sha256(&r.id));
-        let signature = api::account_proof(&acct.signing, &user, &ch, "device-register", &fixed::encode(&reg));
-        let info: api::SessionInfo = call(t, "/devices/register", &api::DeviceRegister { request_id: r.id, device: reg, signature }).await?;
+        let info: api::SessionInfo = fetch(t, "/session").await?;
         let device = r.device.clone();
+        let user = self.username.clone();
         let session = Session::open(self.config.clone(), info, self.password_key.clone(), device.clone(), &user)?;
         self.request = None;
         Ok(Some((session, device)))
     }
+}
+
+/// OPAQUE login at `{prefix}/start` and `{prefix}/finish`; returns the
+/// finish answer's bytes and the export key.
+async fn opaque_login<T: Transport>(
+    t: &T,
+    config: &ClientConfig,
+    username: &str,
+    password: &str,
+    prefix: &str,
+    device_id: Option<api::DeviceId>,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let mut rng = auth::rng();
+    let start = ClientLogin::<Suite>::start(&mut rng, password.as_bytes()).map_err(|_| Error::Invalid("password could not be processed"))?;
+    let resp: api::LoginStartResponse =
+        call(t, &format!("{prefix}/start"), &api::LoginStart { username: username.into(), credential_request: start.message.serialize().to_vec() }).await?;
+    let cr = CredentialResponse::<Suite>::deserialize(&resp.credential_response).map_err(|_| Error::Malformed("credential response"))?;
+    let fin = start
+        .state
+        .finish(&mut rng, password.as_bytes(), cr, ClientLoginFinishParameters::new(Some(auth::CONTEXT), auth::identifiers(username, config.server_id()), None))
+        .map_err(|_| ClientError::WrongPassword)?;
+    let body = fixed::encode(&api::LoginFinish { login_id: resp.login_id, credential_finalization: fin.message.serialize().to_vec(), device_id });
+    let out = t.post(&format!("{prefix}/finish"), body).await?;
+    Ok((out, fin.export_key.to_vec()))
 }
 
 /// OPAQUE re-registration, signed by the account key.
@@ -661,6 +953,16 @@ async fn register<T: Transport>(
 
 impl Session {
     // ----- transparency ---------------------------------------------------
+
+    /// Refreshes the log unless the checkpoint was fetched within the reuse
+    /// window ([`Session::set_checkpoint_reuse`]).
+    async fn fresh_log<T: Transport>(&mut self, t: &T) -> Result<()> {
+        let now = (self.config.now)();
+        if self.checkpoint.is_none() || self.checkpoint_reuse_secs == 0 || now.saturating_sub(self.checked_at) >= self.checkpoint_reuse_secs {
+            self.refresh_log(t).await?;
+        }
+        Ok(())
+    }
 
     /// Fetches the newest witnessed checkpoint and checks it extends the
     /// last one this device saw.
@@ -706,6 +1008,7 @@ impl Session {
         };
         self.checkpoint = Some(v);
         self.map_root = map_root;
+        self.checked_at = (self.config.now)();
         Ok(self.checkpoint.as_ref().expect("just set"))
     }
 
@@ -739,14 +1042,20 @@ impl Session {
         Err(ClientError::Server { status: 409, code: "stale_map".into(), message: "The server is busy. Try again.".into() })
     }
 
-    /// The map must say `record` (at `log_index`) is the one identity for
-    /// its username. Returns false if the map does not cover it yet.
+    /// The map must say `record` (at `log_index`) is the current identity
+    /// for its username. Returns false if the map does not cover it yet.
     async fn check_user_in_map<T: Transport>(&mut self, t: &T, record: &IdentityRecord, log_index: u64) -> Result<bool> {
         let username = record.identity.username.clone();
         let [v] = <[Option<MapValue>; 1]>::try_from(self.map_values(t, &[crate::map::user_key(&username)]).await?).expect("one key");
         let size = self.checkpoint.as_ref().map(|c| c.checkpoint.size).unwrap_or(0);
         match v {
-            Some(MapValue::User { record_hash, log_index: i }) if record_hash == record.hash() && i == log_index => Ok(true),
+            Some(MapValue::User { record_hash, log_index: i, version })
+                if record_hash == record.hash() && i == log_index && version == record.identity.version =>
+            {
+                Ok(true)
+            }
+            // A newer version, not yet in the map we hold.
+            Some(MapValue::User { version, .. }) if version < record.identity.version && log_index >= size => Ok(false),
             Some(MapValue::User { .. }) => Err(ClientError::KeyChanged { username }),
             Some(_) => Err(Error::Proof("the map holds the wrong kind of value").into()),
             None if log_index >= size => Ok(false),
@@ -778,28 +1087,88 @@ impl Session {
     }
 
     /// Checks that this account's own published identity is the one in the
-    /// log (so the server isn't showing others a different key for us).
+    /// log and the witnessed map (so the server isn't showing others a
+    /// different key, or a device list we didn't make). Skipped when the
+    /// map hasn't changed since the last check.
     pub async fn check_own_identity<T: Transport>(&mut self, t: &T) -> Result<()> {
+        if self.checkpoint.is_none() {
+            self.refresh_log(t).await?;
+        }
+        if self.own_checked_root == Some(self.map_root) {
+            return Ok(());
+        }
+        let u = self.account.username.clone();
+        let l: api::IdentityLookup = fetch(t, &format!("/identities/{u}")).await?;
+        if l.record.identity.username != u {
+            return Err(Error::Invalid("the server returned someone else's account").into());
+        }
+        if l.record.identity.version > self.account.record.identity.version {
+            // Changed elsewhere: believe it only once it is logged, and
+            // check every step from our version.
+            l.record.verify()?;
+            let leaf = LogLeaf::Identity(l.record.clone()).leaf_hash();
+            self.prove(t, &[(l.log_index, leaf)]).await?;
+            if self.proven.get(&l.log_index) != Some(&leaf) || !self.check_user_in_map(t, &l.record, l.log_index).await? {
+                return Err(Error::Proof("the server shows a change to your account that the witnesses have not confirmed").into());
+            }
+            let from = self.account.record.identity.version;
+            let h: api::IdentityHistory = fetch(t, &format!("/identities/{u}/history?from={from}")).await?;
+            let mut at = self.account.record.clone();
+            let mut by_recovery = false;
+            for (n, x) in h.records.iter().enumerate() {
+                if x.record.identity.version != from + 1 + n as u64 {
+                    return Err(Error::Invalid("the server returned a broken version history").into());
+                }
+                crate::identity::check_successor(&at, &x.record)?;
+                by_recovery |= matches!(x.record.authority, Authority::Recovery(_));
+                at = x.record.clone();
+            }
+            if at != l.record {
+                return Err(Error::Proof("the version history does not end at the current keys").into());
+            }
+            // Another of our devices added a device: same keys, same code,
+            // this device still listed. Carry on, and tell the person which
+            // devices are new (an approval they don't recognise is an
+            // attack: remove the device, then rotate).
+            let same_keys = at.identity.sign_pk == self.account.record.identity.sign_pk && at.identity.kem_pk == self.account.record.identity.kem_pk;
+            if same_keys && !by_recovery && at.device(&self.device.device_id) == Some(&self.device.public()) {
+                let before = &self.account.record.identity.devices;
+                let added: Vec<api::DeviceId> = at.identity.devices.iter().filter(|d| !before.contains(d)).map(|d| d.device_id).collect();
+                self.new_devices.extend(added);
+                let acct = Account::from_secrets(at, &self.keys.current)?;
+                let (keys, pk) = (self.keys.clone(), self.password_key.clone());
+                self.adopt(acct, keys, pk, l.log_index);
+                self.own_checked_root = Some(self.map_root);
+                return Ok(());
+            }
+            return Err(ClientError::AccountChanged { by_recovery });
+        }
+        if l.record != self.account.record || l.log_index != self.identity_log_index {
+            return Err(ClientError::KeyChanged { username: u });
+        }
         let leaf = LogLeaf::Identity(self.account.record.clone()).leaf_hash();
         let idx = self.identity_log_index;
         self.prove(t, &[(idx, leaf)]).await?;
-        let u = self.account.username.clone();
-        let l: api::IdentityLookup = fetch(t, &format!("/identities/{u}")).await?;
-        if l.record != self.account.record || l.log_index != idx {
-            return Err(ClientError::KeyChanged { username: u });
-        }
         let record = self.account.record.clone();
-        self.check_user_in_map(t, &record, idx).await?;
+        if self.proven.get(&idx) == Some(&leaf) && self.check_user_in_map(t, &record, idx).await? {
+            self.own_checked_root = Some(self.map_root);
+        } else if self.checkpoint.as_ref().is_some_and(|c| idx < c.checkpoint.size) {
+            return Err(Error::Proof("your own identity is not in the witnessed map").into());
+        }
         Ok(())
     }
 
-    /// Looks someone up, checks their identity is in the log, and pins it.
+    /// Looks someone up, checks their identity is in the log and the map,
+    /// and pins it.
     pub async fn lookup<T: Transport>(&mut self, t: &T, username: &str) -> Result<IdentityRecord> {
         Ok(self.lookup_proven(t, username).await?.0)
     }
 
     /// The record and the log index it was proven at (use this index, never
-    /// a second answer from the server: SEAL-15).
+    /// a second answer from the server: SEAL-15). A newer logged version
+    /// than the pinned one is accepted and reported in
+    /// [`Session::key_changes`]; an older one, or a different record with
+    /// the same version, is refused.
     async fn lookup_proven<T: Transport>(&mut self, t: &T, username: &str) -> Result<(IdentityRecord, u64)> {
         crate::identity::check_username(username).map_err(|_| ClientError::NotFound)?;
         let l: api::IdentityLookup = fetch(t, &format!("/identities/{username}")).await?;
@@ -808,7 +1177,11 @@ impl Session {
             return Err(Error::Invalid("the server returned a different person").into());
         }
         if let Some(pinned) = self.contacts.get(username) {
-            if pinned != &l.record {
+            let (pv, nv) = (pinned.identity.version, l.record.identity.version);
+            if nv < pv {
+                return Err(Error::Proof("the server shows an older version of this person's keys").into());
+            }
+            if nv == pv && pinned != &l.record {
                 return Err(ClientError::KeyChanged { username: username.into() });
             }
         }
@@ -820,8 +1193,34 @@ impl Session {
         if self.proven.get(&l.log_index) != Some(&leaf) || !self.check_user_in_map(t, &l.record, l.log_index).await? {
             return Err(Error::Proof("this person's keys are not yet confirmed by the witnesses; try again in a moment").into());
         }
+        if let Some(pinned) = self.contacts.get(username) {
+            let changed = pinned.identity.sign_pk != l.record.identity.sign_pk || pinned.identity.kem_pk != l.record.identity.kem_pk;
+            if changed && username != self.account.username {
+                self.key_changes.push(KeyChange {
+                    username: username.into(),
+                    old_safety_number: pinned.safety_number(),
+                    new_safety_number: l.record.safety_number(),
+                    by_recovery: matches!(l.record.authority, Authority::Recovery(_)),
+                });
+            }
+        }
         self.contacts.insert(username.into(), l.record.clone());
         Ok((l.record, l.log_index))
+    }
+
+    /// An older version of someone's identity, proven to be in the log.
+    async fn lookup_version<T: Transport>(&mut self, t: &T, username: &str, version: u64) -> Result<IdentityRecord> {
+        let l: api::IdentityLookup = fetch(t, &format!("/identities/{username}?version={version}")).await?;
+        l.record.verify()?;
+        if l.record.identity.username != username || l.record.identity.version != version {
+            return Err(Error::Invalid("the server returned a different identity").into());
+        }
+        let leaf = LogLeaf::Identity(l.record.clone()).leaf_hash();
+        self.prove(t, &[(l.log_index, leaf)]).await?;
+        if self.proven.get(&l.log_index) != Some(&leaf) {
+            return Err(Error::Proof("this identity is not in the witnessed log").into());
+        }
+        Ok(l.record)
     }
 
     // ----- spaces -----------------------------------------------------------
@@ -831,7 +1230,7 @@ impl Session {
     /// checks that the witnessed map still holds this account's own identity
     /// (a server showing others a second key for us fails here, SEAL-29).
     pub async fn sync_all<T: Transport>(&mut self, t: &T) -> Result<Vec<SpaceId>> {
-        self.refresh_log(t).await?;
+        self.fresh_log(t).await?;
         self.check_own_identity(t).await?;
         let list: api::SpaceList = fetch(t, "/spaces").await?;
         let mut ids = Vec::new();
@@ -839,7 +1238,64 @@ impl Session {
             self.sync_space(t, &s.id).await?;
             ids.push(s.id);
         }
+        // Finish moving to new keys (ours, after a rotation elsewhere was
+        // interrupted) and, as an owner, swap in members' new keys.
+        self.move_spaces_to_new_keys(t).await?;
+        self.replace_stale_members(t).await?;
         Ok(ids)
+    }
+
+    /// Owners replace members whose keys changed (a newer logged version),
+    /// so a leaked old key stops working in the space.
+    ///
+    /// Only changes signed by the member's devices are swapped in
+    /// automatically. A change signed with the member's recovery code (which
+    /// someone may have found) waits in [`Session::held_replacements`] until
+    /// an owner checks the new safety number and calls
+    /// [`Session::let_back_in`] (SEAL-42).
+    async fn replace_stale_members<T: Transport>(&mut self, t: &T) -> Result<()> {
+        let me = self.account.sign_pk();
+        let todo: Vec<(SpaceId, [u8; 32], String)> = self
+            .spaces
+            .iter()
+            .filter(|(_, s)| s.view.access_ended_at.is_none() && s.view.role_of(&me) == Some(Role::Owner))
+            .flat_map(|(id, s)| s.stale.iter().map(move |(pk, u)| (*id, *pk, u.clone())))
+            .collect();
+        for (id, old, user) in todo {
+            if self.held.iter().any(|h| h.space == id && h.old_sign_pk == old) {
+                continue;
+            }
+            match self.replace_member_in(t, &id, old, false).await? {
+                Some(new_safety_number) => {
+                    self.held.push(HeldReplacement { space: id, username: user, old_sign_pk: old, new_safety_number });
+                }
+                None => {
+                    if let Some(s) = self.spaces.get_mut(&id) {
+                        s.stale.retain(|(pk, _)| *pk != old);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Members whose account was recovered with its recovery code, waiting
+    /// for an owner here to let them back in. Show the new safety number and
+    /// ask the owner to compare it with the person (in person or by phone).
+    pub fn held_replacements(&self) -> &[HeldReplacement] {
+        &self.held
+    }
+
+    /// Lets a recovered member back into a space with their new keys (after
+    /// the owner compared the safety number).
+    pub async fn let_back_in<T: Transport>(&mut self, t: &T, space: &SpaceId, old_sign_pk: &[u8; 32]) -> Result<()> {
+        Self::require(&self.spaces.get(space).ok_or(ClientError::NotFound)?.view, &self.account.sign_pk(), true)?;
+        self.replace_member_in(t, space, *old_sign_pk, true).await?;
+        self.held.retain(|h| !(h.space == *space && h.old_sign_pk == *old_sign_pk));
+        if let Some(s) = self.spaces.get_mut(space) {
+            s.stale.retain(|(pk, _)| pk != old_sign_pk);
+        }
+        Ok(())
     }
 
     /// Fetches new entries of a space, checks them, proves them in the log,
@@ -894,16 +1350,23 @@ impl Session {
         let confirmed = new_idx.partition_point(|i| *i < size);
         new_raw.truncate(confirmed);
         new_idx.truncate(confirmed);
-        let account = self.account.clone();
-        let sync = self.spaces.entry(*id).or_insert_with(|| SpaceSync { view: SpaceView::new(*id), log_indices: Vec::new(), checked_members: BTreeMap::new() });
+        let reader = self.reader();
+        let sync = self.spaces.entry(*id).or_insert_with(|| SpaceSync {
+            view: SpaceView::new(*id),
+            log_indices: Vec::new(),
+            checked_members: BTreeMap::new(),
+            stale: Vec::new(),
+            checked_root: None,
+        });
         let start = sync.view.next_seq as usize;
         if !new_raw.is_empty() {
             // A device removed and later re-added needs the whole history again.
             if sync.view.access_ended_at.is_some() {
-                *sync = SpaceSync { view: SpaceView::new(*id), log_indices: Vec::new(), checked_members: BTreeMap::new() };
+                *sync =
+                    SpaceSync { view: SpaceView::new(*id), log_indices: Vec::new(), checked_members: BTreeMap::new(), stale: Vec::new(), checked_root: None };
                 return Box::pin(self.fetch_space(t, id)).await;
             }
-            sync.view.apply_entries(&account, &new_raw)?;
+            sync.view.apply_entries(&reader, &new_raw)?;
             sync.log_indices.extend(new_idx);
         }
         let leaves: Vec<(u64, Hash)> = sync
@@ -962,18 +1425,47 @@ impl Session {
         Ok(true)
     }
 
-    /// Every member's identity must be the one in the log for that username.
+    /// Every member's identity must be a logged version for that username:
+    /// the current one, or an older one with other keys (then the member is
+    /// stale, and an owner replaces them on the next `sync_all`).
     async fn check_members<T: Transport>(&mut self, t: &T, id: &SpaceId) -> Result<()> {
         let members: Vec<PublicIdentity> = self.spaces[id].view.members.iter().map(|(p, _)| p.clone()).collect();
+        // When the map moved, one batched proof says whose identity changed
+        // since we checked them; only those are looked at again.
+        if self.spaces[id].checked_root != Some(self.map_root) {
+            let keys: Vec<Hash> = members.iter().map(|m| crate::map::user_key(&m.username)).collect();
+            let vals = self.map_values(t, &keys).await?;
+            let s = self.spaces.get_mut(id).expect("exists");
+            for (m, v) in members.iter().zip(vals) {
+                let current = matches!(v, Some(MapValue::User { version, .. }) if version == m.version);
+                if !current {
+                    s.checked_members.remove(&m.sign_pk);
+                }
+            }
+            s.checked_root = Some(self.map_root);
+        }
         for m in members {
             if self.spaces[id].checked_members.contains_key(&m.sign_pk) {
                 continue;
             }
-            let rec = self.lookup(t, &m.username).await?;
-            if rec.identity != m {
+            let rec = if m.username == self.account.username { self.account.record.clone() } else { self.lookup(t, &m.username).await? };
+            let same_keys = rec.identity.sign_pk == m.sign_pk && rec.identity.kem_pk == m.kem_pk;
+            let stale = if rec.identity == m {
+                false
+            } else if m.version >= rec.identity.version {
                 return Err(ClientError::KeyChanged { username: m.username });
+            } else {
+                let old = self.lookup_version(t, &m.username, m.version).await?;
+                if old.identity != m {
+                    return Err(ClientError::KeyChanged { username: m.username });
+                }
+                !same_keys
+            };
+            let s = self.spaces.get_mut(id).expect("exists");
+            s.checked_members.insert(m.sign_pk, true);
+            if stale && m.username != self.account.username && !s.stale.iter().any(|(pk, _)| *pk == m.sign_pk) {
+                s.stale.push((m.sign_pk, m.username.clone()));
             }
-            self.spaces.get_mut(id).expect("exists").checked_members.insert(m.sign_pk, true);
         }
         Ok(())
     }

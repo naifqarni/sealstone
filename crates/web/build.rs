@@ -18,12 +18,8 @@ fn main() {
     let text = std::fs::read_to_string(&src).unwrap_or_else(|e| panic!("trust policy {}: {e}", src.display()));
     if std::env::var("PROFILE").as_deref() == Ok("release") {
         // SEAL-29: a release build must require an auditing witness.
-        let quorum = text
-            .lines()
-            .filter_map(|l| l.trim().strip_prefix("audit-quorum "))
-            .filter_map(|v| v.trim().parse::<usize>().ok())
-            .next_back()
-            .unwrap_or(0);
+        let quorum =
+            text.lines().filter_map(|l| l.trim().strip_prefix("audit-quorum ")).filter_map(|v| v.trim().parse::<usize>().ok()).next_back().unwrap_or(0);
         let auditors = text.lines().filter(|l| l.trim().starts_with("auditor ")).count();
         if quorum == 0 || auditors < quorum {
             panic!("trust policy {}: release builds need `auditor <witness name>` lines and `audit-quorum n` with n >= 1", src.display());

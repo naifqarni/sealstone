@@ -12,8 +12,8 @@
 //!   cookie and the device record; deleted on sign-out.
 
 use js_sys::{Array, Object, Promise, Reflect, Uint8Array};
-use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
+use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
 const DB: &str = "sealstone";
