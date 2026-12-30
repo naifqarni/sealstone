@@ -3911,6 +3911,7 @@ dependencies = [
  "async-trait",
  "console_error_panic_hook",
  "futures-channel",
+ "futures-util",
  "gloo-timers",
  "hex",
  "js-sys",

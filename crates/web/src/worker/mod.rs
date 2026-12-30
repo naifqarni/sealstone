@@ -940,18 +940,39 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
     }
 }
 
+/// Chunks in flight at once, each way. Like Proton's web client (several
+/// blocks per file), so a transfer is not one round trip per 4 MiB and the
+/// next chunk's crypto overlaps the network. Three keeps memory at about
+/// 12 MiB per transfer above the file itself.
+const IN_FLIGHT: usize = 3;
+
+fn blob_path(space: &[u8; 32], blob: &[u8; 32]) -> String {
+    format!("/spaces/{}/blobs/{}", hex::encode(space), hex::encode(blob))
+}
+
 async fn download(t: &Fetch, space: &str, node: &str) -> Result<js_sys::ArrayBuffer, p::ClientError> {
+    use futures_util::stream::{self, StreamExt, TryStreamExt};
     with_session(async |s| {
         let sid = id32(space)?;
         let version = s.file_version(&sid, &id16(node)?, None).map_err(map_err)?;
+        // Every chunk is checked by the decryptor, in order (hash, AEAD,
+        // size), and the whole file once more at the end, exactly as in
+        // Session::download; only the fetching runs ahead.
+        let mut dec = sealstone_core::content::Decryptor::new(&version).map_err(|e| map_err(e.into()))?;
         let out = Uint8Array::new_with_length(version.size as u32);
         let mut at = 0u32;
-        s.download(t, &sid, &version, |chunk| {
+        let blobs: Vec<[u8; 32]> = version.chunks.iter().map(|c| c.blob).collect();
+        let mut fetched = stream::iter(blobs.iter().map(|b| {
+            let path = blob_path(&sid, b);
+            async move { t.get(&path).await }
+        }))
+        .buffered(IN_FLIGHT);
+        while let Some(bytes) = fetched.try_next().await.map_err(map_err)? {
+            let chunk = dec.next_chunk(&bytes).map_err(|e| map_err(e.into()))?;
             out.subarray(at, at + chunk.len() as u32).copy_from(&chunk);
             at += chunk.len() as u32;
-        })
-        .await
-        .map_err(map_err)?;
+        }
+        dec.finish().map_err(|e| map_err(e.into()))?;
         Ok(out.buffer())
     })
     .await
@@ -971,20 +992,38 @@ async fn upload(t: &Fetch, id: u32, space: &str, parent: Option<String>, name: &
         if s.space(&sid).is_some_and(|v| v.children(parent).any(|n| !v.is_hidden(&n.id) && n.name == name && !matches!(n.kind, NodeKind::File(_)))) {
             return Err(p::ClientError::NameTaken);
         }
+        use futures_util::stream::{FuturesOrdered, StreamExt};
         let size = file.size() as u64;
         let mut enc = s.begin_upload(size).map_err(map_err)?;
         let chunk = sealstone_core::content::CHUNK_SIZE as u64;
         let mut at = 0u64;
+        let mut sent = 0u64;
+        // Up to IN_FLIGHT chunks are uploading while the next one is read
+        // and encrypted. Blobs are named by their hash, so their order on
+        // the wire does not matter; the log entry (finish_upload) lists them
+        // in order and is written only after every one has been stored.
+        let mut puts = FuturesOrdered::new();
         loop {
-            let end = (at + chunk).min(size);
-            let part = file.slice_with_f64_and_f64(at as f64, end as f64).map_err(|_| p::ClientError::Other("read".into()))?;
-            let buf = wasm_bindgen_futures::JsFuture::from(part.array_buffer()).await.map_err(|_| p::ClientError::Other("read".into()))?;
-            let bytes = Uint8Array::new(&buf).to_vec();
-            s.upload_chunk(t, &sid, &mut enc, &bytes).await.map_err(map_err)?;
-            at = end;
-            post(&Event::Progress { id, done: if size == 0 { 1.0 } else { at as f64 / size as f64 } }, None);
-            if at >= size {
-                break;
+            if at < size {
+                let end = (at + chunk).min(size);
+                let part = file.slice_with_f64_and_f64(at as f64, end as f64).map_err(|_| p::ClientError::Other("read".into()))?;
+                let buf = wasm_bindgen_futures::JsFuture::from(part.array_buffer()).await.map_err(|_| p::ClientError::Other("read".into()))?;
+                let bytes = Uint8Array::new(&buf).to_vec();
+                let (blob, ct) = enc.next_chunk(&bytes).map_err(|e| map_err(e.into()))?;
+                let path = blob_path(&sid, &blob);
+                let len = end - at;
+                puts.push_back(async move { t.put(&path, ct).await.map(|_| len) });
+                at = end;
+                if puts.len() < IN_FLIGHT && at < size {
+                    continue;
+                }
+            }
+            match puts.next().await {
+                Some(r) => {
+                    sent += r.map_err(map_err)?;
+                    post(&Event::Progress { id, done: if size == 0 { 1.0 } else { sent as f64 / size as f64 } }, None);
+                }
+                None => break,
             }
         }
         let nid = s.finish_upload(t, &sid, parent, &name, existing, enc, mime, modified).await.map_err(map_err)?;
