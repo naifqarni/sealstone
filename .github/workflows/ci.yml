@@ -46,7 +46,9 @@ jobs:
       - name: Tests
         run: cargo test --workspace --locked
       - name: Release build (what ships)
-        run: cargo build --workspace --release --locked
+        # The web app is built for the browser with its trust policy in web.yml;
+        # its release build refuses to run without one (SEAL-29).
+        run: cargo build --workspace --exclude sealstone-web --release --locked
       - name: Clippy (correctness and suspicious lints are errors)
         run: cargo clippy --workspace --all-targets --locked -- -D clippy::correctness -D clippy::suspicious
 
