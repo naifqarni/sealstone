@@ -18,24 +18,14 @@ fn aad(username: &str, kind: &str) -> Vec<u8> {
     crypto::sha256_parts(BUNDLE_AAD, &[username.as_bytes(), kind.as_bytes()]).to_vec()
 }
 
-pub fn seal_bundle(
-    secrets: &AccountSecrets,
-    key: &SecretKey,
-    username: &str,
-    kind: BundleKind,
-) -> SealedBundle {
+pub fn seal_bundle(secrets: &AccountSecrets, key: &SecretKey, username: &str, kind: BundleKind) -> SealedBundle {
     let mut plain = fixed::encode(secrets);
     let out = crypto::seal(key, &plain, &aad(username, kind.label()));
     plain.zeroize();
     SealedBundle(out)
 }
 
-pub fn open_bundle(
-    sealed: &SealedBundle,
-    key: &SecretKey,
-    username: &str,
-    kind: BundleKind,
-) -> Result<AccountSecrets, Error> {
+pub fn open_bundle(sealed: &SealedBundle, key: &SecretKey, username: &str, kind: BundleKind) -> Result<AccountSecrets, Error> {
     let mut plain = crypto::open(key, &sealed.0, &aad(username, kind.label()))?;
     let s = fixed::decode(&plain);
     plain.zeroize();
@@ -76,31 +66,17 @@ impl BundleKind {
 // ---------------------------------------------------------------------------
 
 /// The password key, wrapped under the OPAQUE export key (server keeps it).
-pub fn wrap_password_key(
-    password_key: &SecretKey,
-    export_key: &[u8],
-    username: &str,
-) -> SealedBundle {
+pub fn wrap_password_key(password_key: &SecretKey, export_key: &[u8], username: &str) -> SealedBundle {
     let k = crate::auth::bundle_key_from_export(export_key, username);
-    SealedBundle(crypto::seal(
-        &k,
-        password_key.as_bytes(),
-        &aad(username, "password-key"),
-    ))
+    SealedBundle(crypto::seal(&k, password_key.as_bytes(), &aad(username, "password-key")))
 }
 
-pub fn unwrap_password_key(
-    wrap: &SealedBundle,
-    export_key: &[u8],
-    username: &str,
-) -> Result<SecretKey, Error> {
+pub fn unwrap_password_key(wrap: &SealedBundle, export_key: &[u8], username: &str) -> Result<SecretKey, Error> {
     let k = crate::auth::bundle_key_from_export(export_key, username);
     let mut raw = crypto::open(&k, &wrap.0, &aad(username, "password-key"))?;
     let out: Result<[u8; 32], _> = raw.as_slice().try_into();
     raw.zeroize();
-    Ok(SecretKey::from_bytes(
-        out.map_err(|_| Error::Malformed("password key"))?,
-    ))
+    Ok(SecretKey::from_bytes(out.map_err(|_| Error::Malformed("password key"))?))
 }
 
 /// What a device keeps locally (the web app: IndexedDB, wrapped by a
@@ -116,22 +92,13 @@ pub struct DeviceState {
 
 impl core::fmt::Debug for DeviceState {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            f,
-            "DeviceState({}, {})",
-            self.username,
-            hex::encode(self.device_id)
-        )
+        write!(f, "DeviceState({}, {})", self.username, hex::encode(self.device_id))
     }
 }
 
 impl DeviceState {
     pub fn generate(username: &str) -> Self {
-        DeviceState {
-            username: username.into(),
-            device_id: crypto::random(),
-            secret: crypto::random(),
-        }
+        DeviceState { username: username.into(), device_id: crypto::random(), secret: crypto::random() }
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -149,59 +116,25 @@ impl DeviceState {
         let mut ikm = [0u8; 64];
         ikm[..32].copy_from_slice(&self.secret);
         ikm[32..].copy_from_slice(password_key.as_bytes());
-        let k = crypto::hkdf(
-            &ikm,
-            self.username.as_bytes(),
-            "sealstone/v1/bundle-key/device",
-            &[&self.device_id],
-        );
+        let k = crypto::hkdf(&ikm, self.username.as_bytes(), "sealstone/v1/bundle-key/device", &[&self.device_id]);
         ikm.zeroize();
         k
     }
 
     pub fn seal(&self, secrets: &AccountSecrets) -> SealedBundle {
-        seal_bundle(
-            secrets,
-            &self.bundle_key(&secrets.password_key()),
-            &self.username,
-            BundleKind::Device,
-        )
+        seal_bundle(secrets, &self.bundle_key(&secrets.password_key()), &self.username, BundleKind::Device)
     }
 
-    pub fn open(
-        &self,
-        bundle: &SealedBundle,
-        password_key: &SecretKey,
-    ) -> Result<AccountSecrets, Error> {
-        open_bundle(
-            bundle,
-            &self.bundle_key(password_key),
-            &self.username,
-            BundleKind::Device,
-        )
+    pub fn open(&self, bundle: &SealedBundle, password_key: &SecretKey) -> Result<AccountSecrets, Error> {
+        open_bundle(bundle, &self.bundle_key(password_key), &self.username, BundleKind::Device)
     }
 }
 
 /// The code a new device shows, and the device approving it types in. It is
 /// a hash of the request, so a server that swaps the new device's key (or
 /// its name) changes the code; 128 bits can't be matched by grinding.
-pub fn approval_code(
-    username: &str,
-    request_id: &[u8; 16],
-    device_id: &[u8; 16],
-    kem_pk: &[u8],
-    name: &str,
-) -> [u8; 16] {
-    let h = crypto::sha256_parts(
-        "sealstone/v1/device-code",
-        &[
-            username.as_bytes(),
-            request_id,
-            device_id,
-            kem_pk,
-            name.as_bytes(),
-        ],
-    );
+pub fn approval_code(username: &str, request_id: &[u8; 16], device_id: &[u8; 16], kem_pk: &[u8], name: &str) -> [u8; 16] {
+    let h = crypto::sha256_parts("sealstone/v1/device-code", &[username.as_bytes(), request_id, device_id, kem_pk, name.as_bytes()]);
     h[..16].try_into().expect("16 bytes")
 }
 
@@ -211,19 +144,13 @@ pub fn display_approval_code(code: &[u8; 16]) -> String {
 }
 
 pub fn parse_approval_code(s: &str) -> Result<[u8; 16], Error> {
-    let v =
-        crockford_decode(s, 26).ok_or(Error::Invalid("a device code has 26 letters and digits"))?;
-    v.try_into()
-        .map_err(|_| Error::Invalid("a device code has 26 letters and digits"))
+    let v = crockford_decode(s, 26).ok_or(Error::Invalid("a device code has 26 letters and digits"))?;
+    v.try_into().map_err(|_| Error::Invalid("a device code has 26 letters and digits"))
 }
 
 /// KEM context for the account secrets sent to a new device.
 pub fn approval_context(username: &str, request_id: &[u8; 16], device_id: &[u8; 16]) -> Vec<u8> {
-    crypto::sha256_parts(
-        "sealstone/v1/device-approval",
-        &[username.as_bytes(), request_id, device_id],
-    )
-    .to_vec()
+    crypto::sha256_parts("sealstone/v1/device-approval", &[username.as_bytes(), request_id, device_id]).to_vec()
 }
 
 // ---------------------------------------------------------------------------
@@ -255,11 +182,8 @@ impl RecoveryCode {
     /// Accepts what people type: any case, spaces or dashes, and the
     /// usual look-alikes (O for 0, I and L for 1).
     pub fn parse(s: &str) -> Result<Self, Error> {
-        let v = crockford_decode(s, 32)
-            .ok_or(Error::Invalid("a recovery code has 32 letters and digits"))?;
-        Ok(RecoveryCode(v.try_into().map_err(|_| {
-            Error::Invalid("a recovery code has 32 letters and digits")
-        })?))
+        let v = crockford_decode(s, 32).ok_or(Error::Invalid("a recovery code has 32 letters and digits"))?;
+        Ok(RecoveryCode(v.try_into().map_err(|_| Error::Invalid("a recovery code has 32 letters and digits"))?))
     }
 
     /// Sign-up asks the person to type one group back (1-based, 1..=8), so
@@ -270,11 +194,7 @@ impl RecoveryCode {
         let Some(want) = d.split('-').nth(group.wrapping_sub(1)) else {
             return false;
         };
-        let typed: String = typed
-            .chars()
-            .filter(|c| !c.is_whitespace() && *c != '-')
-            .map(normalize)
-            .collect();
+        let typed: String = typed.chars().filter(|c| !c.is_whitespace() && *c != '-').map(normalize).collect();
         crypto::ct_eq(typed.as_bytes(), want.as_bytes())
     }
 
@@ -282,12 +202,7 @@ impl RecoveryCode {
     /// code has 160 random bits, so no slow hashing is needed.
     pub fn bundle_key(&self, username: &str) -> Result<SecretKey, Error> {
         check_username(username)?;
-        Ok(crypto::hkdf(
-            &self.0,
-            username.as_bytes(),
-            "sealstone/v1/bundle-key/recovery",
-            &[],
-        ))
+        Ok(crypto::hkdf(&self.0, username.as_bytes(), "sealstone/v1/bundle-key/recovery", &[]))
     }
 }
 
@@ -360,10 +275,7 @@ mod tests {
         let d = c.display();
         assert_eq!(d.len(), 39);
         assert_eq!(RecoveryCode::parse(&d).unwrap(), c);
-        assert_eq!(
-            RecoveryCode::parse(&d.to_lowercase().replace('-', " ")).unwrap(),
-            c
-        );
+        assert_eq!(RecoveryCode::parse(&d.to_lowercase().replace('-', " ")).unwrap(), c);
         assert!(RecoveryCode::parse(&d[..30]).is_err());
         assert!(RecoveryCode::parse(&format!("{d}0")).is_err());
         assert!(RecoveryCode::parse("UUUU-UUUU-UUUU-UUUU-UUUU-UUUU-UUUU-UUUU").is_err());
@@ -380,24 +292,12 @@ mod tests {
         assert_eq!(d.replace('-', "").len(), 26);
         assert_eq!(parse_approval_code(&d.to_lowercase()).unwrap(), code);
         // Changing any part changes the code.
-        assert_ne!(
-            code,
-            approval_code("sara", &[1; 16], &[2; 16], b"pk2", "Laptop")
-        );
-        assert_ne!(
-            code,
-            approval_code("sara", &[1; 16], &[2; 16], b"pk", "Phone")
-        );
-        assert_ne!(
-            code,
-            approval_code("sarah", &[1; 16], &[2; 16], b"pk", "Laptop")
-        );
+        assert_ne!(code, approval_code("sara", &[1; 16], &[2; 16], b"pk2", "Laptop"));
+        assert_ne!(code, approval_code("sara", &[1; 16], &[2; 16], b"pk", "Phone"));
+        assert_ne!(code, approval_code("sarah", &[1; 16], &[2; 16], b"pk", "Laptop"));
         // Non-zero padding bits are refused (one code, one spelling).
         let mut bad: Vec<char> = d.replace('-', "").chars().collect();
-        let last = CROCKFORD
-            .iter()
-            .position(|&x| x as char == bad[25])
-            .unwrap();
+        let last = CROCKFORD.iter().position(|&x| x as char == bad[25]).unwrap();
         bad[25] = CROCKFORD[last | 1] as char;
         if last & 1 == 0 {
             assert!(parse_approval_code(&bad.iter().collect::<String>()).is_err());
@@ -412,17 +312,10 @@ mod tests {
         assert!(dev.open(&b, &s.password_key()).is_ok());
         // Without the password key (stolen profile) or the device secret (server): no.
         assert!(dev.open(&b, &SecretKey::generate()).is_err());
-        assert!(
-            DeviceState::generate("sara")
-                .open(&b, &s.password_key())
-                .is_err()
-        );
+        assert!(DeviceState::generate("sara").open(&b, &s.password_key()).is_err());
         let export = [7u8; 64];
         let w = wrap_password_key(&s.password_key(), &export, "sara");
-        assert_eq!(
-            unwrap_password_key(&w, &export, "sara").unwrap().as_bytes(),
-            s.password_key().as_bytes()
-        );
+        assert_eq!(unwrap_password_key(&w, &export, "sara").unwrap().as_bytes(), s.password_key().as_bytes());
         assert!(unwrap_password_key(&w, &[8u8; 64], "sara").is_err());
         assert!(unwrap_password_key(&w, &export, "sarah").is_err());
         assert_eq!(DeviceState::decode(&dev.encode()).unwrap(), dev);
@@ -437,14 +330,6 @@ mod tests {
         assert!(open_bundle(&b, &k, "sara", BundleKind::Recovery).is_ok());
         assert!(open_bundle(&b, &k, "sarah", BundleKind::Recovery).is_err());
         assert!(open_bundle(&b, &k, "sara", BundleKind::Device).is_err());
-        assert!(
-            open_bundle(
-                &b,
-                &code.bundle_key("ali").unwrap(),
-                "sara",
-                BundleKind::Recovery
-            )
-            .is_err()
-        );
+        assert!(open_bundle(&b, &code.bundle_key("ali").unwrap(), "sara", BundleKind::Recovery).is_err());
     }
 }

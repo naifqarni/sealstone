@@ -33,11 +33,7 @@ impl NoteVerifier {
     pub fn new(name: &str, key: [u8; SIGN_PK_LEN], kind: VerifierKind) -> Result<Self, Error> {
         check_key_name(name)?;
         crate::crypto::check_sign_pk(&key)?;
-        Ok(NoteVerifier {
-            name: name.to_string(),
-            key,
-            kind,
-        })
+        Ok(NoteVerifier { name: name.to_string(), key, kind })
     }
 
     fn sig_type(&self) -> u8 {
@@ -55,12 +51,7 @@ impl NoteVerifier {
     pub fn to_vkey(&self) -> String {
         let mut k = vec![self.sig_type()];
         k.extend_from_slice(&self.key);
-        format!(
-            "{}+{}+{}",
-            self.name,
-            hex::encode(self.key_id()),
-            B64.encode(k)
-        )
+        format!("{}+{}+{}", self.name, hex::encode(self.key_id()), B64.encode(k))
     }
 
     pub fn from_vkey(vkey: &str) -> Result<Self, Error> {
@@ -68,9 +59,7 @@ impl NoteVerifier {
         let (Some(name), Some(id), Some(k)) = (parts.next(), parts.next(), parts.next()) else {
             return Err(Error::Malformed("verifier key"));
         };
-        let k = B64
-            .decode(k)
-            .map_err(|_| Error::Malformed("verifier key base64"))?;
+        let k = B64.decode(k).map_err(|_| Error::Malformed("verifier key base64"))?;
         if k.len() != 1 + SIGN_PK_LEN {
             return Err(Error::Malformed("verifier key length"));
         }
@@ -97,10 +86,7 @@ fn key_id(name: &str, sig_type: u8, key: &[u8]) -> [u8; 4] {
 }
 
 fn check_key_name(name: &str) -> Result<(), Error> {
-    if name.is_empty()
-        || name.contains('+')
-        || name.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
+    if name.is_empty() || name.contains('+') || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(Error::Malformed("note key name"));
     }
     Ok(())
@@ -116,12 +102,7 @@ pub struct Checkpoint {
 
 impl Checkpoint {
     pub fn body(&self) -> String {
-        format!(
-            "{}\n{}\n{}\n",
-            self.origin,
-            self.size,
-            B64.encode(self.root)
-        )
+        format!("{}\n{}\n{}\n", self.origin, self.size, B64.encode(self.root))
     }
 
     pub fn parse_body(text: &str) -> Result<Self, Error> {
@@ -133,21 +114,12 @@ impl Checkpoint {
             return Err(Error::Malformed("checkpoint origin"));
         }
         // Decimal without sign or leading zeros (except "0").
-        if size.is_empty()
-            || !size.bytes().all(|b| b.is_ascii_digit())
-            || (size.len() > 1 && size.starts_with('0'))
-        {
+        if size.is_empty() || !size.bytes().all(|b| b.is_ascii_digit()) || (size.len() > 1 && size.starts_with('0')) {
             return Err(Error::Malformed("checkpoint size"));
         }
-        let size: u64 = size
-            .parse()
-            .map_err(|_| Error::Malformed("checkpoint size"))?;
-        let root = B64
-            .decode(root)
-            .map_err(|_| Error::Malformed("checkpoint root"))?;
-        let root: Hash = root
-            .try_into()
-            .map_err(|_| Error::Malformed("checkpoint root length"))?;
+        let size: u64 = size.parse().map_err(|_| Error::Malformed("checkpoint size"))?;
+        let root = B64.decode(root).map_err(|_| Error::Malformed("checkpoint root"))?;
+        let root: Hash = root.try_into().map_err(|_| Error::Malformed("checkpoint root length"))?;
         if !text.ends_with('\n') {
             return Err(Error::Malformed("checkpoint must end with a newline"));
         }
@@ -155,11 +127,7 @@ impl Checkpoint {
         if lines.next() != Some("") || lines.next().is_some() {
             return Err(Error::Malformed("unexpected checkpoint extension lines"));
         }
-        Ok(Checkpoint {
-            origin: origin.to_string(),
-            size,
-            root,
-        })
+        Ok(Checkpoint { origin: origin.to_string(), size, root })
     }
 }
 
@@ -179,24 +147,14 @@ impl NoteSig {
     }
 
     pub fn parse_line(line: &str) -> Result<Self, Error> {
-        let rest = line
-            .strip_prefix(EM_DASH_PREFIX)
-            .ok_or(Error::Malformed("note signature line"))?;
-        let (name, b64) = rest
-            .split_once(' ')
-            .ok_or(Error::Malformed("note signature line"))?;
+        let rest = line.strip_prefix(EM_DASH_PREFIX).ok_or(Error::Malformed("note signature line"))?;
+        let (name, b64) = rest.split_once(' ').ok_or(Error::Malformed("note signature line"))?;
         check_key_name(name)?;
-        let b = B64
-            .decode(b64.trim_end_matches('\n'))
-            .map_err(|_| Error::Malformed("note signature base64"))?;
+        let b = B64.decode(b64.trim_end_matches('\n')).map_err(|_| Error::Malformed("note signature base64"))?;
         if b.len() < 5 {
             return Err(Error::Malformed("note signature too short"));
         }
-        Ok(NoteSig {
-            name: name.to_string(),
-            key_id: b[..4].try_into().expect("4 bytes"),
-            sig: b[4..].to_vec(),
-        })
+        Ok(NoteSig { name: name.to_string(), key_id: b[..4].try_into().expect("4 bytes"), sig: b[4..].to_vec() })
     }
 }
 
@@ -224,9 +182,7 @@ impl SignedNote {
         if s.len() > MAX_NOTE_LEN {
             return Err(Error::Malformed("note too large"));
         }
-        let split = s
-            .rfind("\n\n")
-            .ok_or(Error::Malformed("note has no signature block"))?;
+        let split = s.rfind("\n\n").ok_or(Error::Malformed("note has no signature block"))?;
         let text = &s[..split + 1];
         let sigblock = &s[split + 2..];
         if text.chars().any(|c| c.is_control() && c != '\n') {
@@ -245,30 +201,16 @@ impl SignedNote {
         if sigs.is_empty() {
             return Err(Error::Malformed("note has no signatures"));
         }
-        Ok(SignedNote {
-            text: text.to_string(),
-            sigs,
-        })
+        Ok(SignedNote { text: text.to_string(), sigs })
     }
 }
 
 /// Signs a checkpoint as the log (Ed25519 note signature).
-pub fn sign_checkpoint(
-    cp: &Checkpoint,
-    log_name: &str,
-    key: &SigningKey,
-) -> Result<SignedNote, Error> {
+pub fn sign_checkpoint(cp: &Checkpoint, log_name: &str, key: &SigningKey) -> Result<SignedNote, Error> {
     check_key_name(log_name)?;
     let text = cp.body();
     let sig = key.sign_raw(text.as_bytes());
-    Ok(SignedNote {
-        text,
-        sigs: vec![NoteSig {
-            name: log_name.to_string(),
-            key_id: key_id(log_name, SIG_TYPE_ED25519, &key.public()),
-            sig: sig.to_vec(),
-        }],
-    })
+    Ok(SignedNote { text, sigs: vec![NoteSig { name: log_name.to_string(), key_id: key_id(log_name, SIG_TYPE_ED25519, &key.public()), sig: sig.to_vec() }] })
 }
 
 fn cosignature_message(text: &str, timestamp: u64) -> String {
@@ -276,21 +218,12 @@ fn cosignature_message(text: &str, timestamp: u64) -> String {
 }
 
 /// Makes a witness cosignature line over a checkpoint text.
-pub fn cosign(
-    text: &str,
-    witness_name: &str,
-    key: &SigningKey,
-    timestamp: u64,
-) -> Result<NoteSig, Error> {
+pub fn cosign(text: &str, witness_name: &str, key: &SigningKey, timestamp: u64) -> Result<NoteSig, Error> {
     check_key_name(witness_name)?;
     let sig = key.sign_raw(cosignature_message(text, timestamp).as_bytes());
     let mut body = timestamp.to_be_bytes().to_vec();
     body.extend_from_slice(&sig);
-    Ok(NoteSig {
-        name: witness_name.to_string(),
-        key_id: key_id(witness_name, SIG_TYPE_COSIGNATURE_V1, &key.public()),
-        sig: body,
-    })
+    Ok(NoteSig { name: witness_name.to_string(), key_id: key_id(witness_name, SIG_TYPE_COSIGNATURE_V1, &key.public()), sig: body })
 }
 
 /// Verifies one signature line against one verifier. Returns the cosignature
@@ -301,11 +234,7 @@ pub fn verify_sig(text: &str, sig: &NoteSig, v: &NoteVerifier) -> Result<u64, Er
     }
     match v.kind {
         VerifierKind::Ed25519 => {
-            let s: [u8; SIG_LEN] = sig
-                .sig
-                .as_slice()
-                .try_into()
-                .map_err(|_| Error::BadSignature)?;
+            let s: [u8; SIG_LEN] = sig.sig.as_slice().try_into().map_err(|_| Error::BadSignature)?;
             verify_raw(&v.key, text.as_bytes(), &s)?;
             Ok(0)
         }
@@ -350,20 +279,8 @@ pub struct VerifiedCheckpoint {
 pub const MAX_CLOCK_SKEW_SECS: u64 = 300;
 
 impl TrustPolicy {
-    pub fn new(
-        origin: &str,
-        log: NoteVerifier,
-        witnesses: Vec<NoteVerifier>,
-        quorum: usize,
-        max_age_secs: u64,
-    ) -> Result<Self, Error> {
-        let p = TrustPolicy {
-            origin: origin.to_string(),
-            log,
-            witnesses,
-            quorum,
-            max_age_secs,
-        };
+    pub fn new(origin: &str, log: NoteVerifier, witnesses: Vec<NoteVerifier>, quorum: usize, max_age_secs: u64) -> Result<Self, Error> {
+        let p = TrustPolicy { origin: origin.to_string(), log, witnesses, quorum, max_age_secs };
         p.check()?;
         Ok(p)
     }
@@ -400,18 +317,12 @@ impl TrustPolicy {
         if cp.origin != self.origin {
             return Err(Error::Proof("checkpoint is for a different log"));
         }
-        let known = |s: &NoteSig| {
-            core::iter::once(&self.log)
-                .chain(self.witnesses.iter())
-                .find(|v| v.name == s.name && v.key_id() == s.key_id)
-        };
+        let known = |s: &NoteSig| core::iter::once(&self.log).chain(self.witnesses.iter()).find(|v| v.name == s.name && v.key_id() == s.key_id);
         // A known key with a bad signature spoils the whole note (c2sp signed-note).
         let mut log_ok = false;
         for s in &n.sigs {
             if let Some(v) = known(s) {
-                verify_sig(&n.text, s, v).map_err(|_| {
-                    Error::Proof("a known key's signature on the checkpoint is invalid")
-                })?;
+                verify_sig(&n.text, s, v).map_err(|_| Error::Proof("a known key's signature on the checkpoint is invalid"))?;
                 if v == &self.log {
                     log_ok = true;
                 }
@@ -426,12 +337,7 @@ impl TrustPolicy {
             // Count each witness once (its newest line), however many lines it has.
             // A cosignature dated in the future (a witness with a wrong
             // clock) is not counted, but doesn't sink the others (SEAL-16).
-            let best = n
-                .sigs
-                .iter()
-                .filter_map(|s| verify_sig(&n.text, s, w).ok())
-                .filter(|ts| *ts <= now.saturating_add(MAX_CLOCK_SKEW_SECS))
-                .max();
+            let best = n.sigs.iter().filter_map(|s| verify_sig(&n.text, s, w).ok()).filter(|ts| *ts <= now.saturating_add(MAX_CLOCK_SKEW_SECS)).max();
             if let Some(ts) = best {
                 names.push(w.name.clone());
                 times.push(ts);
@@ -445,15 +351,9 @@ impl TrustPolicy {
         times.sort_unstable_by(|a, b| b.cmp(a));
         let witnessed_at = times[self.quorum - 1];
         if now.saturating_sub(witnessed_at) > self.max_age_secs {
-            return Err(Error::Proof(
-                "the witnesses have not confirmed the log recently; the server may be holding back changes",
-            ));
+            return Err(Error::Proof("the witnesses have not confirmed the log recently; the server may be holding back changes"));
         }
-        Ok(VerifiedCheckpoint {
-            checkpoint: cp,
-            witnessed_at,
-            witnesses: names,
-        })
+        Ok(VerifiedCheckpoint { checkpoint: cp, witnessed_at, witnesses: names })
     }
 }
 
@@ -484,39 +384,22 @@ impl AddCheckpoint {
         if body.len() > MAX_NOTE_LEN {
             return Err(Error::Malformed("request too large"));
         }
-        let (head, checkpoint) = body
-            .split_once("\n\n")
-            .ok_or(Error::Malformed("add-checkpoint body"))?;
+        let (head, checkpoint) = body.split_once("\n\n").ok_or(Error::Malformed("add-checkpoint body"))?;
         let mut lines = head.split('\n');
-        let old = lines
-            .next()
-            .and_then(|l| l.strip_prefix("old "))
-            .ok_or(Error::Malformed("add-checkpoint old size"))?;
-        if old.is_empty()
-            || !old.bytes().all(|b| b.is_ascii_digit())
-            || (old.len() > 1 && old.starts_with('0'))
-        {
+        let old = lines.next().and_then(|l| l.strip_prefix("old ")).ok_or(Error::Malformed("add-checkpoint old size"))?;
+        if old.is_empty() || !old.bytes().all(|b| b.is_ascii_digit()) || (old.len() > 1 && old.starts_with('0')) {
             return Err(Error::Malformed("add-checkpoint old size"));
         }
-        let old_size = old
-            .parse()
-            .map_err(|_| Error::Malformed("add-checkpoint old size"))?;
+        let old_size = old.parse().map_err(|_| Error::Malformed("add-checkpoint old size"))?;
         let mut proof = Vec::new();
         for l in lines {
             let h = B64.decode(l).map_err(|_| Error::Malformed("proof hash"))?;
-            proof.push(
-                h.try_into()
-                    .map_err(|_| Error::Malformed("proof hash length"))?,
-            );
+            proof.push(h.try_into().map_err(|_| Error::Malformed("proof hash length"))?);
             if proof.len() > 63 {
                 return Err(Error::Malformed("proof too long"));
             }
         }
-        Ok(AddCheckpoint {
-            old_size,
-            proof,
-            checkpoint: checkpoint.to_string(),
-        })
+        Ok(AddCheckpoint { old_size, proof, checkpoint: checkpoint.to_string() })
     }
 }
 
@@ -526,23 +409,11 @@ mod tests {
 
     fn setup() -> (SigningKey, Vec<SigningKey>, TrustPolicy) {
         let log = SigningKey::from_seed([1; 32]);
-        let ws: Vec<SigningKey> = (0..3)
-            .map(|i| SigningKey::from_seed([10 + i; 32]))
-            .collect();
+        let ws: Vec<SigningKey> = (0..3).map(|i| SigningKey::from_seed([10 + i; 32])).collect();
         let policy = TrustPolicy::new(
             "example.com/log",
             NoteVerifier::new("example.com/log", log.public(), VerifierKind::Ed25519).unwrap(),
-            ws.iter()
-                .enumerate()
-                .map(|(i, w)| {
-                    NoteVerifier::new(
-                        &format!("w{i}.example"),
-                        w.public(),
-                        VerifierKind::Cosignature,
-                    )
-                    .unwrap()
-                })
-                .collect(),
+            ws.iter().enumerate().map(|(i, w)| NoteVerifier::new(&format!("w{i}.example"), w.public(), VerifierKind::Cosignature).unwrap()).collect(),
             2,
             3600,
         )
@@ -553,22 +424,15 @@ mod tests {
     #[test]
     fn quorum_rules() {
         let (log, ws, policy) = setup();
-        let cp = Checkpoint {
-            origin: "example.com/log".into(),
-            size: 7,
-            root: [3; 32],
-        };
+        let cp = Checkpoint { origin: "example.com/log".into(), size: 7, root: [3; 32] };
         let mut n = sign_checkpoint(&cp, "example.com/log", &log).unwrap();
         let now = 10_000;
         assert!(policy.verify(&n.to_string(), now).is_err());
-        n.sigs
-            .push(cosign(&n.text, "w0.example", &ws[0], 9_000).unwrap());
+        n.sigs.push(cosign(&n.text, "w0.example", &ws[0], 9_000).unwrap());
         // The same witness twice still counts once.
-        n.sigs
-            .push(cosign(&n.text, "w0.example", &ws[0], 9_990).unwrap());
+        n.sigs.push(cosign(&n.text, "w0.example", &ws[0], 9_990).unwrap());
         assert!(policy.verify(&n.to_string(), now).is_err());
-        n.sigs
-            .push(cosign(&n.text, "w2.example", &ws[2], 9_500).unwrap());
+        n.sigs.push(cosign(&n.text, "w2.example", &ws[2], 9_500).unwrap());
         let v = policy.verify(&n.to_string(), now).unwrap();
         assert_eq!(v.checkpoint, cp);
         // Quorum 2: the second newest time counts, not the newest.
@@ -577,56 +441,35 @@ mod tests {
         assert!(policy.verify(&n.to_string(), 9_500 + 3601).is_err());
         // Dated in the future: not counted, and doesn't sink the others.
         let mut fut = n.clone();
-        fut.sigs
-            .push(cosign(&fut.text, "w1.example", &ws[1], now + 1000).unwrap());
+        fut.sigs.push(cosign(&fut.text, "w1.example", &ws[1], now + 1000).unwrap());
         let v = policy.verify(&fut.to_string(), now).unwrap();
         assert!(!v.witnesses.iter().any(|w| w == "w1.example"));
         let mut fut2 = sign_checkpoint(&cp, "example.com/log", &log).unwrap();
-        fut2.sigs
-            .push(cosign(&fut2.text, "w0.example", &ws[0], 9_990).unwrap());
-        fut2.sigs
-            .push(cosign(&fut2.text, "w1.example", &ws[1], now + 1000).unwrap());
+        fut2.sigs.push(cosign(&fut2.text, "w0.example", &ws[0], 9_990).unwrap());
+        fut2.sigs.push(cosign(&fut2.text, "w1.example", &ws[1], now + 1000).unwrap());
         assert!(policy.verify(&fut2.to_string(), now).is_err());
         // A witness signing under another witness's name: a known key with a
         // bad signature rejects the whole note.
         let mut forged = sign_checkpoint(&cp, "example.com/log", &log).unwrap();
-        forged
-            .sigs
-            .push(cosign(&forged.text, "w0.example", &ws[0], 9_999).unwrap());
-        forged
-            .sigs
-            .push(cosign(&forged.text, "w1.example", &ws[0], 9_999).unwrap());
+        forged.sigs.push(cosign(&forged.text, "w0.example", &ws[0], 9_999).unwrap());
+        forged.sigs.push(cosign(&forged.text, "w1.example", &ws[0], 9_999).unwrap());
         assert!(policy.verify(&forged.to_string(), now).is_err());
     }
 
     #[test]
     fn tampered_checkpoint_rejected() {
         let (log, ws, policy) = setup();
-        let cp = Checkpoint {
-            origin: "example.com/log".into(),
-            size: 7,
-            root: [3; 32],
-        };
+        let cp = Checkpoint { origin: "example.com/log".into(), size: 7, root: [3; 32] };
         let mut n = sign_checkpoint(&cp, "example.com/log", &log).unwrap();
-        n.sigs
-            .push(cosign(&n.text, "w0.example", &ws[0], 1).unwrap());
-        n.sigs
-            .push(cosign(&n.text, "w1.example", &ws[1], 1).unwrap());
+        n.sigs.push(cosign(&n.text, "w0.example", &ws[0], 1).unwrap());
+        n.sigs.push(cosign(&n.text, "w1.example", &ws[1], 1).unwrap());
         let s = n.to_string().replacen("\n7\n", "\n8\n", 1);
         assert!(policy.verify(&s, 1).is_err());
-        let other = Checkpoint {
-            origin: "evil.com/log".into(),
-            ..cp
-        };
+        let other = Checkpoint { origin: "evil.com/log".into(), ..cp };
         let n2 = sign_checkpoint(&other, "example.com/log", &log).unwrap();
         assert!(policy.verify(&n2.to_string(), 1).is_err());
-        assert!(
-            Checkpoint::parse_body("o\n1\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nextra\n")
-                .is_err()
-        );
-        assert!(
-            Checkpoint::parse_body("o\n1\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n").is_ok()
-        );
+        assert!(Checkpoint::parse_body("o\n1\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nextra\n").is_err());
+        assert!(Checkpoint::parse_body("o\n1\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n").is_ok());
     }
 
     #[test]
@@ -635,11 +478,9 @@ mod tests {
         let w0 = p.witnesses[0].clone();
         let lv = p.log.clone();
         assert!(TrustPolicy::new("o", lv.clone(), vec![w0.clone(), w0.clone()], 1, 60).is_err());
-        let renamed =
-            NoteVerifier::new("other.example", ws[0].public(), VerifierKind::Cosignature).unwrap();
+        let renamed = NoteVerifier::new("other.example", ws[0].public(), VerifierKind::Cosignature).unwrap();
         assert!(TrustPolicy::new("o", lv.clone(), vec![w0.clone(), renamed], 1, 60).is_err());
-        let as_log =
-            NoteVerifier::new("w.example", log.public(), VerifierKind::Cosignature).unwrap();
+        let as_log = NoteVerifier::new("w.example", log.public(), VerifierKind::Cosignature).unwrap();
         assert!(TrustPolicy::new("o", lv.clone(), vec![as_log], 1, 60).is_err());
         assert!(TrustPolicy::new("o", lv, vec![w0], 2, 60).is_err());
     }
@@ -647,22 +488,13 @@ mod tests {
     #[test]
     fn formats_roundtrip() {
         let (log, ws, _) = setup();
-        let cp = Checkpoint {
-            origin: "example.com/log".into(),
-            size: 0,
-            root: [0; 32],
-        };
+        let cp = Checkpoint { origin: "example.com/log".into(), size: 0, root: [0; 32] };
         let mut n = sign_checkpoint(&cp, "example.com/log", &log).unwrap();
-        n.sigs
-            .push(cosign(&n.text, "w0.example", &ws[0], 5).unwrap());
+        n.sigs.push(cosign(&n.text, "w0.example", &ws[0], 5).unwrap());
         assert_eq!(SignedNote::parse(&n.to_string()).unwrap(), n);
         let v = NoteVerifier::new("w0.example", ws[0].public(), VerifierKind::Cosignature).unwrap();
         assert_eq!(NoteVerifier::from_vkey(&v.to_vkey()).unwrap(), v);
-        let req = AddCheckpoint {
-            old_size: 3,
-            proof: vec![[1; 32], [2; 32]],
-            checkpoint: n.to_string(),
-        };
+        let req = AddCheckpoint { old_size: 3, proof: vec![[1; 32], [2; 32]], checkpoint: n.to_string() };
         assert_eq!(AddCheckpoint::parse(&req.to_body()).unwrap(), req);
         assert!(Checkpoint::parse_body("o\n01\nAAAA\n").is_err());
         assert!(Checkpoint::parse_body("o\n-1\nAAAA\n").is_err());

@@ -13,7 +13,7 @@
 //! subtrees collapsed (as in Diem's Jellyfish Merkle tree), so proofs have
 //! about log2(n) hashes.
 
-use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -103,19 +103,12 @@ pub fn verify(root: &Hash, key: &Hash, proof: &MapProof) -> Result<Option<MapVal
                     return Err(Error::Proof("map proof leaf is off the key's path"));
                 }
             }
-            (
-                leaf_node(k2, &value.hash()),
-                if k2 == key { Some(value.clone()) } else { None },
-            )
+            (leaf_node(k2, &value.hash()), if k2 == key { Some(value.clone()) } else { None })
         }
     };
     for i in (0..d).rev() {
         let s = &proof.siblings[i].0;
-        h = if bit(key, i) {
-            inner_node(s, &h)
-        } else {
-            inner_node(&h, s)
-        };
+        h = if bit(key, i) { inner_node(s, &h) } else { inner_node(&h, s) };
     }
     if !crypto::ct_eq(&h, root) {
         return Err(Error::Proof("map proof does not match the root"));
@@ -123,10 +116,76 @@ pub fn verify(root: &Hash, key: &Hash, proof: &MapProof) -> Result<Option<MapVal
     Ok(found)
 }
 
-/// The map itself (server and auditors).
-#[derive(Clone, Debug, Default)]
+/// One node of the persistent tree. Subtrees are shared between versions,
+/// so a clone is O(1) and an update copies only one path.
+#[derive(Debug)]
+enum Node {
+    Empty,
+    Leaf { key: Hash, value: MapValue, hash: Hash },
+    Inner { left: Arc<Node>, right: Arc<Node>, hash: Hash },
+}
+
+impl Node {
+    fn hash(&self) -> Hash {
+        match self {
+            Node::Empty => EMPTY,
+            Node::Leaf { hash, .. } | Node::Inner { hash, .. } => *hash,
+        }
+    }
+
+    fn leaf(key: Hash, value: MapValue) -> Arc<Node> {
+        let hash = leaf_node(&key, &value.hash());
+        Arc::new(Node::Leaf { key, value, hash })
+    }
+
+    fn inner(left: Arc<Node>, right: Arc<Node>) -> Arc<Node> {
+        let hash = inner_node(&left.hash(), &right.hash());
+        Arc::new(Node::Inner { left, right, hash })
+    }
+}
+
+/// Inserts or replaces `key` under `node` at `depth`; returns the new node.
+fn insert(node: &Arc<Node>, depth: usize, key: Hash, value: MapValue) -> Arc<Node> {
+    match &**node {
+        Node::Empty => Node::leaf(key, value),
+        Node::Leaf { key: k2, .. } if *k2 == key => Node::leaf(key, value),
+        Node::Leaf { key: k2, .. } => {
+            // Split: both leaves go down until their bits differ.
+            let (k2, old) = (*k2, node.clone());
+            split(depth, old, k2, Node::leaf(key, value), key)
+        }
+        Node::Inner { left, right, .. } => {
+            if bit(&key, depth) {
+                Node::inner(left.clone(), insert(right, depth + 1, key, value))
+            } else {
+                Node::inner(insert(left, depth + 1, key, value), right.clone())
+            }
+        }
+    }
+}
+
+fn split(depth: usize, a: Arc<Node>, ka: Hash, b: Arc<Node>, kb: Hash) -> Arc<Node> {
+    let empty = Arc::new(Node::Empty);
+    match (bit(&ka, depth), bit(&kb, depth)) {
+        (false, true) => Node::inner(a, b),
+        (true, false) => Node::inner(b, a),
+        (false, false) => Node::inner(split(depth + 1, a, ka, b, kb), empty),
+        (true, true) => Node::inner(empty, split(depth + 1, a, ka, b, kb)),
+    }
+}
+
+/// The map itself (server and auditors). Persistent: `clone` is O(1), and
+/// `root`, `get`, `prove` and `apply` take O(log n) hashes.
+#[derive(Clone, Debug)]
 pub struct Map {
-    entries: BTreeMap<Hash, MapValue>,
+    root: Arc<Node>,
+    len: usize,
+}
+
+impl Default for Map {
+    fn default() -> Self {
+        Map { root: Arc::new(Node::Empty), len: 0 }
+    }
 }
 
 /// Why a log is not a valid Sealstone log. Any of these means the server
@@ -141,19 +200,37 @@ pub enum Misbehavior {
 
 impl Map {
     pub fn get(&self, key: &Hash) -> Option<&MapValue> {
-        self.entries.get(key)
+        let mut n = &self.root;
+        let mut depth = 0;
+        loop {
+            match &**n {
+                Node::Empty => return None,
+                Node::Leaf { key: k, value, .. } => return (k == key).then_some(value),
+                Node::Inner { left, right, .. } => {
+                    n = if bit(key, depth) { right } else { left };
+                    depth += 1;
+                }
+            }
+        }
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.len
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len == 0
+    }
+
+    fn set(&mut self, key: Hash, value: MapValue) {
+        if self.get(&key).is_none() {
+            self.len += 1;
+        }
+        self.root = insert(&self.root, 0, key, value);
     }
 
     /// Applies one log leaf at `index`. MapRoot leaves are checked against
-    /// the map so far.
+    /// the map so far. On error the map is unchanged.
     pub fn apply(&mut self, index: u64, leaf: &LogLeaf) -> Result<(), Misbehavior> {
         match leaf {
             LogLeaf::Identity(rec) => {
@@ -161,25 +238,14 @@ impl Map {
                     return Err(Misbehavior::BadLeaf { index });
                 }
                 let k = user_key(&rec.identity.username);
-                if self.entries.contains_key(&k) {
+                if self.get(&k).is_some() {
                     return Err(Misbehavior::DuplicateUsername { index });
                 }
-                self.entries.insert(
-                    k,
-                    MapValue::User {
-                        record_hash: rec.hash(),
-                        log_index: index,
-                    },
-                );
+                self.set(k, MapValue::User { record_hash: rec.hash(), log_index: index });
             }
-            LogLeaf::Entry {
-                space,
-                seq,
-                entry_hash,
-                epoch,
-            } => {
+            LogLeaf::Entry { space, seq, entry_hash, epoch } => {
                 let k = space_key(space);
-                let next = match self.entries.get(&k) {
+                let next = match self.get(&k) {
                     Some(MapValue::Space { next_seq, .. }) => *next_seq,
                     None => 0,
                     Some(_) => return Err(Misbehavior::BadLeaf { index }),
@@ -187,14 +253,7 @@ impl Map {
                 if *seq != next {
                     return Err(Misbehavior::SpaceForkOrGap { index });
                 }
-                self.entries.insert(
-                    k,
-                    MapValue::Space {
-                        next_seq: next + 1,
-                        head: *entry_hash,
-                        last_epoch: *epoch,
-                    },
-                );
+                self.set(k, MapValue::Space { next_seq: next + 1, head: *entry_hash, last_epoch: *epoch });
             }
             LogLeaf::MapRoot { root, covers } => {
                 if *covers != index || *root != self.root() {
@@ -205,44 +264,39 @@ impl Map {
         Ok(())
     }
 
+    /// Checks a leaf without changing the map.
+    pub fn check(&self, index: u64, leaf: &LogLeaf) -> Result<(), Misbehavior> {
+        self.applied(index, leaf).map(|_| ())
+    }
+
+    /// The map after `leaf`, leaving `self` as it is (commit it once the
+    /// database write has gone through).
+    pub fn applied(&self, index: u64, leaf: &LogLeaf) -> Result<Map, Misbehavior> {
+        let mut m = self.clone();
+        m.apply(index, leaf)?;
+        Ok(m)
+    }
+
     /// The root over all keys.
     pub fn root(&self) -> Hash {
-        let items: Vec<(&Hash, Hash)> = self.entries.iter().map(|(k, v)| (k, v.hash())).collect();
-        subtree(&items, 0)
+        self.root.hash()
     }
 
     pub fn prove(&self, key: &Hash) -> MapProof {
-        let items: Vec<(&Hash, Hash)> = self.entries.iter().map(|(k, v)| (k, v.hash())).collect();
         let mut siblings = Vec::new();
-        let mut set: &[(&Hash, Hash)] = &items;
+        let mut n = &self.root;
         let mut depth = 0;
         loop {
-            match set.len() {
-                0 => {
-                    return MapProof {
-                        siblings,
-                        terminal: Terminal::Empty,
-                    };
-                }
-                1 => {
-                    let k = *set[0].0;
-                    return MapProof {
-                        siblings,
-                        terminal: Terminal::Leaf {
-                            key: k,
-                            value: self.entries[&k].clone(),
-                        },
-                    };
-                }
-                _ => {
-                    let split = set.partition_point(|(k, _)| !bit(k, depth));
-                    let (l, r) = set.split_at(split);
+            match &**n {
+                Node::Empty => return MapProof { siblings, terminal: Terminal::Empty },
+                Node::Leaf { key: k, value, .. } => return MapProof { siblings, terminal: Terminal::Leaf { key: *k, value: value.clone() } },
+                Node::Inner { left, right, .. } => {
                     if bit(key, depth) {
-                        siblings.push(crate::api::HashBytes(subtree(l, depth + 1)));
-                        set = r;
+                        siblings.push(crate::api::HashBytes(left.hash()));
+                        n = right;
                     } else {
-                        siblings.push(crate::api::HashBytes(subtree(r, depth + 1)));
-                        set = l;
+                        siblings.push(crate::api::HashBytes(right.hash()));
+                        n = left;
                     }
                     depth += 1;
                 }
@@ -251,17 +305,16 @@ impl Map {
     }
 }
 
-/// Root of a sorted run of keys that agree on their first `depth` bits.
+/// Root of a sorted run of keys (the plain definition; tests check the
+/// persistent tree against it).
+#[cfg(test)]
 fn subtree(items: &[(&Hash, Hash)], depth: usize) -> Hash {
     match items.len() {
         0 => EMPTY,
         1 => leaf_node(items[0].0, &items[0].1),
         _ => {
             let split = items.partition_point(|(k, _)| !bit(k, depth));
-            inner_node(
-                &subtree(&items[..split], depth + 1),
-                &subtree(&items[split..], depth + 1),
-            )
+            inner_node(&subtree(&items[..split], depth + 1), &subtree(&items[split..], depth + 1))
         }
     }
 }
@@ -278,8 +331,7 @@ impl Auditor {
     /// Adds the next leaf (its encoded bytes, as stored in the log).
     pub fn push(&mut self, leaf_bytes: &[u8]) -> Result<(), Misbehavior> {
         let index = self.leaves.len() as u64;
-        let leaf: LogLeaf =
-            fixed::decode(leaf_bytes).map_err(|_| Misbehavior::BadLeaf { index })?;
+        let leaf: LogLeaf = fixed::decode(leaf_bytes).map_err(|_| Misbehavior::BadLeaf { index })?;
         self.map.apply(index, &leaf)?;
         self.leaves.push(crate::merkle::leaf_hash(leaf_bytes));
         Ok(())
@@ -287,9 +339,7 @@ impl Auditor {
 
     /// True if a checkpoint of this size is allowed: it ends on a MapRoot.
     pub fn may_checkpoint(&self, size: u64, last_leaf: &LogLeaf) -> bool {
-        size > 0
-            && size == self.leaves.len() as u64
-            && matches!(last_leaf, LogLeaf::MapRoot { covers, .. } if *covers == size - 1)
+        size > 0 && size == self.leaves.len() as u64 && matches!(last_leaf, LogLeaf::MapRoot { covers, .. } if *covers == size - 1)
     }
 }
 
@@ -306,16 +356,7 @@ mod tests {
         let mut m = Map::default();
         assert_eq!(m.root(), EMPTY);
         for i in 0..50u8 {
-            m.apply(
-                i as u64,
-                &LogLeaf::Entry {
-                    space: sk(i),
-                    seq: 0,
-                    entry_hash: [i; 32],
-                    epoch: 0,
-                },
-            )
-            .unwrap();
+            m.apply(i as u64, &LogLeaf::Entry { space: sk(i), seq: 0, entry_hash: [i; 32], epoch: 0 }).unwrap();
         }
         let root = m.root();
         for i in 0..60u8 {
@@ -323,24 +364,13 @@ mod tests {
             let p = m.prove(&k);
             let got = verify(&root, &k, &p).unwrap();
             if i < 50 {
-                assert_eq!(
-                    got,
-                    Some(MapValue::Space {
-                        next_seq: 1,
-                        head: [i; 32],
-                        last_epoch: 0
-                    })
-                );
+                assert_eq!(got, Some(MapValue::Space { next_seq: 1, head: [i; 32], last_epoch: 0 }));
             } else {
                 assert_eq!(got, None);
             }
             // A proof for one key does not work for another.
             let other = space_key(&sk(i.wrapping_add(1)));
-            assert!(
-                verify(&root, &other, &p)
-                    .map(|v| v.is_none())
-                    .unwrap_or(true)
-            );
+            assert!(verify(&root, &other, &p).map(|v| v.is_none()).unwrap_or(true));
         }
     }
 
@@ -348,27 +378,14 @@ mod tests {
     fn lies_are_caught() {
         let mut m = Map::default();
         for i in 0..20u8 {
-            m.apply(
-                i as u64,
-                &LogLeaf::Entry {
-                    space: sk(i),
-                    seq: 0,
-                    entry_hash: [i; 32],
-                    epoch: 0,
-                },
-            )
-            .unwrap();
+            m.apply(i as u64, &LogLeaf::Entry { space: sk(i), seq: 0, entry_hash: [i; 32], epoch: 0 }).unwrap();
         }
         let root = m.root();
         let k = space_key(&sk(3));
         let mut p = m.prove(&k);
         // Claiming an older head.
         if let Terminal::Leaf { value, .. } = &mut p.terminal {
-            *value = MapValue::Space {
-                next_seq: 0,
-                head: [9; 32],
-                last_epoch: 0,
-            };
+            *value = MapValue::Space { next_seq: 0, head: [9; 32], last_epoch: 0 };
         }
         assert!(verify(&root, &k, &p).is_err());
         // Claiming the key is absent.
@@ -376,42 +393,38 @@ mod tests {
         p2.terminal = Terminal::Empty;
         assert!(verify(&root, &k, &p2).is_err());
         // Forks and gaps are misbehavior.
-        assert_eq!(
-            m.apply(
-                20,
-                &LogLeaf::Entry {
-                    space: sk(3),
-                    seq: 0,
-                    entry_hash: [1; 32],
-                    epoch: 0
-                }
-            ),
-            Err(Misbehavior::SpaceForkOrGap { index: 20 })
-        );
-        assert_eq!(
-            m.apply(
-                20,
-                &LogLeaf::Entry {
-                    space: sk(3),
-                    seq: 2,
-                    entry_hash: [1; 32],
-                    epoch: 0
-                }
-            ),
-            Err(Misbehavior::SpaceForkOrGap { index: 20 })
-        );
+        assert_eq!(m.apply(20, &LogLeaf::Entry { space: sk(3), seq: 0, entry_hash: [1; 32], epoch: 0 }), Err(Misbehavior::SpaceForkOrGap { index: 20 }));
+        assert_eq!(m.apply(20, &LogLeaf::Entry { space: sk(3), seq: 2, entry_hash: [1; 32], epoch: 0 }), Err(Misbehavior::SpaceForkOrGap { index: 20 }));
         // A wrong MapRoot is misbehavior.
-        assert_eq!(
-            m.apply(
-                20,
-                &LogLeaf::MapRoot {
-                    root: [1; 32],
-                    covers: 20
-                }
-            ),
-            Err(Misbehavior::WrongMapRoot { index: 20 })
-        );
+        assert_eq!(m.apply(20, &LogLeaf::MapRoot { root: [1; 32], covers: 20 }), Err(Misbehavior::WrongMapRoot { index: 20 }));
         assert!(m.apply(20, &LogLeaf::MapRoot { root, covers: 20 }).is_ok());
+    }
+
+    #[test]
+    fn persistent_tree_matches_the_plain_definition() {
+        let mut m = Map::default();
+        let mut plain: std::collections::BTreeMap<Hash, MapValue> = Default::default();
+        for i in 0..300u64 {
+            let s = sk((i % 97) as u8);
+            let next = match plain.get(&space_key(&s)) {
+                Some(MapValue::Space { next_seq, .. }) => *next_seq,
+                _ => 0,
+            };
+            let before = m.clone();
+            m.apply(i, &LogLeaf::Entry { space: s, seq: next, entry_hash: [i as u8; 32], epoch: i }).unwrap();
+            plain.insert(space_key(&s), MapValue::Space { next_seq: next + 1, head: [i as u8; 32], last_epoch: i });
+            let items: Vec<(&Hash, Hash)> = plain.iter().map(|(k, v)| (k, v.hash())).collect();
+            assert_eq!(m.root(), subtree(&items, 0));
+            assert_eq!(m.len(), plain.len());
+            // Old versions are untouched, and check() changes nothing.
+            assert_ne!(before.root(), m.root());
+            let r = m.root();
+            assert!(m.check(i + 1, &LogLeaf::Entry { space: s, seq: 0, entry_hash: [0; 32], epoch: 0 }).is_err() || next == 0);
+            assert_eq!(m.root(), r);
+        }
+        for k in plain.keys() {
+            assert_eq!(verify(&m.root(), k, &m.prove(k)).unwrap().as_ref(), plain.get(k));
+        }
     }
 
     #[test]
@@ -420,18 +433,9 @@ mod tests {
         let (b, _) = crate::identity::Account::create("sara", 2).unwrap();
         let mut m = Map::default();
         m.apply(0, &LogLeaf::Identity(a.record.clone())).unwrap();
-        assert_eq!(
-            m.apply(1, &LogLeaf::Identity(b.record.clone())),
-            Err(Misbehavior::DuplicateUsername { index: 1 })
-        );
+        assert_eq!(m.apply(1, &LogLeaf::Identity(b.record.clone())), Err(Misbehavior::DuplicateUsername { index: 1 }));
         let k = user_key("sara");
         let v = verify(&m.root(), &k, &m.prove(&k)).unwrap().unwrap();
-        assert_eq!(
-            v,
-            MapValue::User {
-                record_hash: a.record.hash(),
-                log_index: 0
-            }
-        );
+        assert_eq!(v, MapValue::User { record_hash: a.record.hash(), log_index: 0 });
     }
 }
