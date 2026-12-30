@@ -12,6 +12,7 @@ use leptos_router::hooks::{use_location, use_navigate};
 #[component]
 pub fn Shell(children: Children) -> impl IntoView {
     let app = use_app();
+    let app_kc = app.clone();
     let i = use_i18n();
     let nav_open = RwSignal::new(false);
     let new_space = RwSignal::new(false);
@@ -111,6 +112,12 @@ pub fn Shell(children: Children) -> impl IntoView {
                 <button class="ghost icon-only menu-button" on:click=move |_| nav_open.set(true) aria-label=move || i.t(K::Menu)>
                     <I icon=Icon::Menu/>
                 </button>
+                <Show when=move || { app_kc.key_changes.get() > 0 }>
+                    <A href="/settings#key-changes" attr:class="banner warn">
+                        <I icon=Icon::Alert/>
+                        <span>{move || i.f(K::KeyChangesBanner, &[&app_kc.key_changes.get().to_string()])}</span>
+                    </A>
+                </Show>
                 {children()}
             </div>
             <NewSpaceDialog open=new_space/>

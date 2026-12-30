@@ -102,6 +102,12 @@ pub fn check_username(u: &str) -> Result<()> {
 }
 
 impl FakeClient {
+    fn check_password_of_me(&self, password: &str) -> Result<()> {
+        let me = self.me()?;
+        let st = self.st.borrow();
+        if st.accounts.get(&me).map(|a| a.password.as_str()) == Some(password) { Ok(()) } else { Err(ClientError::BadCredentials) }
+    }
+
     pub fn new() -> Self {
         Self { latency: 120, ..Default::default() }
     }
@@ -272,10 +278,21 @@ impl DriveClient for FakeClient {
         ])
     }
 
-    async fn remove_device(&self, _id: &str) -> Result<()> {
+    async fn remove_device(&self, _id: &str, password: &str) -> Result<()> {
         self.wait().await;
-        Ok(())
+        self.check_password_of_me(password)
     }
+
+    async fn rotate_keys(&self, password: &str) -> Result<()> {
+        self.wait().await;
+        self.check_password_of_me(password)
+    }
+
+    async fn key_changes(&self) -> Result<Vec<KeyChange>> {
+        Ok(vec![])
+    }
+
+    async fn clear_key_changes(&self) {}
 
     async fn device_requests(&self) -> Result<Vec<DeviceRequest>> {
         self.wait().await;
@@ -291,7 +308,7 @@ impl DriveClient for FakeClient {
         }
     }
 
-    async fn recover(&self, username: &str, code: &str, new_password: &str) -> Result<(Account, String, u8)> {
+    async fn recover(&self, username: &str, code: &str, new_password: &str, _keep_devices: bool) -> Result<(Account, String, u8)> {
         self.wait().await;
         let fresh = {
             let mut st = self.st.borrow_mut();

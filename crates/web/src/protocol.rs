@@ -131,6 +131,10 @@ pub enum ClientError {
     Offline,
     #[error("{0}'s security keys changed")]
     KeyChanged(String),
+    /// The account's keys changed on another device (or by recovery, when
+    /// true): this browser must sign in again.
+    #[error("the account changed on another device")]
+    AccountChanged(bool),
     #[error("your session has ended")]
     SignedOut,
     #[error("an invite code is needed")]
@@ -194,11 +198,19 @@ pub enum Cmd {
     /// On a browser waiting for approval: has another device said yes?
     PollDevice,
     CancelPending,
-    Recover { username: String, code: String, new_password: String },
+    /// `keep_devices`: the other signed-in devices keep working. If the
+    /// recovery is because a device was lost or stolen, they shouldn't.
+    Recover { username: String, code: String, new_password: String, keep_devices: bool },
     /// `forget` also deletes this browser's device keys.
     Logout { forget: bool },
     Devices,
-    RemoveDevice { id: Id },
+    /// Removing a device makes new account keys, so it needs the password.
+    RemoveDevice { id: Id, password: String },
+    /// New account keys, removing nothing.
+    RotateKeys { password: String },
+    /// Contacts whose keys changed since you last looked.
+    KeyChanges,
+    ClearKeyChanges,
     DeviceRequests,
     /// Approves the request whose code matches what the person typed.
     ApproveDevice { id: Id, code: String },
@@ -234,6 +246,15 @@ pub enum Cmd {
     RemoveMember { space: Id, username: String },
 }
 
+/// A contact's keys changed: show both safety numbers so the person can check.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyChange {
+    pub username: String,
+    pub old_safety_number: String,
+    pub new_safety_number: String,
+    pub by_recovery: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Reply {
     Done,
@@ -247,6 +268,7 @@ pub enum Reply {
     Devices(Vec<Device>),
     DeviceRequests(Vec<DeviceRequest>),
     CodeToConfirm(String, u8),
+    KeyChanges(Vec<KeyChange>),
     Sessions(Vec<Session>),
     Person(Person),
     Strength { score: u8, ok: bool },

@@ -929,7 +929,7 @@ fn walk<'a>(entry: JsValue, dirs: Vec<String>, out: &'a mut Vec<Upload>) -> std:
             loop {
                 let Some(batch) = callback(&reader, "readEntries").await else { break };
                 let batch: js_sys::Array = batch.unchecked_into();
-                if batch.length() == 0 {
+                if batch.length() == 0 || out.len() > MAX_BATCH {
                     break;
                 }
                 for e in batch.iter() {

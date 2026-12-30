@@ -21,6 +21,9 @@ pub use crate::protocol::*;
 pub enum Alarm {
     History,
     Identity,
+    /// The account's keys changed elsewhere; sign in again. True when the
+    /// recovery code was used.
+    AccountChanged(bool),
 }
 
 thread_local! {
@@ -53,6 +56,7 @@ pub(crate) fn raise(e: &ClientError) {
     let kind = match e {
         ClientError::TrustConflict => Alarm::History,
         ClientError::Impersonation => Alarm::Identity,
+        ClientError::AccountChanged(by_recovery) => Alarm::AccountChanged(*by_recovery),
         _ => return,
     };
     if let Some(f) = ALARM.with(|a| a.borrow().clone()) {
@@ -76,11 +80,16 @@ pub trait DriveClient {
     async fn cancel_pending(&self);
     /// Opens the account with the recovery code and sets a new password.
     /// Returns a new recovery code (the old one stops working) to confirm.
-    async fn recover(&self, username: &str, code: &str, new_password: &str) -> Result<(Account, String, u8)>;
+    async fn recover(&self, username: &str, code: &str, new_password: &str, keep_devices: bool) -> Result<(Account, String, u8)>;
     /// `forget` also deletes this browser's keys, so it must be approved again.
     async fn sign_out(&self, forget: bool);
     async fn devices(&self) -> Result<Vec<Device>>;
-    async fn remove_device(&self, id: &str) -> Result<()>;
+    /// Makes new account keys without that device; needs the password.
+    async fn remove_device(&self, id: &str, password: &str) -> Result<()>;
+    /// New account keys ("my keys may have leaked"); needs the password.
+    async fn rotate_keys(&self, password: &str) -> Result<()>;
+    async fn key_changes(&self) -> Result<Vec<KeyChange>>;
+    async fn clear_key_changes(&self);
     async fn device_requests(&self) -> Result<Vec<DeviceRequest>>;
     async fn approve_device(&self, id: &str, code: &str) -> Result<()>;
     async fn sessions(&self) -> Result<Vec<Session>>;

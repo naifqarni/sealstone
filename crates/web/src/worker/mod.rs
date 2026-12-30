@@ -70,11 +70,14 @@ pub(crate) struct State {
     shown_code: Option<(RecoveryCode, u8)>,
     /// Spaces whose history failed a check, with the reason.
     broken: BTreeMap<[u8; 32], String>,
+    /// The server said the log grew: fetch a new checkpoint before the next
+    /// command instead of reusing the cached one.
+    pub(crate) stale_log: bool,
 }
 
 thread_local! {
     pub(crate) static STATE: RefCell<State> =
-        const { RefCell::new(State { session: None, pending: None, shown_code: None, broken: BTreeMap::new() }) };
+        const { RefCell::new(State { session: None, pending: None, shown_code: None, broken: BTreeMap::new(), stale_log: false }) };
 }
 
 /// One command at a time: the core's session is not shared across awaits.
@@ -161,6 +164,7 @@ fn map_err(e: core::ClientError) -> p::ClientError {
         C::WrongPassword => p::ClientError::BadCredentials,
         C::NotAllowed { code, message } => p::ClientError::Refused { code: code.into(), message: message.into() },
         C::NotFound => p::ClientError::Other("not found".into()),
+        C::AccountChanged { by_recovery } => p::ClientError::AccountChanged(by_recovery),
     }
 }
 
@@ -254,13 +258,28 @@ fn put(s: Session) {
 
 async fn with_session<R>(f: impl AsyncFnOnce(&mut Session) -> Result<R, p::ClientError>) -> Result<R, p::ClientError> {
     let mut s = take()?;
-    let r = f(&mut s).await;
+    let r = async {
+        if STATE.with(|st| std::mem::take(&mut st.borrow_mut().stale_log)) {
+            s.refresh_log(&Fetch::new()).await.map_err(map_err)?;
+        }
+        f(&mut s).await
+    }
+    .await;
     let r = match r {
         Err(p::ClientError::KeyChanged(u)) if u == s.username() => Err(p::ClientError::Impersonation),
         r => r,
     };
-    if matches!(r, Err(p::ClientError::Impersonation | p::ClientError::TrustConflict | p::ClientError::SignedOut)) {
+    if matches!(r, Err(p::ClientError::Impersonation | p::ClientError::TrustConflict | p::ClientError::SignedOut | p::ClientError::AccountChanged(_))) {
         live::stop();
+    }
+    if matches!(r, Err(p::ClientError::AccountChanged(_))) {
+        // The account moved on without this session: keep what was proven
+        // (so the new keys can't be rolled back), end the session, and make
+        // the person sign in again.
+        let _ = store::put(&format!("trust/{}", s.username()), &s.export_trust().encode()).await;
+        let _ = store::delete("reload").await;
+        let _ = s.logout(&Fetch::new()).await;
+        return r;
     }
     if matches!(r, Err(p::ClientError::Impersonation | p::ClientError::TrustConflict)) {
         // Stop here: no more requests with this session.
@@ -306,12 +325,21 @@ async fn opened(mut s: Session, fresh_device: bool) -> Result<p::Account, p::Cli
             s.import_trust(&state).map_err(|_| p::ClientError::TrustConflict)?;
         }
     }
+    // A checkpoint fetched in the last 5 s is reused: one folder upload
+    // would otherwise fetch and check the log for every request. Live
+    // notices mark it stale sooner (live.rs).
+    s.set_checkpoint_reuse(5);
     // Check the log, and that the server still shows this account's own
     // keys, before any file is shown (SEAL-29).
     match s.sync_all(&Fetch::new()).await {
         Ok(_) => {}
         Err(core::ClientError::KeyChanged { username }) if username == user => return Err(p::ClientError::Impersonation),
         Err(core::ClientError::Network(_)) => return Err(p::ClientError::Offline),
+        Err(core::ClientError::AccountChanged { by_recovery }) => {
+            let _ = store::put(&format!("trust/{user}"), &s.export_trust().encode()).await;
+            let _ = s.logout(&Fetch::new()).await;
+            return Err(p::ClientError::AccountChanged(by_recovery));
+        }
         // A single space that fails its check is shown as such in the drive.
         Err(core::ClientError::Check(_)) => {}
         Err(e) => return Err(map_err(e)),
@@ -449,9 +477,9 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
             let _ = t.post("/logout", Vec::new()).await;
             Ok(Reply::Done)
         }
-        Cmd::Recover { username, code, new_password } => {
+        Cmd::Recover { username, code, new_password, keep_devices } => {
             let username = username.trim().to_lowercase();
-            let r = Session::recover(t, config()?, &username, &code, &new_password, &device_label()).await.map_err(|e| match e {
+            let r = Session::recover(t, config()?, &username, &code, &new_password, &device_label(), keep_devices).await.map_err(|e| match e {
                 core::ClientError::WrongPassword | core::ClientError::NotFound => p::ClientError::BadCode,
                 e => map_err(e),
             })?;
@@ -467,8 +495,10 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
                 let user = s.username().to_string();
                 let _ = store::put(&format!("trust/{user}"), &s.export_trust().encode()).await;
                 if forget {
-                    let id = *s.device_id();
-                    let _ = s.remove_device(t, &id).await;
+                    // The device's sealed keys are deleted here, so this
+                    // browser can't open the account again. Taking it off the
+                    // logged device list needs new account keys, which another
+                    // device does with the password (Settings, Devices).
                     let _ = store::delete(&format!("device/{user}")).await;
                     let _ = store::delete(&format!("trust/{user}")).await;
                 }
@@ -492,12 +522,36 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
             ))
         })
         .await,
-        Cmd::RemoveDevice { id } => with_session(async |s| {
+        Cmd::RemoveDevice { id, password } => with_session(async |s| {
             let id = id16(&id)?;
             if &id == s.device_id() {
                 return Err(p::ClientError::NotAllowed);
             }
-            s.remove_device(t, &id).await.map_err(map_err)?;
+            s.remove_devices(t, &password, &[id]).await.map_err(map_err)?;
+            Ok(Reply::Done)
+        })
+        .await,
+        Cmd::RotateKeys { password } => with_session(async |s| {
+            s.rotate_keys(t, &password, &[]).await.map_err(map_err)?;
+            Ok(Reply::Done)
+        })
+        .await,
+        Cmd::KeyChanges => with_session(async |s| {
+            Ok(Reply::KeyChanges(
+                s.key_changes()
+                    .iter()
+                    .map(|k| p::KeyChange {
+                        username: k.username.clone(),
+                        old_safety_number: k.old_safety_number.clone(),
+                        new_safety_number: k.new_safety_number.clone(),
+                        by_recovery: k.by_recovery,
+                    })
+                    .collect(),
+            ))
+        })
+        .await,
+        Cmd::ClearKeyChanges => with_session(async |s| {
+            s.clear_key_changes();
             Ok(Reply::Done)
         })
         .await,
@@ -537,13 +591,13 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
         })
         .await,
         Cmd::NewRecoveryCode { password } => with_session(async |s| {
-            let c = s.change_password(t, &password, &password, true).await.map_err(map_err)?;
-            let (code, group) = keep_code(c.ok_or(p::ClientError::Other("no code".into()))?);
+            let c = s.new_recovery_code(t, &password).await.map_err(map_err)?;
+            let (code, group) = keep_code(c);
             Ok(Reply::CodeToConfirm(code, group))
         })
         .await,
         Cmd::ChangePassword { old, new } => with_session(async |s| {
-            s.change_password(t, &old, &new, false).await.map_err(map_err)?;
+            s.change_password(t, &old, &new).await.map_err(map_err)?;
             Ok(Reply::Done)
         })
         .await,
