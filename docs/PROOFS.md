@@ -1,0 +1,75 @@
+# What is proven, what is tested, what needs experts
+
+This file is the honest account. "Proven" means a machine checked it for
+every possible input; "tested" means we ran examples.
+
+## Machine-checked (Verus)
+
+`crates/policy` is the rulebook every device runs on every space entry.
+Verus proves, for **every** state and **every** entry, that `apply` and
+`genesis` meet their `ensures` clauses (run `scripts/verify-proofs.sh`;
+current result: 39 verified, 0 errors):
+
+1. **Well-formedness is kept**: member ids stay unique and at least one
+   owner always exists. Nobody can lock everyone out by demoting or removing
+   the last owner.
+2. **Only members act**, and entries are numbered one after another.
+3. **Only owners change who is in a space, their roles, or its keys.**
+4. **Removal is clean**: the removed member is not the person removing them
+   (so the remover can't keep the new key while leaving), is gone afterwards,
+   every other member stays, the epoch goes up by exactly one, and the new
+   key is wrapped to **exactly** the remaining members: none left out, nobody
+   extra, nobody twice.
+5. **Key rotation** (Rekey) also goes to exactly the current members.
+6. **Adding a member** wraps the current keys to that member alone.
+7. **Viewers never write**: content needs owner or editor; space settings
+   need owner; both must use the current epoch.
+8. **Epochs never go back**, and change only through Remove or Rekey.
+9. Replaying a whole log yields a well-formed state.
+
+The script also runs **mutation checks**: it plants four realistic bugs
+(allow self-removal, skip the recipient check, let viewers write, allow
+demoting the last owner) and requires Verus to reject each one, which shows
+the specification really constrains the code.
+
+Trusted for this result: Verus itself, Z3 4.16.0, and Rust compiling the
+erased code faithfully. Verus was built from its main branch (snapshot of
+2026-12-30); normal builds use `vstd` 0.0.0-2026-12-27 from crates.io, which
+contributes no runtime code beyond the prelude.
+
+What the proofs do *not* cover: the glue in `crates/core/src/space.rs` that
+turns decrypted entries into policy steps (tested, see below), and the
+"skip a rejected entry" step, which only advances the sequence number.
+
+## Verified by others (we rely on it)
+
+All cryptography comes from Cryspen's **libcrux**, whose implementations
+are formally verified (HACL* in F*, and hax): Ed25519, X-Wing / ML-KEM-768,
+X25519, XChaCha20-Poly1305, SHA-256, HKDF. OPAQUE comes from `opaque-ke`
+(audited by NCC Group), built on `curve25519-dalek` and `argon2`.
+
+## Tested, not proven
+
+* RFC 9162 Merkle proofs: generation and verification, checked against the
+  Certificate Transparency test vectors, every tree up to 40 leaves, and
+  tampering cases.
+* C2SP signed notes, checkpoints, cosignatures, witness request bodies:
+  round trips, forged and duplicated witness signatures, wrong origins.
+* Space logs: dropped, reordered, replayed and altered entries; forged
+  authors; outsiders, viewers and removed members writing; bad removals;
+  folder rules (no cycles, unique names, trash and purge).
+* File encryption: chunk reordering, truncation, swapped blobs, early end.
+* OPAQUE sign-up and sign-in, wrong passwords.
+
+Candidates for proofs next: Merkle verification soundness (relative to a
+collision-resistant hash), the folder-tree rules (no cycles), and chunk
+framing.
+
+## Needs outside experts
+
+* A cryptographic design review of the whole protocol (key wrapping,
+  commitments, recovery, sessions), by a firm that does this for a living.
+* Penetration testing of the server and web app.
+* Formal analysis of the protocol as a whole (for example with Tamarin or
+  ProVerif); the proofs above cover rules, not the protocol.
+* Review of the web-delivery gap (the server serves the app's code).
