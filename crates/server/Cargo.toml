@@ -1,0 +1,42 @@
+[package]
+name = "sealstone-server"
+description = "Sealstone server: stores and orders encrypted data it cannot read"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "sealstone-server"
+path = "src/main.rs"
+
+[dependencies]
+sealstone-core.workspace = true
+serde.workspace = true
+postcard.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+base64.workspace = true
+hex.workspace = true
+axum = { version = "0.8", features = ["macros", "ws"] }
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+futures-util = "0.3"
+tower = { version = "0.5", features = ["limit", "timeout", "util"] }
+tower-http = { version = "0.6", features = ["trace", "limit", "set-header", "fs", "timeout", "catch-panic", "request-id", "sensitive-headers"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "macros", "migrate", "time", "uuid"] }
+object_store = { version = "0.12", features = ["aws"] }
+bytes = "1"
+opaque-ke = { version = "4.0.1", features = ["argon2", "ristretto255"] }
+rand_core_06 = { package = "rand_core", version = "0.6", features = ["getrandom"] }
+sha2 = "0.10"
+governor = "0.10"
+clap = { version = "4", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+time = "0.3"
+uuid = { version = "1", features = ["v4"] }
+ipnet = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+subtle = "2"
+anyhow = "1"
+dashmap = "6"

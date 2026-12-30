@@ -1,0 +1,180 @@
+//! Limits against abuse: per-address and per-account request rates, and
+//! stricter ones for password attempts. In-memory per server process
+//! (token buckets via `governor`); run one process per host or put a shared
+//! limiter in the proxy if you scale out.
+
+use std::net::{IpAddr, SocketAddr};
+use std::num::NonZeroU32;
+use std::sync::Arc;
+
+use axum::extract::{ConnectInfo, FromRequestParts};
+use axum::http::request::Parts;
+use governor::clock::{Clock, DefaultClock};
+use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
+use ipnet::IpNet;
+
+use crate::error::ApiError;
+
+pub struct Limiters {
+    /// Every request, by client address.
+    pub per_ip: DefaultKeyedRateLimiter<IpAddr>,
+    /// Sign-up, sign-in and recovery starts, by client address.
+    pub auth_per_ip: DefaultKeyedRateLimiter<IpAddr>,
+    /// Sign-in and recovery attempts, by username (slows guessing one account from many addresses).
+    pub auth_per_user: DefaultKeyedRateLimiter<String>,
+    /// Writes (entries, blobs), by account.
+    pub writes_per_account: DefaultKeyedRateLimiter<i64>,
+    trusted_proxies: Vec<IpNet>,
+}
+
+fn q(per_minute: u32, burst: u32) -> Quota {
+    Quota::per_minute(NonZeroU32::new(per_minute).unwrap()).allow_burst(NonZeroU32::new(burst).unwrap())
+}
+
+impl Limiters {
+    pub fn new(trusted_proxies: Vec<IpNet>) -> Self {
+        Limiters {
+            per_ip: RateLimiter::keyed(q(1200, 300)),
+            auth_per_ip: RateLimiter::keyed(q(20, 10)),
+            auth_per_user: RateLimiter::keyed(q(6, 6)),
+            writes_per_account: RateLimiter::keyed(q(3000, 600)),
+            trusted_proxies,
+        }
+    }
+
+    /// Drops idle buckets; call periodically so memory stays bounded.
+    pub fn shrink(&self) {
+        self.per_ip.retain_recent();
+        self.auth_per_ip.retain_recent();
+        self.auth_per_user.retain_recent();
+        self.writes_per_account.retain_recent();
+        self.per_ip.shrink_to_fit();
+        self.auth_per_ip.shrink_to_fit();
+        self.auth_per_user.shrink_to_fit();
+        self.writes_per_account.shrink_to_fit();
+    }
+
+    /// The client's address: the TCP peer, or, if the peer is a trusted proxy,
+    /// the right-most X-Forwarded-For address that isn't a trusted proxy.
+    pub fn client_ip(&self, peer: IpAddr, forwarded_for: Option<&str>) -> IpAddr {
+        if !self.is_trusted(peer) {
+            return peer;
+        }
+        let Some(xff) = forwarded_for else { return peer };
+        let mut last = peer;
+        for part in xff.rsplit(',') {
+            match part.trim().parse::<IpAddr>() {
+                Ok(ip) => {
+                    last = ip;
+                    if !self.is_trusted(ip) {
+                        return ip;
+                    }
+                }
+                Err(_) => return last,
+            }
+        }
+        last
+    }
+
+    fn is_trusted(&self, ip: IpAddr) -> bool {
+        let ip = canonical(ip);
+        self.trusted_proxies.iter().any(|n| n.contains(&ip))
+    }
+}
+
+fn canonical(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    }
+}
+
+/// Buckets IPv6 clients by /64, since one host usually owns a whole /64.
+pub fn rate_key(ip: IpAddr) -> IpAddr {
+    match canonical(ip) {
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+        }
+        v4 => v4,
+    }
+}
+
+pub fn check<K: Clone + std::hash::Hash + Eq>(l: &DefaultKeyedRateLimiter<K>, key: &K) -> Result<(), ApiError> {
+    l.check_key(key).map_err(|not_until| {
+        let wait = not_until.wait_time_from(DefaultClock::default().now());
+        ApiError::RateLimited { retry_after_secs: wait.as_secs() + 1 }
+    })
+}
+
+/// Extractor for the client's address, already resolved through trusted proxies.
+#[derive(Clone, Copy, Debug)]
+pub struct ClientIp(pub IpAddr);
+
+impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        parts
+            .extensions
+            .get::<ClientIp>()
+            .copied()
+            .ok_or(ApiError::Internal(anyhow::anyhow!("client address missing")))
+    }
+}
+
+/// Middleware: resolve the client address, then apply the per-address limit.
+pub async fn per_ip_layer(
+    axum::extract::State(lim): axum::extract::State<Arc<Limiters>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let xff = req.headers().get("x-forwarded-for").and_then(|v| v.to_str().ok());
+    let ip = lim.client_ip(peer.ip(), xff);
+    if let Err(e) = check(&lim.per_ip, &rate_key(ip)) {
+        return e.into_response();
+    }
+    req.extensions_mut().insert(ClientIp(ip));
+    next.run(req).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn untrusted_peer_ignores_forwarded_for() {
+        let l = Limiters::new(vec![]);
+        let peer: IpAddr = "203.0.113.9".parse().unwrap();
+        assert_eq!(l.client_ip(peer, Some("1.2.3.4")), peer);
+    }
+
+    #[test]
+    fn trusted_proxy_uses_rightmost_untrusted() {
+        let l = Limiters::new(vec!["10.0.0.0/8".parse().unwrap()]);
+        let peer: IpAddr = "10.0.0.2".parse().unwrap();
+        // Client-supplied spoof on the left must be ignored.
+        assert_eq!(l.client_ip(peer, Some("6.6.6.6, 198.51.100.7, 10.0.0.3")), "198.51.100.7".parse::<IpAddr>().unwrap());
+        assert_eq!(l.client_ip(peer, None), peer);
+        assert_eq!(l.client_ip(peer, Some("garbage")), peer);
+    }
+
+    #[test]
+    fn ipv6_buckets_by_64() {
+        let a = rate_key("2001:db8:1:2:aaaa::1".parse().unwrap());
+        let b = rate_key("2001:db8:1:2:bbbb::2".parse().unwrap());
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn auth_limit_trips() {
+        let l = Limiters::new(vec![]);
+        let k = "alice".to_string();
+        for _ in 0..6 {
+            check(&l.auth_per_user, &k).unwrap();
+        }
+        assert!(matches!(check(&l.auth_per_user, &k), Err(ApiError::RateLimited { .. })));
+    }
+}

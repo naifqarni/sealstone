@@ -1,0 +1,69 @@
+//! Sealstone server library: the binary in `main.rs` is a thin wrapper, and
+//! integration tests drive the router directly.
+
+pub mod acl;
+pub mod app;
+pub mod auth;
+pub mod blobs;
+pub mod body;
+pub mod checkpoints;
+pub mod config;
+pub mod error;
+pub mod events;
+pub mod keys;
+pub mod limits;
+pub mod log;
+pub mod session;
+pub mod spaces;
+pub mod state;
+pub mod storage;
+pub mod tlog;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use sqlx::postgres::PgPoolOptions;
+
+pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
+/// Builds the shared state: connects to Postgres, runs migrations, loads keys.
+pub async fn build_state(cfg: config::Config) -> anyhow::Result<state::AppState> {
+    cfg.validate()?;
+    let db = PgPoolOptions::new()
+        .max_connections(32)
+        .acquire_timeout(Duration::from_secs(10))
+        .connect(&cfg.database_url)
+        .await?;
+    MIGRATOR.run(&db).await?;
+    let keys = keys::ServerKeys::load_or_create(&cfg.key_dir, &cfg.log_origin)?;
+    let blobs = storage::BlobStore::from_config(&cfg.storage)?;
+    let limits = Arc::new(limits::Limiters::new(cfg.trusted_proxy_nets()?));
+    let (events, _) = tokio::sync::broadcast::channel(4096);
+    Ok(state::AppState(Arc::new(state::Inner {
+        cfg,
+        db,
+        keys,
+        blobs,
+        limits,
+        events,
+        log_grew: tokio::sync::Notify::new(),
+        streams: dashmap::DashMap::new(),
+    })))
+}
+
+/// Starts the background tasks: event fan-out, checkpoint signing and witnessing, sweeping.
+pub fn spawn_background(state: &state::AppState) {
+    tokio::spawn(events::listen(state.clone()));
+    tokio::spawn(checkpoints::run(state.clone()));
+    let st = state.clone();
+    tokio::spawn(async move {
+        let mut t = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            t.tick().await;
+            st.limits.shrink();
+            if let Err(e) = session::sweep(&st).await {
+                tracing::warn!(error = %e, "session sweep failed");
+            }
+        }
+    });
+}

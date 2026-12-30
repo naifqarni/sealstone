@@ -1,0 +1,212 @@
+//! Sessions: a random 256-bit token in an HttpOnly, Secure, SameSite=Strict
+//! `__Host-` cookie. The database keeps only its SHA-256, so a database leak
+//! does not hand out live sessions. Sessions end after an idle period and
+//! after a fixed maximum, whichever comes first (OWASP Session Management).
+
+use axum::extract::FromRequestParts;
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use sealstone_core::crypto;
+use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::error::ApiError;
+use crate::state::AppState;
+
+pub const COOKIE_SECURE: &str = "__Host-sealstone";
+/// Name used only with SEALSTONE_INSECURE_DEV (browsers refuse `__Host-` without Secure).
+pub const COOKIE_DEV: &str = "sealstone_dev";
+
+/// Header every state-changing request must carry. Browsers can't add a
+/// custom header cross-origin without a CORS preflight, which we never
+/// answer, so this blocks CSRF even if SameSite were bypassed.
+pub const CSRF_HEADER: &str = "x-sealstone";
+
+/// Don't write last_seen_at more often than this.
+const TOUCH_EVERY_SECS: i64 = 60;
+
+pub fn token_hash(token: &[u8]) -> [u8; 32] {
+    Sha256::digest(token).into()
+}
+
+pub fn cookie_name(state: &AppState) -> &'static str {
+    if state.cfg.secure_cookies() { COOKIE_SECURE } else { COOKIE_DEV }
+}
+
+pub struct NewSession {
+    pub id: Uuid,
+    pub token: [u8; 32],
+    pub unlock_secret: [u8; 32],
+}
+
+/// Creates a session row. Caller sets the cookie with [`set_cookie`].
+pub async fn create(
+    state: &AppState,
+    tx: &mut sqlx::PgConnection,
+    account_id: i64,
+    user_agent: &str,
+    ip: &str,
+) -> Result<NewSession, ApiError> {
+    let token = crypto::random::<32>();
+    let unlock_secret = crypto::random::<32>();
+    let id = Uuid::new_v4();
+    let expires = OffsetDateTime::now_utc() + state.cfg.session_max();
+    let ua: String = user_agent.chars().filter(|c| !c.is_control()).take(200).collect();
+    sqlx::query(
+        "INSERT INTO sessions (id, token_hash, account_id, unlock_secret, expires_at, user_agent, ip) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+    )
+    .bind(id)
+    .bind(&token_hash(&token)[..])
+    .bind(account_id)
+    .bind(&unlock_secret[..])
+    .bind(expires)
+    .bind(ua)
+    .bind(ip)
+    .execute(&mut *tx)
+    .await?;
+    // Keep at most N sessions per account: drop the oldest.
+    sqlx::query(
+        "DELETE FROM sessions WHERE account_id = $1 AND id NOT IN (SELECT id FROM sessions WHERE account_id = $1 ORDER BY created_at DESC LIMIT $2)",
+    )
+    .bind(account_id)
+    .bind(crate::config::limits::MAX_SESSIONS_PER_ACCOUNT)
+    .execute(&mut *tx)
+    .await?;
+    Ok(NewSession { id, token, unlock_secret })
+}
+
+pub fn set_cookie(state: &AppState, token: &[u8; 32]) -> HeaderValue {
+    let max_age = state.cfg.session_max().as_secs();
+    let secure = if state.cfg.secure_cookies() { "; Secure" } else { "" };
+    let v = format!(
+        "{}={}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}",
+        cookie_name(state),
+        hex::encode(token)
+    );
+    HeaderValue::from_str(&v).expect("cookie is ASCII")
+}
+
+pub fn clear_cookie(state: &AppState) -> HeaderValue {
+    let secure = if state.cfg.secure_cookies() { "; Secure" } else { "" };
+    HeaderValue::from_str(&format!("{}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{secure}", cookie_name(state)))
+        .expect("cookie is ASCII")
+}
+
+fn read_cookie(headers: &HeaderMap, name: &str) -> Option<[u8; 32]> {
+    for v in headers.get_all(header::COOKIE) {
+        let Ok(s) = v.to_str() else { continue };
+        for part in s.split(';') {
+            let part = part.trim();
+            if let Some(val) = part.strip_prefix(name).and_then(|r| r.strip_prefix('=')) {
+                let mut out = [0u8; 32];
+                if val.len() == 64 && hex::decode_to_slice(val, &mut out).is_ok() {
+                    return Some(out);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// A signed-in account. Using this extractor is what makes a route need a session.
+#[derive(Clone, Debug)]
+pub struct Session {
+    pub id: Uuid,
+    pub account_id: i64,
+    pub username: String,
+    pub sign_pk: [u8; 32],
+}
+
+impl FromRequestParts<AppState> for Session {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        if let Some(s) = parts.extensions.get::<Session>() {
+            return Ok(s.clone());
+        }
+        let token = read_cookie(&parts.headers, cookie_name(state)).ok_or(ApiError::Unauthorized)?;
+        let idle = state.cfg.session_idle().as_secs() as i64;
+        let row: Option<(Uuid, i64, String, Vec<u8>, i64)> = sqlx::query_as(
+            "SELECT s.id, s.account_id, a.username, a.sign_pk,
+                    EXTRACT(EPOCH FROM (now() - s.last_seen_at))::BIGINT
+               FROM sessions s JOIN accounts a ON a.id = s.account_id
+              WHERE s.token_hash = $1 AND s.expires_at > now()
+                AND s.last_seen_at > now() - make_interval(secs => $2)
+                AND NOT a.disabled",
+        )
+        .bind(&token_hash(&token)[..])
+        .bind(idle as f64)
+        .fetch_optional(&state.db)
+        .await?;
+        let Some((id, account_id, username, sign_pk, since)) = row else {
+            return Err(ApiError::Unauthorized);
+        };
+        if since >= TOUCH_EVERY_SECS {
+            sqlx::query("UPDATE sessions SET last_seen_at = now() WHERE id = $1").bind(id).execute(&state.db).await?;
+        }
+        let sign_pk: [u8; 32] = sign_pk.try_into().map_err(|_| ApiError::Internal(anyhow::anyhow!("bad sign_pk")))?;
+        let s = Session { id, account_id, username, sign_pk };
+        parts.extensions.insert(s.clone());
+        Ok(s)
+    }
+}
+
+/// Middleware for every /api request: state-changing methods need the CSRF
+/// header and, when the browser says where it came from, our own origin.
+pub async fn csrf_layer(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let safe = matches!(*req.method(), Method::GET | Method::HEAD);
+    if !safe {
+        let h = req.headers();
+        let has_header = h.get(CSRF_HEADER).is_some_and(|v| v.as_bytes() == b"1");
+        let origin_ok = match h.get(header::ORIGIN) {
+            None => true,
+            Some(o) => o.as_bytes() == state.cfg.public_origin.as_bytes(),
+        };
+        let site_ok = match h.get("sec-fetch-site") {
+            None => true,
+            Some(v) => v.as_bytes() == b"same-origin" || v.as_bytes() == b"none",
+        };
+        if !(has_header && origin_ok && site_ok) {
+            return (StatusCode::FORBIDDEN, "cross-site request refused").into_response();
+        }
+    }
+    next.run(req).await
+}
+
+/// Removes expired sessions and stale login attempts; run periodically.
+pub async fn sweep(state: &AppState) -> anyhow::Result<()> {
+    let idle = state.cfg.session_idle().as_secs() as f64;
+    sqlx::query("DELETE FROM sessions WHERE expires_at <= now() OR last_seen_at <= now() - make_interval(secs => $1)")
+        .bind(idle)
+        .execute(&state.db)
+        .await?;
+    sqlx::query("DELETE FROM login_attempts WHERE expires_at <= now()").execute(&state.db).await?;
+    sqlx::query("DELETE FROM pending_registrations WHERE expires_at <= now()").execute(&state.db).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cookie_parsing() {
+        let mut h = HeaderMap::new();
+        let tok = [7u8; 32];
+        h.insert(header::COOKIE, HeaderValue::from_str(&format!("a=b; {COOKIE_SECURE}={}; c=d", hex::encode(tok))).unwrap());
+        assert_eq!(read_cookie(&h, COOKIE_SECURE), Some(tok));
+        // Prefix confusion: a cookie whose name merely starts with ours is ignored.
+        let mut h2 = HeaderMap::new();
+        h2.insert(header::COOKIE, HeaderValue::from_str(&format!("{COOKIE_SECURE}x={}", hex::encode(tok))).unwrap());
+        assert_eq!(read_cookie(&h2, COOKIE_SECURE), None);
+        let mut h3 = HeaderMap::new();
+        h3.insert(header::COOKIE, HeaderValue::from_static("__Host-sealstone=zz"));
+        assert_eq!(read_cookie(&h3, COOKIE_SECURE), None);
+    }
+}
