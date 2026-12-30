@@ -1,0 +1,157 @@
+theory SealstoneIdentityMap
+begin
+
+/*
+  Part 2 of the account model: the identity versions in the verifiable map
+  (DESIGN.md sections 5 and 8; crates/core/src/identity.rs check_successor,
+  map.rs).
+
+  The verifiable map, checked by an honest auditing witness quorum, is
+  abstracted as: a set of logged versions per username, where the first
+  version of a name wins and every version has at most one successor
+  (restrictions First and One_successor). A successor is logged only if
+  check_successor holds:
+  * Authority::Account: signed by the previous account key, recovery keys
+    unchanged;
+  * Authority::Recovery: signed by the previous recovery key, with new
+    recovery keys.
+  Anyone, the server included, may submit versions.
+
+  Keys: ask(~x) is an account key, rs(~c, U) the signing key of recovery
+  code ~c (both private constructors). From account_keys.spthy we know that
+  account keys and codes reach the attacker only through a compromised
+  device or code; here that is modelled directly by Reveal_keys and
+  Reveal_code. Split views are out of scope here (witnesses.spthy).
+
+  body = <U, version, prev, pk(account key), pk(recovery signing key)>
+  (device lists, X-Wing keys and timestamps don't change these rules.)
+
+  Bounded: an account has at most three versions here ('v0' to 'v2', the
+  numbers in PublicIdentity.version). That covers every two-step story:
+  rotate then recover, a thief's change then the owner's recovery, two
+  recoveries, and so on. Longer histories repeat the same steps; proving
+  them needs an inductive proof the prover didn't finish in time.
+*/
+
+builtins: signing, hashing
+
+functions: ask/1 [private], rs/2 [private]
+
+// ------------------------------------------------------------------ map
+// A version is logged on top of a logged previous version. The previous
+// version comes in as a message and restriction Previous_was_logged says it
+// was logged before; that is the same as reading it from the map, but lets
+// the prover reason about one step at a time instead of unfolding the
+// whole chain of versions.
+rule Versions:
+  [ ] --[ Once('versions') ]-> [ !Next('v0', 'v1'), !Next('v1', 'v2') ]
+
+rule Map_genesis:
+  let body = <U, 'v0', 'genesis', pk(x), rspk>
+  in
+  [ In(<body, sign(<'id', body>, x)>) ]
+--[ First(U), Logged(U, body), LoggedKey(U, pk(x)), LoggedRec(U, rspk), Genesis(U, body) ]->
+  [ ]
+
+rule Map_next_account:
+  let body0 = <U, t0, p, pk(x), rspk>
+      body = <U, t1, h(body0), pk(y), rspk>
+  in
+  [ !Next(t0, t1), In(body0), In(<body, sign(<'id', body>, y), 'account', sign(<'change', body>, x)>) ]
+--[ Prev(U, body0), Successor(U, h(body0)), Logged(U, body), LoggedKey(U, pk(y)), LoggedRec(U, rspk), SignedBy(U, pk(x)) ]->
+  [ ]
+
+rule Map_next_recovery:
+  let body0 = <U, t0, p, pk(x), pk(r0)>
+      body = <U, t1, h(body0), pk(y), pk(r1)>
+  in
+  [ !Next(t0, t1), In(body0), In(<body, sign(<'id', body>, y), 'recovery', sign(<'change', body>, r0)>) ]
+--[ Prev(U, body0), Successor(U, h(body0)), Neq(r0, r1), Logged(U, body), LoggedKey(U, pk(y)), LoggedRec(U, pk(r1)), SignedByRecovery(U, pk(r0)) ]->
+  [ ]
+
+// ---------------------------------------------------------- the person
+rule Signup:
+  let body = <$U, 'v0', 'genesis', pk(ask(~a)), pk(rs(~c, $U))>
+  in
+  [ Fr(~a), Fr(~c) ]
+--[ SignedUp($U, body), KeysMade($U, ask(~a)), CodeMade($U, ~c), MadeRec($U, pk(rs(~c, $U))) ]->
+  [ Out(<body, sign(<'id', body>, ask(~a))>), !Keys($U, ask(~a)), !Code($U, ~c) ]
+
+// A device holding the current keys makes new ones (rotation, device
+// removal), signed by the old keys. It builds on a logged version with its
+// own key.
+rule Rotate:
+  let body0 = <$U, t0, p, pk(ask(~k)), rspk>
+      body = <$U, t1, h(body0), pk(ask(~a2)), rspk>
+  in
+  [ !Next(t0, t1), !Keys($U, ask(~k)), In(body0), Fr(~a2) ]
+--[ Prev($U, body0), KeysMade($U, ask(~a2)), Rotated($U, ask(~a2)) ]->
+  [ Out(<body, sign(<'id', body>, ask(~a2)), 'account', sign(<'change', body>, ask(~k))>), !Keys($U, ask(~a2)) ]
+
+// Recovery with the code, on top of the version the server shows (any
+// logged one whose recovery key is the code's): new keys, new code.
+rule Recover:
+  let cur = <$U, t0, p, pk(x), pk(rs(~c, $U))>
+      body = <$U, t1, h(cur), pk(ask(~a3)), pk(rs(~c2, $U))>
+  in
+  [ !Next(t0, t1), !Code($U, ~c), In(cur), Fr(~a3), Fr(~c2) ]
+--[ Prev($U, cur), KeysMade($U, ask(~a3)), CodeMade($U, ~c2), MadeRec($U, pk(rs(~c2, $U))), Recovered($U, ask(~a3)) ]->
+  [ Out(<body, sign(<'id', body>, ask(~a3)), 'recovery', sign(<'change', body>, rs(~c, $U))>),
+    !Keys($U, ask(~a3)), !Code($U, ~c2) ]
+
+// -------------------------------------------------------- compromise
+rule Reveal_keys:
+  [ !Keys($U, k) ] --[ RevealKeys($U, k) ]-> [ Out(k) ]
+rule Reveal_code:
+  [ !Code($U, ~c) ] --[ RevealCode($U, ~c) ]-> [ Out(rs(~c, $U)) ]
+
+restriction Once: "All x #i #j. Once(x) @ i & Once(x) @ j ==> #i = #j"
+restriction Neq: "All x y #i. Neq(x, y) @ i ==> not (x = y)"
+restriction First_identity_wins: "All U #i #j. First(U) @ i & First(U) @ j ==> #i = #j"
+// Devices and the map build only on logged versions.
+restriction Previous_was_logged: "All U b #i. Prev(U, b) @ i ==> Ex #j. Logged(U, b) @ j & j < i"
+
+restriction One_successor: "All U p #i #j. Successor(U, p) @ i & Successor(U, p) @ j ==> #i = #j"
+
+// --------------------------------------------------------------- sanity
+lemma can_rotate: exists-trace
+  "Ex U k #i #j. Rotated(U, k) @ i & LoggedKey(U, pk(k)) @ j"
+lemma can_recover: exists-trace
+  "Ex U k #i #j. Recovered(U, k) @ i & LoggedKey(U, pk(k)) @ j"
+
+// ------------------------------------------------------------ results
+// "The person owns the name": their sign-up was the first version logged.
+
+// M1. Only the recovery code changes the recovery key (SEAL-41): every
+// recovery key ever logged for the person was made by them, unless a code
+// of theirs leaked. Stolen devices (account keys) can't replace it.
+lemma recovery_key_only_from_owner [use_induction]:
+  "All U a r #s #g #i. SignedUp(U, a) @ s & Genesis(U, a) @ g & LoggedRec(U, r) @ i ==>
+     (Ex #m. MadeRec(U, r) @ m) | (Ex c #l. RevealCode(U, c) @ l)"
+
+// M2. Every account key logged for the person was made by them, unless
+// their keys or a code leaked. So the server can't show others its own key
+// for them, and a device that got a forged bundle refuses it (its keys
+// aren't the logged ones: Account::from_secrets plus the map check).
+lemma map_keys_are_owners [use_induction]:
+  "All U a y #s #g #i. SignedUp(U, a) @ s & Genesis(U, a) @ g & LoggedKey(U, pk(y)) @ i ==>
+     (Ex #m. KeysMade(U, y) @ m) | (Ex k #l. RevealKeys(U, k) @ l) | (Ex c #l. RevealCode(U, c) @ l)"
+
+// M3. Recovery locks out whoever held the old keys and the old code: once
+// the person's recovery is logged, every later version is signed with keys
+// or a code made at or after that recovery, unless those NEW secrets leak.
+lemma recovery_locks_out_old_secrets [use_induction]:
+  "All U a y #q #r #i. Recovered(U, a) @ q & LoggedKey(U, pk(a)) @ r & LoggedKey(U, pk(y)) @ i & r < i ==>
+     (Ex #m. KeysMade(U, y) @ m & q < m)
+   | (Ex k #m #l. KeysMade(U, k) @ m & RevealKeys(U, k) @ l & not (m < q))
+   | (Ex c #m #l. CodeMade(U, c) @ m & RevealCode(U, c) @ l & not (m < q))"
+
+// M4. A thief holding a device can change the account (expected: rotate
+// to their own keys), but the owner's code still takes it back.
+lemma takeover_then_recovery: exists-trace
+  "Ex U k x b #r #t #y. RevealKeys(U, k) @ r & SignedBy(U, pk(k)) @ t & LoggedKey(U, pk(x)) @ t
+     & not (Ex #m. KeysMade(U, x) @ m)
+     & Recovered(U, b) @ y & t < y
+     & not (Ex c #q. RevealCode(U, c) @ q)"
+
+end

@@ -1,0 +1,107 @@
+theory SealstoneWitnesses
+begin
+
+/*
+  Sealstone's transparency log and its witnesses (DESIGN.md section 8).
+
+  The server (and so the log key) is the attacker. Each honest witness keeps
+  the last tree it cosigned and cosigns a new tree only if it extends that
+  one (the Verus-proven rule in crates/witness-rules). A device accepts a
+  checkpoint only with cosignatures from `quorum` distinct witnesses named in
+  its compiled-in trust policy (note::TrustPolicy::verify).
+
+  Trees are lists of leaves: <T, l> is T with leaf l appended. Any two
+  different histories agree up to some tree T0 and then differ in the next
+  leaf, so it is enough to look at that point: the attacker picks T0 (all
+  witnesses have cosigned it), and each honest witness then cosigns at most
+  one next tree (it would refuse a second one that doesn't extend the first:
+  the Verus-proven rule). Accepting an RFC 9162 consistency proof is assumed
+  sound (no SHA-256 collisions).
+
+  Witness set: three witnesses W1, W2, W3. Build with
+    -D=Q2 : quorum 2 of 3
+    -D=Q3 : quorum 3 of 3
+  The question: how many witnesses must collude with the server before two
+  devices can be shown two different histories (a split view)?
+*/
+
+builtins: signing
+
+// --- Setup: three witnesses with long-term keys, named in the trust policy.
+rule Setup:
+  [ Fr(~w1), Fr(~w2), Fr(~w3), In(T0) ]
+--[ Once('setup'), Witnesses(~w1, ~w2, ~w3) ]->
+  [ !Policy(~w1, ~w2, ~w3),
+    WState(~w1, T0), WState(~w2, T0), WState(~w3, T0),
+    !Pk(~w1, pk(~w1)), !Pk(~w2, pk(~w2)), !Pk(~w3, pk(~w3)),
+    Out(<pk(~w1), pk(~w2), pk(~w3)>) ]
+
+// An honest witness cosigns the next tree only if it extends its last one.
+rule Witness_cosign:
+  [ WState(w, T), In(l) ]
+--[ Cosigned(w, <T, l>) ]->
+  [ Out(sign(<'cosig', <T, l>>, w)) ]
+
+// A witness colluding with the server: its key is the attacker's.
+rule Corrupt_witness:
+  [ !Pk(w, pkw) ] --[ Corrupt(w) ]-> [ Out(w) ]
+
+// --- Devices: accept a checkpoint with `quorum` distinct cosignatures.
+#ifdef Q2
+rule Device_accept_12:
+  [ !Policy(w1, w2, w3), In(T), In(s1), In(s2) ]
+--[ Eq(verify(s1, <'cosig', T>, pk(w1)), true), Eq(verify(s2, <'cosig', T>, pk(w2)), true), Accept(T) ]->
+  [ !Accepted(T) ]
+rule Device_accept_13:
+  [ !Policy(w1, w2, w3), In(T), In(s1), In(s3) ]
+--[ Eq(verify(s1, <'cosig', T>, pk(w1)), true), Eq(verify(s3, <'cosig', T>, pk(w3)), true), Accept(T) ]->
+  [ !Accepted(T) ]
+rule Device_accept_23:
+  [ !Policy(w1, w2, w3), In(T), In(s2), In(s3) ]
+--[ Eq(verify(s2, <'cosig', T>, pk(w2)), true), Eq(verify(s3, <'cosig', T>, pk(w3)), true), Accept(T) ]->
+  [ !Accepted(T) ]
+#endif
+#ifdef Q3
+rule Device_accept_123:
+  [ !Policy(w1, w2, w3), In(T), In(s1), In(s2), In(s3) ]
+--[ Eq(verify(s1, <'cosig', T>, pk(w1)), true), Eq(verify(s2, <'cosig', T>, pk(w2)), true),
+    Eq(verify(s3, <'cosig', T>, pk(w3)), true), Accept(T) ]->
+  [ !Accepted(T) ]
+#endif
+
+restriction Eq: "All x y #i. Eq(x, y) @ i ==> x = y"
+restriction Once: "All x #i #j. Once(x) @ i & Once(x) @ j ==> #i = #j"
+
+// Sanity: devices can accept a checkpoint at all.
+lemma accept_possible: exists-trace
+  "Ex T l #i. Accept(<T, l>) @ i & not (Ex w #c. Corrupt(w) @ c)"
+
+// Honest witnesses never cosign two different next trees (sanity check).
+lemma honest_witness_no_fork:
+  "All w T x y #i #j. Cosigned(w, <T, x>) @ i & Cosigned(w, <T, y>) @ j ==> x = y"
+
+// No split view: two accepted checkpoints never disagree on a leaf, unless
+// enough witnesses collude. The statement is the same for both quorums; what
+// changes is how many Corrupt() events the attacker needs.
+lemma no_split_view_without_collusion:
+  "All T x y #i #j. Accept(<T, x>) @ i & Accept(<T, y>) @ j & not (x = y)
+     ==> (Ex w #c. Corrupt(w) @ c)"
+
+#ifdef Q2
+// Attack: with quorum 2 of 3, ONE colluding witness (fewer than the quorum)
+// is enough: it cosigns both histories, and each honest witness sees only one.
+lemma split_view_with_one_colluder: exists-trace
+  "Ex T x y w1 w2 w3 #s #i #j #c.
+     Witnesses(w1, w2, w3) @ s & Accept(<T, x>) @ i & Accept(<T, y>) @ j & not (x = y)
+     & Corrupt(w1) @ c
+     & not (Ex #d. Corrupt(w2) @ d) & not (Ex #d. Corrupt(w3) @ d)"
+#endif
+
+#ifdef Q3
+// With quorum 3 of 3, even two colluding witnesses can't split views.
+lemma no_split_view_with_two_colluders:
+  "All T x y w1 w2 w3 #s #i #j. Witnesses(w1, w2, w3) @ s & Accept(<T, x>) @ i & Accept(<T, y>) @ j & not (x = y)
+     ==> ((Ex #a. Corrupt(w1) @ a) & (Ex #b. Corrupt(w2) @ b) & (Ex #c. Corrupt(w3) @ c))"
+#endif
+
+end

@@ -1,0 +1,155 @@
+theory SealstoneAccountKeys
+begin
+
+/*
+  Part 1 of the account model: who can ever learn an account's keys.
+  (DESIGN.md section 5; crates/core/src/account.rs, client.rs.)
+
+  Attacker: the server and the network, plus:
+  * The server knows every password key: it runs OPAQUE's OPRF itself, so it
+    can guess a weak password offline. We assume every password is weak
+    (Out(pwk(a)) whenever keys are made).
+  * Any device or recovery code can be compromised at any time: every key it
+    held is published.
+  * The web app's code is honest (SEAL-10 is out of scope).
+
+  To make the attacker stronger, the map is left out: devices accept any
+  bundle that decrypts, and the attacker chooses every request a device
+  sees. If keys stay secret even so, they stay secret in the real system,
+  where devices also check the map. One fact is taken from the map model
+  (identity_map.spthy, lemma recovery_key_only_from_owner): the recovery
+  key a version shows was made by the person. So rotation seals the new
+  keys to the person's current recovery key (!RecKey), not to one the
+  server picks.
+
+  Kinds of secrets are kept apart by private constructors: ask(~x) is an
+  account key, dk(~x) a device's X-Wing private key, rk(~x, U) a recovery
+  code's X-Wing private key. The real formats differ in length and use, so
+  one can't be passed off as another. A KeyHistory is <current, previous>
+  (a fresh dummy key stands in for "no older key" at sign-up).
+
+  Device state is kept as persistent facts: a device may act again on any
+  state it ever had (even after rotating). That is more than a real device
+  does, so it only makes the attacker stronger. To keep the search finite,
+  a device rotates at most once; further rotations are made by other
+  devices (approve one, and it rotates), so any number of rotations of
+  one account is still covered.
+*/
+
+builtins: asymmetric-encryption, symmetric-encryption, hashing
+
+functions: pwk/1, ask/1 [private], dk/1 [private], rk/2 [private]
+
+// -------------------------------------------------------------- sign-up
+rule Signup:
+  let rkpk = pk(rk(~rc, $U))
+  in
+  [ Fr(~a), Fr(~a0), Fr(~rc), Fr(~ds) ]
+--[ NewKeys($U, ask(~a)), NewKeys($U, ask(~a0)), HonestDevice($U, pk(dk(~ds))),
+    DevHas(pk(dk(~ds)), ask(~a)), DevHas(pk(dk(~ds)), ask(~a0)), CodeHas(rkpk, ask(~a)), CodeHas(rkpk, ask(~a0)) ]->
+  [ Out(pk(dk(~ds))), Out(rkpk),
+    Out(pwk(ask(~a))),                                                         // the server guesses the password
+    Out(aenc(<$U, senc(<ask(~a), ask(~a0)>, h(<pwk(ask(~a)), $U>))>, pk(dk(~ds)))), // this device's bundle
+    Out(aenc(<$U, ask(~a), ask(~a0)>, rkpk)),                                  // the recovery bundle
+    !Code($U, ~rc), !RecKey($U, rkpk),
+    !Acct($U, ~ds, <ask(~a), ask(~a0)>, rkpk, 'first') ]
+
+// ------------------------------------------------------ device approval
+// A new browser makes its device key, posts a request, shows the code
+// approval_code = H(username, request id, device id, key, name).
+rule New_device:
+  [ Fr(~ds), Fr(~req) ]
+--[ HonestDevice($U, pk(dk(~ds))) ]->
+  [ Out(<$U, ~req, pk(dk(~ds))>),
+    !ShowCode($U, h(<'code', $U, ~req, pk(dk(~ds))>)),     // only the person sees it
+    !Waiting($U, ~ds) ]
+
+// A signed-in device approves the request whose code the person typed in,
+// recomputing the code from what the server shows, and seals the key
+// history for exactly that key.
+rule Approve:
+  [ !Acct($U, ~ds, <ask(~k), ask(~o)>, rkpk, t), In(<$U, req, dpk>), !ShowCode($U, h(<'code', $U, req, dpk>)) ]
+--[ Approved($U, dpk), DevHas(dpk, ask(~k)), DevHas(dpk, ask(~o)) ]->
+  [ Out(aenc(<$U, senc(<ask(~k), ask(~o)>, h(<pwk(ask(~k)), $U>))>, dpk)) ]
+
+// The new browser opens whatever bundle it is given that decrypts with its
+// key and the password key (the map check is left out, see above).
+rule Device_ready:
+  [ !Waiting($U, ~ds), In(aenc(<$U, senc(<ask(~k), ask(~o)>, h(<pw, $U>))>, pk(dk(~ds)))), !RecKey($U, rkpk) ]
+--[ Ready($U, pk(dk(~ds)), ask(~k)), DevHas(pk(dk(~ds)), ask(~k)), DevHas(pk(dk(~ds)), ask(~o)) ]->
+  [ !Acct($U, ~ds, <ask(~k), ask(~o)>, rkpk, 'first') ]
+
+// ------------------------------------------------------- key rotation
+// New account keys, kept only on this device (device removal, or "my keys
+// may have leaked"), sealed for this device and for the recovery key.
+rule Rotate:
+  [ !Acct($U, ~ds, <ask(~k), ask(~o)>, rkpk, 'first'), Fr(~a2) ]
+--[ NewKeys($U, ask(~a2)), Rotated($U, ask(~a2)), DevHas(pk(dk(~ds)), ask(~a2)), DevHas(pk(dk(~ds)), ask(~k)),
+    CodeHas(rkpk, ask(~a2)), CodeHas(rkpk, ask(~k)) ]->
+  [ Out(pwk(ask(~a2))),
+    Out(aenc(<$U, ask(~a2), ask(~k)>, rkpk)),
+    !Acct($U, ~ds, <ask(~a2), ask(~k)>, rkpk, 'rotated') ]
+
+// ----------------------------------------------------------- recovery
+// A new browser with the recovery code opens the recovery bundle the
+// server hands it, makes new keys and a new code, and is the only device.
+rule Recover:
+  let rkpk2 = pk(rk(~rc2, $U))
+  in
+  [ !Code($U, ~rc), Fr(~a3), Fr(~rc2), Fr(~ds), In(aenc(<$U, ask(~k), ask(~o)>, pk(rk(~rc, $U)))) ]
+--[ NewKeys($U, ask(~a3)), Recovered($U, ask(~a3)), HonestDevice($U, pk(dk(~ds))),
+    DevHas(pk(dk(~ds)), ask(~a3)), DevHas(pk(dk(~ds)), ask(~k)),
+    CodeHas(rkpk2, ask(~a3)), CodeHas(rkpk2, ask(~k)) ]->
+  [ Out(pk(dk(~ds))), Out(rkpk2),
+    Out(pwk(ask(~a3))),
+    Out(aenc(<$U, ask(~a3), ask(~k)>, rkpk2)),
+    !Code($U, ~rc2), !RecKey($U, rkpk2),
+    !Acct($U, ~ds, <ask(~a3), ask(~k)>, rkpk2, 'first') ]
+
+// -------------------------------------------------------- compromise
+rule Reveal_device:
+  [ !Acct($U, ~ds, <ask(~k), ask(~o)>, rkpk, t) ] --[ RevealDev($U, pk(dk(~ds))) ]-> [ Out(<dk(~ds), ask(~k), ask(~o)>) ]
+rule Reveal_waiting_device:
+  [ !Waiting($U, ~ds) ] --[ RevealDev($U, pk(dk(~ds))) ]-> [ Out(dk(~ds)) ]
+rule Reveal_code:
+  [ !Code($U, ~rc) ] --[ RevealCode($U, pk(rk(~rc, $U))) ]-> [ Out(rk(~rc, $U)) ]
+
+// --------------------------------------------------------------- sanity
+lemma can_add_device: exists-trace
+  "Ex U d k #i. Ready(U, d, k) @ i & not (Ex V e #j. RevealDev(V, e) @ j) & not (Ex V c #j. RevealCode(V, c) @ j)
+     & not (Ex V a #r. Rotated(V, a) @ r) & not (Ex V a #r. Recovered(V, a) @ r)"
+lemma can_rotate: exists-trace "Ex U a #i. Rotated(U, a) @ i"
+lemma can_recover: exists-trace "Ex U a #i. Recovered(U, a) @ i"
+
+// ------------------------------------------------------------ security
+
+// A1. The server can't get its own device approved: keys are sealed to a
+// new device only if the person made it (the code binds the request's key).
+lemma only_own_devices_approved:
+  "All U d #i. Approved(U, d) @ i ==> (Ex #j. HonestDevice(U, d) @ j & j < i)"
+
+// A2. Any account key, current or older, is known to the attacker only if a
+// device or a recovery code that was given it leaked. Running the server and
+// knowing every password key don't help.
+lemma account_keys_secret [reuse, use_induction]:
+  "All k #j. KU(ask(k)) @ j ==>
+     (Ex U d #m #l. DevHas(d, ask(k)) @ m & RevealDev(U, d) @ l & l < j)
+   | (Ex U c #m #l. CodeHas(c, ask(k)) @ m & RevealCode(U, c) @ l & l < j)"
+
+// A3. Rotation heals: a device compromised before a rotation (and not
+// given the new keys afterwards, i.e. removed) learns nothing about the new
+// keys. Only a device or code that holds the NEW keys can leak them.
+lemma rotation_heals:
+  "All U k d #i #r #j. Rotated(U, ask(k)) @ i & RevealDev(U, d) @ r & r < i & KU(ask(k)) @ j
+     & not (Ex #m. DevHas(d, ask(k)) @ m) ==>
+     (Ex V e #m #l. DevHas(e, ask(k)) @ m & RevealDev(V, e) @ l & not (e = d))
+   | (Ex V c #m #l. CodeHas(c, ask(k)) @ m & RevealCode(V, c) @ l)"
+
+// A4. The same after recovery, even if the OLD code and every old device
+// leaked: the recovered keys go only to the new browser and the new code.
+lemma recovery_heals:
+  "All U k #i #j. Recovered(U, ask(k)) @ i & KU(ask(k)) @ j ==>
+     (Ex V e #m #l. DevHas(e, ask(k)) @ m & RevealDev(V, e) @ l & not (m < i))
+   | (Ex V c #m #l. CodeHas(c, ask(k)) @ m & RevealCode(V, c) @ l & not (m < i))"
+
+end
