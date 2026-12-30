@@ -18,41 +18,147 @@ use wasm_bindgen::prelude::*;
 /// Elements a template may never contain.
 const REFUSED_TAGS: &[&str] = &[
     "script", "iframe", "frame", "frameset", "object", "embed", "base", "link", "meta", "style", "form", "portal", "math",
-    "foreignobject", "use", "animate", "set", "handler", "noscript", "template",
+    "foreignobject", "use", "animate", "set", "handler", "noscript", "template", "svg:script", "xmp", "plaintext",
 ];
-/// Text a template may never contain.
-const REFUSED: &[&str] = &["javascript:", "data:", "vbscript:", "srcdoc", "formaction", "xlink:href"];
+/// Attributes that take a URL: only a plain same-site path is allowed.
+const URL_ATTRS: &[&str] = &["href", "src", "action", "formaction", "xlink:href", "poster", "data", "srcset", "background", "ping"];
+/// Attributes a template may never carry.
+const REFUSED_ATTRS: &[&str] = &["srcdoc", "style", "is", "xmlns:xlink"];
 
-/// True when `html` is safe static markup for a template.
+/// HTML whitespace: tab, line feed, form feed, carriage return, space.
+fn ws(c: u8) -> bool {
+    matches!(c, b'\t' | b'\n' | 0x0c | b'\r' | b' ')
+}
+
+/// A URL value is safe if, with every control character and space taken
+/// out (browsers ignore them in schemes), it is a path on this site.
+fn path_only(v: &[u8]) -> bool {
+    let v: Vec<u8> = v.iter().copied().filter(|c| *c > b' ').collect();
+    if v.is_empty() {
+        return true;
+    }
+    // "/x", "./x", "#x", "?x", but not "//host" or anything with a scheme.
+    let first_colon = v.iter().position(|c| *c == b':');
+    let first_sep = v.iter().position(|c| matches!(c, b'/' | b'?' | b'#'));
+    let no_scheme = match (first_colon, first_sep) {
+        (None, _) => true,
+        (Some(c), Some(s)) => s < c,
+        (Some(_), None) => false,
+    };
+    no_scheme && !v.starts_with(b"//") && !v.starts_with(b"\\") && !v.starts_with(b"/\\")
+}
+
+/// True when `html` is safe static markup for a template. Parses tags and
+/// attributes the way a browser tokenizer splits them, and refuses rather
+/// than guesses: any character reference inside a tag, script-capable
+/// elements, event handlers, and URL attributes that aren't plain paths.
 pub fn template_ok(html: &str) -> bool {
-    let l = html.to_ascii_lowercase();
-    if REFUSED.iter().any(|r| l.contains(r)) {
-        return false;
-    }
-    let b = l.as_bytes();
-    for (i, _) in l.match_indices('<') {
-        let rest = &l[i + 1..];
-        let rest = rest.strip_prefix('/').unwrap_or(rest);
-        let name: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == ':').collect();
-        if REFUSED_TAGS.contains(&name.as_str()) {
-            return false;
+    let b = html.as_bytes();
+    let n = b.len();
+    let mut i = 0;
+    while i < n {
+        if b[i] != b'<' {
+            i += 1;
+            continue;
         }
-    }
-    // No event handler attributes: ` on…=` inside a tag.
-    let mut in_tag = false;
-    for (i, &c) in b.iter().enumerate() {
-        match c {
-            b'<' => in_tag = true,
-            b'>' => in_tag = false,
-            b'o' if in_tag && i > 0 && matches!(b[i - 1], b' ' | b'\t' | b'\n' | b'/' | b'"' | b'\'') && b.get(i + 1) == Some(&b'n') => {
-                let rest = &b[i + 2..];
-                let name_len = rest.iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'-').count();
-                let after = rest[name_len..].iter().find(|c| !c.is_ascii_whitespace());
-                if name_len > 0 && after == Some(&b'=') {
-                    return false;
+        i += 1;
+        if i < n && b[i] == b'!' {
+            // Comments (Leptos uses <!> markers). Must be a plain comment.
+            let rest = &html[i..];
+            if rest.starts_with("!>") {
+                i += 2;
+                continue;
+            }
+            if let Some(body) = rest.strip_prefix("!--") {
+                match body.find("-->") {
+                    Some(e) => {
+                        i += 3 + e + 3;
+                        continue;
+                    }
+                    None => return false,
                 }
             }
-            _ => {}
+            return false; // doctype, CDATA, bogus comments
+        }
+        if i < n && (b[i] == b'?') {
+            return false;
+        }
+        let closing = i < n && b[i] == b'/';
+        if closing {
+            i += 1;
+        }
+        let ns = i;
+        while i < n && !ws(b[i]) && b[i] != b'/' && b[i] != b'>' {
+            i += 1;
+        }
+        let name = html[ns..i].to_ascii_lowercase();
+        if name.is_empty() && !closing {
+            continue; // a lone "<" in text
+        }
+        if name.contains('&') || REFUSED_TAGS.contains(&name.as_str()) {
+            return false;
+        }
+        // Attributes, until the end of the tag.
+        loop {
+            while i < n && (ws(b[i]) || b[i] == b'/') {
+                i += 1;
+            }
+            if i >= n {
+                return false; // unterminated tag
+            }
+            if b[i] == b'>' {
+                i += 1;
+                break;
+            }
+            let as_ = i;
+            // An attribute name may start with "=" in the tokenizer; refuse that oddity.
+            if b[i] == b'=' {
+                return false;
+            }
+            while i < n && !ws(b[i]) && b[i] != b'/' && b[i] != b'>' && b[i] != b'=' {
+                i += 1;
+            }
+            let attr = html[as_..i].to_ascii_lowercase();
+            if attr.contains('&') || attr.contains('"') || attr.contains('\'') || attr.contains('<') {
+                return false;
+            }
+            if attr.starts_with("on") || REFUSED_ATTRS.contains(&attr.as_str()) {
+                return false;
+            }
+            while i < n && ws(b[i]) {
+                i += 1;
+            }
+            let mut value: &[u8] = b"";
+            if i < n && b[i] == b'=' {
+                i += 1;
+                while i < n && ws(b[i]) {
+                    i += 1;
+                }
+                if i >= n {
+                    return false;
+                }
+                if b[i] == b'"' || b[i] == b'\'' {
+                    let q = b[i];
+                    let vs = i + 1;
+                    let Some(len) = b[vs..].iter().position(|c| *c == q) else { return false };
+                    value = &b[vs..vs + len];
+                    i = vs + len + 1;
+                } else {
+                    let vs = i;
+                    while i < n && !ws(b[i]) && b[i] != b'>' {
+                        i += 1;
+                    }
+                    value = &b[vs..i];
+                }
+            }
+            // Character references would be decoded by the browser, so a
+            // value with "&" can't be checked as written. Templates never need one.
+            if value.contains(&b'&') {
+                return false;
+            }
+            if URL_ATTRS.contains(&attr.as_str()) && !path_only(value) {
+                return false;
+            }
         }
     }
     true
@@ -97,5 +203,35 @@ mod tests {
         assert!(template_ok(r#"<section class="card"><a href="/signup">Create</a><img src="/favicon.svg" alt=""></section>"#));
         assert!(!template_ok(r#"<svg><use href="x"></use></svg>"#));
         assert!(!template_ok(r#"<template><b></b></template>"#));
+        assert!(template_ok("<div><!><span>text &amp; more</span><!-- marker --></div>"));
+    }
+
+    #[test]
+    fn normalized_markup_does_not_slip_through() {
+        // SEAL-35: entities, control characters and odd separators.
+        for bad in [
+            "<a href=\"j&#x61;vascript:alert(1)\">x</a>",
+            "<a href=\"java&Tab;script:alert(1)\">x</a>",
+            "<a href=\"java\tscript:alert(1)\">x</a>",
+            "<a href=\"java\nscript:alert(1)\">x</a>",
+            "<a href=\" javascript:alert(1)\">x</a>",
+            "<a href=javascript:alert(1)>x</a>",
+            "<a href=\"//evil.example/\">x</a>",
+            "<a href=\"/\\\\evil.example/\">x</a>",
+            "<img\x0conerror=\"x()\">",
+            "<img\ronerror=\"x()\">",
+            "<img src=\"/a\"\nonerror=x()>",
+            "<img src=x onerror=x()>",
+            "<div ONCLICK=\"x()\">",
+            "<div style=\"background:url(javascript:x)\">",
+            "<svg><a xlink:href=\"javascript:x()\">x</a></svg>",
+            "<script\x0c>x()</script>",
+            "<!DOCTYPE html>",
+            "<![CDATA[x]]>",
+            "<div class=\"a\"",
+            "<img src=\"data:image/svg+xml,<svg onload=x()>\">",
+        ] {
+            assert!(!template_ok(bad), "{bad:?}");
+        }
     }
 }
