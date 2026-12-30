@@ -55,6 +55,8 @@ Review 2: core at `b31d840` (space logs, content, accounts, API types, Verus bui
 | SEAL-41 | High | core | fixed (PR 9 `12f6007`) | An account-key-signed identity version may also replace the recovery keys, so whoever briefly holds an approved device can lock the owner's recovery code out for good; the change is adopted silently by the owner's other devices |
 | SEAL-42 | Medium | core | fixed (PR 9 `12f6007`) | Owners' devices re-wrap space keys to a member's new keys automatically, even after a recovery-signed change, so a leaked recovery code opens every space that member is in without any owner confirming |
 | SEAL-43 | Low (proof scope) | core + policy | fixed (PR 9 `f052781`) | The Verus-checked policy lets the holder of `new` keys author a ReplaceMember of any member, an owner included, even after being removed; only space.rs's identity-chain check (outside the proof) stops it |
+| SEAL-44 | Medium | core | open | A recovered member's old keys stay a member while the owner's "let back in" waits, and recovery hands the old key history to whoever used the code, so new files in shared spaces stay readable to them (seen in the browser run, tests/e2e/rotation.js) |
+| SEAL-45 | Medium | core | open (PR 12) | check_members pins a member record from the space's AddMember before it is proven in the log; a malicious owner can plant a high-version record that every member's device pins and saves, blocking the real person's lookups for good |
 | SEAL-15 | Medium | web | fixed (`ed0f2ba`) | `AddMember.log_index` is not checked by the core; the app must check the identity's inclusion (and, with SEAL-01, that it is the only one) |
 
 ---
