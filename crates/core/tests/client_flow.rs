@@ -11,7 +11,7 @@ use sealstone_core::account::DeviceState;
 use sealstone_core::account::SealedBundle;
 use sealstone_core::api::{self, AclChange, LogLeaf};
 use sealstone_core::auth::{self, ActiveSuite as S};
-use sealstone_core::client::{ClientConfig, ClientError, Login, Result, Session, Transport, TrustState};
+use sealstone_core::client::{ClientConfig, ClientError, Login, Result, Session, Signup, Transport, TrustState};
 use sealstone_core::crypto::{self, Hash, SigningKey};
 use sealstone_core::fixed;
 use sealstone_core::identity::IdentityRecord;
@@ -832,6 +832,11 @@ fn devices_reload_password_change_and_recovery() {
         assert_eq!(phone_s.account.record, s.account.record);
         assert_eq!(s.devices(&d).await.unwrap().devices.len(), 2);
         ready(Session::login(&device(&srv), cfg.clone(), "sara", PW, Some(&phone)).await);
+        // A session opened before the approval follows the new version
+        // (same keys, still listed) instead of failing.
+        let mut again = again;
+        again.sync_all(&d).await.unwrap();
+        assert_eq!(again.account.record, s.account.record);
 
         // Wrong password.
         assert!(matches!(Session::login(&device(&srv), cfg.clone(), "sara", "not the password!!", Some(&laptop)).await, Err(ClientError::WrongPassword)));
@@ -880,6 +885,11 @@ fn devices_reload_password_change_and_recovery() {
         assert!(matches!(Session::login(&device(&srv), cfg.clone(), "sara", PW3, Some(&laptop)).await, Ok(Login::NeedsApproval(_))));
         // The old code no longer works.
         assert!(Session::recover(&device(&srv), cfg.clone(), "sara", &code, PW2, "x", true).await.is_err());
+        // A new code from a signed-in device: the old one stops working.
+        let mut rs = r.session;
+        let code_b = rs.new_recovery_code(&d3, PW3).await.unwrap();
+        assert!(Session::recover(&device(&srv), cfg.clone(), "sara", &r.recovery_code.display(), PW2, "x", true).await.is_err());
+        let r = Signup { session: rs, recovery_code: code_b, device: r.device };
         // Keeping the other devices: they get the new keys.
         let code2 = r.recovery_code.display();
         let r2 = Session::recover(&device(&srv), cfg.clone(), "sara", &code2, PW, "Tablet", true).await.unwrap();
