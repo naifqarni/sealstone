@@ -427,6 +427,22 @@ details summary:hover { color: var(--ink); }
   .qr { inline-size: min(100%, 14rem); }
 }
 
+/* Upload split button */
+.split { display: inline-flex; position: relative; }
+.split > .primary:first-child { border-start-end-radius: 0; border-end-end-radius: 0; }
+.split > .caret { border-start-start-radius: 0; border-end-start-radius: 0; padding: 0 0.55rem; border-inline-start: 1px solid color-mix(in srgb, var(--accent-ink) 25%, transparent); }
+.split .menu { inset-inline-end: 0; }
+
+/* Trash */
+.trash .row { grid-template-columns: minmax(0, 1fr) auto; }
+.trash .row-main { cursor: default; display: grid; align-items: center; }
+.trash .row:hover { background: transparent; }
+.row-actions { display: flex; align-items: center; gap: 0.25rem; padding-inline-end: 0.5rem; }
+.trash-note { margin: 0.6rem 0.75rem 0.4rem; }
+.danger-text, .danger-text .icon { color: var(--bad); }
+.toast-action { min-block-size: 1.9rem; padding: 0 0.7rem; font-size: 0.85rem; font-weight: 600; color: var(--bg); background: color-mix(in srgb, var(--bg) 14%, transparent); }
+.toast-action:hover:not(:disabled) { background: color-mix(in srgb, var(--bg) 24%, transparent); }
+
 /* Narrow screens */
 @media (max-width: 1100px) {
   .list-head, .row-main { grid-template-columns: minmax(0, 1fr) 9rem; }
@@ -466,3 +482,15 @@ details summary:hover { color: var(--ink); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* Contacts' key changes and the banner that points to them */
+.banner { display: flex; align-items: center; gap: .5rem; margin: 0 0 1rem; padding: .6rem .9rem; border-radius: var(--radius, 10px); text-decoration: none; font-size: .925rem; }
+.banner.warn { background: color-mix(in oklab, var(--warn, #b7791f) 12%, transparent); color: var(--text); border: 1px solid color-mix(in oklab, var(--warn, #b7791f) 35%, transparent); }
+.banner.warn:hover { background: color-mix(in oklab, var(--warn, #b7791f) 18%, transparent); }
+.notice-card h2 { display: flex; align-items: center; gap: .5rem; }
+.key-changes { list-style: none; margin: 0 0 1rem; padding: 0; display: grid; gap: 1rem; }
+.key-changes li { padding-block-end: 1rem; border-block-end: 1px solid var(--line, rgba(0,0,0,.08)); }
+.safety-pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: .75rem; margin-block-start: .5rem; }
+.warn-text { color: var(--warn, #b7791f); }
+.block { display: block; }
+.actions.center { justify-content: center; }

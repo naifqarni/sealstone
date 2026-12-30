@@ -245,6 +245,23 @@ strings! {
     ApprovedBody => "It is opening your files now. You can remove it any time under Devices.", "إنه يفتح ملفاتك الآن. يمكنك إزالته في أي وقت من قسم الأجهزة.";
     AlarmTitle => "Sealstone stopped to protect you", "توقف Sealstone لحمايتك";
     AlarmBody => "The server is showing this browser an older or different history than it saw before. That can mean the server was tampered with.", "يعرض الخادم على هذا المتصفح سجلًا أقدم أو مختلفًا عمّا رآه سابقًا. قد يعني ذلك أن الخادم تعرّض للعبث.";
+    UploadFiles => "Upload files", "رفع ملفات";
+    UploadFolder => "Upload a folder", "رفع مجلد";
+    TooManyFiles => "That's more than {} files at once. Upload fewer at a time.", "هذا أكثر من {} ملف دفعة واحدة. ارفع عددًا أقل في كل مرة.";
+    Trash => "Trash", "المحذوفات";
+    TrashNote => "Deleted items stay here, for everyone in the space, until someone deletes them for good.", "تبقى العناصر المحذوفة هنا لجميع أعضاء المساحة، حتى يحذفها أحدهم نهائيًا.";
+    TrashEmpty => "Nothing in the trash", "لا شيء في المحذوفات";
+    Restore => "Restore", "استعادة";
+    Restored => "Restored “{}”", "تمت استعادة «{}»";
+    RestoreNameTaken => "Can't restore “{}”: something with that name is already there. Rename it first.", "تعذّرت استعادة «{}»: يوجد عنصر بالاسم نفسه. غيّر اسمه أولًا.";
+    DeleteForever => "Delete for good", "حذف نهائي";
+    EmptyTrash => "Empty trash", "إفراغ المحذوفات";
+    PurgeTitle => "Delete “{}” for good?", "حذف «{}» نهائيًا؟";
+    PurgeBody => "It can't be brought back, by you or anyone in this space.", "لا يمكن استعادته بعد ذلك، لا منك ولا من أي عضو في هذه المساحة.";
+    EmptyTrashTitle => "Empty the trash?", "إفراغ المحذوفات؟";
+    EmptyTrashBody => "{} items are deleted for good, for everyone in this space.", "ستُحذف {} عناصر نهائيًا لدى جميع أعضاء هذه المساحة.";
+    MovedToTrash => "Moved “{}” to the trash", "نُقل «{}» إلى المحذوفات";
+    Undo => "Undo", "تراجع";
     AlarmIdentity => "The server is showing different security keys for your own account than the ones your devices made. The server may be pretending to be you.", "يعرض الخادم مفاتيح أمان لحسابك تختلف عن المفاتيح التي أنشأتها أجهزتك. قد يكون الخادم ينتحل هويتك.";
     AlarmWhat => "Nothing was changed. Don't sign in again from this browser; tell your administrator, and include the time this happened.", "لم يتغير شيء. لا تسجّل الدخول مجددًا من هذا المتصفح؛ أبلغ المسؤول واذكر وقت حدوث ذلك.";
     Devices => "Devices", "الأجهزة";
@@ -252,7 +269,30 @@ strings! {
     ApproveNew => "Approve a new device", "اعتماد جهاز جديد";
     Added => "Added {}", "أُضيف {}";
     RemoveDeviceTitle => "Remove {}?", "إزالة {}؟";
-    RemoveDeviceBody => "It's signed out and its copy of your keys is deleted from the server. If it was stolen while unlocked, it keeps what it already had.", "سيُسجَّل خروجه وتُحذف نسخة مفاتيحه من الخادم. إذا سُرق وهو مفتوح، يحتفظ بما لديه.";
+    RemoveDeviceBody => "Your account gets new keys without it, and every space moves to them, so it can't open anything new. People you share with will see that your keys changed. If it was stolen while unlocked, it keeps what it already opened.", "سيحصل حسابك على مفاتيح جديدة بدونه، وتنتقل إليها كل المساحات، فلا يستطيع فتح أي شيء جديد. سيرى من تشاركهم أن مفاتيحك تغيّرت. إذا سُرق وهو مفتوح، يحتفظ بما فتحه سابقًا.";
+    DeviceRemoved => "{} was removed. Your account has new keys.", "أُزيل {}. لحسابك مفاتيح جديدة الآن.";
+    ErrWrongPassword => "That password isn't right.", "كلمة المرور غير صحيحة.";
+    NewKeys => "Account keys", "مفاتيح الحساب";
+    NewKeysHelp => "If you think your keys were exposed, make new ones. Every space moves to the new keys and the old ones stop working.", "إذا ظننت أن مفاتيحك انكشفت، أنشئ مفاتيح جديدة. تنتقل كل المساحات إلى المفاتيح الجديدة وتتوقف القديمة عن العمل.";
+    MakeNewKeys => "Make new keys", "إنشاء مفاتيح جديدة";
+    NewKeysBody => "People you share with will see that your keys changed, and your safety number will be new. Your devices and recovery code keep working.", "سيرى من تشاركهم أن مفاتيحك تغيّرت، وسيكون رقم الأمان جديدًا. تبقى أجهزتك ورمز الاسترداد صالحة.";
+    NewKeysDone => "Your account has new keys.", "لحسابك مفاتيح جديدة الآن.";
+    KeyChangesTitle => "Security keys changed", "تغيّرت مفاتيح أمان";
+    KeyChangesHelp => "These people now have new keys. That's normal after a new device or a lost one, but check the new number with them in person or on a call before you share anything sensitive.", "لدى هؤلاء مفاتيح جديدة الآن. هذا طبيعي بعد جهاز جديد أو مفقود، لكن تحقق من الرقم الجديد معهم شخصيًا أو في مكالمة قبل مشاركة أي شيء حساس.";
+    KeyChangeByRecovery => "Changed with their recovery code.", "تغيّرت برمز الاسترداد الخاص بهم.";
+    OldNumber => "Before", "قبل";
+    NewNumber => "Now", "الآن";
+    MarkChecked => "I've checked these", "تحققت منها";
+    KeyChangesBanner => "Security keys changed for {} of your contacts. Check them", "تغيّرت مفاتيح أمان {} من جهات اتصالك. تحقق منها";
+    KeepDevices => "Keep my other devices signed in", "إبقاء أجهزتي الأخرى مسجّلة الدخول";
+    KeepDevicesHint => "Leave this off if a device was lost or stolen.", "اتركه مغلقًا إذا فُقد جهاز أو سُرق.";
+    AccountChangedTitle => "Sign in again", "سجّل الدخول مجددًا";
+    AccountChangedBody => "Your account's keys or devices changed on another device, so this browser was signed out. If you didn't do this, use your recovery code.", "تغيّرت مفاتيح حسابك أو أجهزته من جهاز آخر، فسُجّل خروج هذا المتصفح. إذا لم تفعل ذلك، استخدم رمز الاسترداد.";
+    AccountRecoveredTitle => "Your account was recovered", "تم استرداد حسابك";
+    AccountRecoveredBody => "Someone used your recovery code. If that wasn't you, use your recovery code now: it takes the account back and signs the other person out.", "استخدم أحدهم رمز الاسترداد الخاص بك. إذا لم تكن أنت، استخدم رمز الاسترداد الآن: يستعيد الحساب ويُخرج الشخص الآخر.";
+    UseRecoveryCode => "Use my recovery code", "استخدام رمز الاسترداد";
+    SignInAgain => "Sign in again", "تسجيل الدخول مجددًا";
+    ErrAccountChanged => "Your account changed on another device. Sign in again.", "تغيّر حسابك من جهاز آخر. سجّل الدخول مجددًا.";
     SignOutForget => "Sign out and forget this browser", "تسجيل الخروج ونسيان هذا المتصفح";
     ErrDeviceCode => "That code doesn't match this request. Don't approve it.", "الرمز لا يطابق هذا الطلب. لا تعتمده.";
     ErrDeviceExpired => "This request has expired. Ask again on the new device.", "انتهت صلاحية هذا الطلب. اطلب مجددًا على الجهاز الجديد.";
@@ -316,6 +356,7 @@ pub fn err_key(e: &crate::client::ClientError) -> K {
         InviteNeeded => K::ErrInviteNeeded,
         TrustConflict => K::ErrTrustConflict,
         Impersonation => K::AlarmIdentity,
+        AccountChanged(_) => K::ErrAccountChanged,
         Refused { code, .. } => code_key(code),
         Other(_) => K::ErrOther,
     }
@@ -385,6 +426,10 @@ pub fn when(lang: Lang, secs: u64) -> String {
     if ago < 7.0 * 86400.0 {
         let opts = js_sys::Object::new();
         let _ = js_sys::Reflect::set(&opts, &"numeric".into(), &"auto".into());
+        if lang == Lang::Ar {
+            // Same digits as the rest of the Arabic screens.
+            let _ = js_sys::Reflect::set(&opts, &"numberingSystem".into(), &"arab".into());
+        }
         let rtf = js_sys::Intl::RelativeTimeFormat::new(&locales, &opts);
         let (v, unit) = if ago < 45.0 {
             (0.0, "second")
@@ -399,6 +444,10 @@ pub fn when(lang: Lang, secs: u64) -> String {
     }
     let opts = js_sys::Object::new();
     let _ = js_sys::Reflect::set(&opts, &"dateStyle".into(), &"medium".into());
+    if lang == Lang::Ar {
+        // Same digits as the rest of the Arabic screens.
+        let _ = js_sys::Reflect::set(&opts, &"numberingSystem".into(), &"arab".into());
+    }
     let dtf = js_sys::Intl::DateTimeFormat::new(&locales, &opts);
     let d = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(secs as f64 * 1000.0));
     dtf.format().call1(&dtf, &d).ok().and_then(|v| v.as_string()).unwrap_or_default()

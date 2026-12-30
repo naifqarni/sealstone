@@ -406,6 +406,9 @@ pub fn Recover() -> impl IntoView {
     let code_err = RwSignal::new(None::<String>);
     let pass_err = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    // Off by default: recovery usually means a device was lost, and a lost
+    // device shouldn't keep working (best practice at Apple and 1Password).
+    let keep = RwSignal::new(false);
     let navigate = use_navigate();
     let submit = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
@@ -424,7 +427,7 @@ pub fn Recover() -> impl IntoView {
         let app = app.clone();
         let navigate = navigate.clone();
         leptos::task::spawn_local(async move {
-            match app.client().recover(&u, &c, &p).await {
+            match app.client().recover(&u, &c, &p, keep.get_untracked()).await {
                 Ok((acct, fresh, group)) => {
                     app.pending_code.set(Some((fresh, group)));
                     app.account.set(Some(acct));
@@ -449,6 +452,10 @@ pub fn Recover() -> impl IntoView {
                 <Strength password=password username=Signal::derive(move || username.get())/>
                 <Field label=K::RepeatPassword value=repeat kind="password" autocomplete="new-password" id="repeat"
                     error=Signal::derive(move || pass_err.get())/>
+                <label class="check">
+                    <input type="checkbox" prop:checked=move || keep.get() on:change=move |e| keep.set(event_target_checked(&e))/>
+                    <span>{tr(K::KeepDevices)}<span class="muted small block">{tr(K::KeepDevicesHint)}</span></span>
+                </label>
                 <button class="primary block" type="submit" disabled=move || busy.get()>
                     {move || if busy.get() { view! { <Spinner/>{i.t(K::Unlocking)} }.into_any() } else { i.t(K::RecoverButton).into_any() }}
                 </button>

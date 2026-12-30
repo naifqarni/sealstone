@@ -8,6 +8,7 @@ use crate::i18n::{I18n, K, err_text, tr, use_i18n, when};
 use crate::ui::icons::{I, Icon, icon_for};
 use crate::ui::{Field, Modal, Spinner, Toasts, human_size};
 use leptos::ev;
+use wasm_bindgen::{JsCast, JsValue};
 use leptos::html;
 use leptos::prelude::*;
 use leptos_router::components::A;
@@ -20,11 +21,17 @@ enum Dialog {
     NewFolder,
     Rename(Item),
     Move(Item),
-    Delete(Item),
     Share,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
+enum ListState {
+    Loading,
+    Failed(crate::client::ClientError),
+    Ready,
+}
+
+#[derive(Clone, Copy)]
 struct Ctx {
     space: Memo<String>,
     folder: Memo<Option<String>>,
@@ -49,19 +56,11 @@ pub fn Drive() -> impl IntoView {
     let filter = RwSignal::new(String::new());
     let toasts = expect_context::<Toasts>();
 
-    let info = {
-        let app = app.clone();
-        LocalResource::new(move || {
-            let app = app.clone();
-            let s = space.get();
-            app.changes.track();
-            async move {
-                let spaces = app.client().spaces().await.unwrap_or_default();
-                spaces.into_iter().find(|x| x.id == s)
-            }
-        })
-    };
-    let this_space = Signal::derive(move || info.get().flatten());
+    let spaces = app.spaces;
+    let this_space = Signal::derive(move || {
+        let s = space.get();
+        spaces.with(|v| v.as_ref().and_then(|v| v.iter().find(|x| x.id == s).cloned()))
+    });
     let can_write = Signal::derive(move || this_space.get().is_some_and(|s| s.your_role != Role::Viewer));
     let ctx = Ctx { space, folder, dialog, open_file, can_write };
     provide_context(ctx.clone());
@@ -88,6 +87,30 @@ pub fn Drive() -> impl IntoView {
             async move { app.client().integrity(&s).await.ok() }
         })
     };
+    // The list stays mounted across reloads, so a reload (someone else's
+    // change arriving live) doesn't close an open menu or lose focus.
+    let items_now = RwSignal::new(Vec::<Item>::new());
+    let list_state = RwSignal::new(ListState::Loading);
+    Effect::new(move |_| {
+        if let Some((r, _)) = listing.get() {
+            match r {
+                Ok(v) => {
+                    if items_now.with_untracked(|old| old != &v) {
+                        items_now.set(v);
+                    }
+                    if list_state.with_untracked(|s| *s != ListState::Ready) {
+                        list_state.set(ListState::Ready);
+                    }
+                }
+                Err(e) => list_state.set(ListState::Failed(e)),
+            }
+        }
+    });
+    Effect::new(move |_| {
+        space.track();
+        folder.track();
+        list_state.set(ListState::Loading);
+    });
     // Leaving the folder closes the preview and clears the filter.
     Effect::new(move |_| {
         folder.track();
@@ -100,9 +123,8 @@ pub fn Drive() -> impl IntoView {
     let dragging = RwSignal::new(0i32);
     let start_uploads = {
         let app = app.clone();
-        move |files: web_sys::FileList| {
-            let list: Vec<web_sys::File> = (0..files.length()).filter_map(|n| files.item(n)).collect();
-            upload_batch(app.clone(), i, toasts, space.get_untracked(), folder.get_untracked(), list);
+        move |files: Vec<Upload>| {
+            upload_batch(app.clone(), i, toasts, space.get_untracked(), folder.get_untracked(), files);
         }
     };
     let on_pick = {
@@ -110,12 +132,31 @@ pub fn Drive() -> impl IntoView {
         move |_| {
             if let Some(inp) = file_input.get() {
                 if let Some(files) = inp.files() {
-                    start(files);
+                    start(from_list(&files, false));
                 }
                 inp.set_value("");
             }
         }
     };
+    let folder_input = NodeRef::<html::Input>::new();
+    let on_pick_folder = {
+        let start = start_uploads.clone();
+        move |_| {
+            if let Some(inp) = folder_input.get() {
+                if let Some(files) = inp.files() {
+                    start(from_list(&files, true));
+                }
+                inp.set_value("");
+            }
+        }
+    };
+    // The folder picker is a plain file input with webkitdirectory set.
+    Effect::new(move |_| {
+        if let Some(inp) = folder_input.get() {
+            let _ = inp.set_attribute("webkitdirectory", "");
+        }
+    });
+    let upload_menu = RwSignal::new(false);
     let on_drop = {
         let start = start_uploads.clone();
         move |e: ev::DragEvent| {
@@ -124,9 +165,23 @@ pub fn Drive() -> impl IntoView {
             if !can_write.get_untracked() {
                 return;
             }
-            if let Some(files) = e.data_transfer().and_then(|d| d.files()) {
-                start(files);
+            let Some(dt) = e.data_transfer() else { return };
+            // Entries must be taken during the drop event; reading them can wait.
+            let entries = dropped_entries(&dt);
+            if entries.is_empty() {
+                if let Some(files) = dt.files() {
+                    start(from_list(&files, false));
+                }
+                return;
             }
+            let start = start.clone();
+            leptos::task::spawn_local(async move {
+                let mut out = Vec::new();
+                for en in entries {
+                    walk(en, Vec::new(), &mut out).await;
+                }
+                start(out);
+            });
         }
     };
 
@@ -146,21 +201,42 @@ pub fn Drive() -> impl IntoView {
                             <button class="secondary" on:click=move |_| dialog.set(Dialog::NewFolder)>
                                 <I icon=Icon::FolderPlus/><span class="label">{tr(K::NewFolder)}</span>
                             </button>
-                            <button class="primary" on:click=move |_| { if let Some(f) = file_input.get() { f.click() } }>
-                                <I icon=Icon::Upload/><span class="label">{tr(K::Upload)}</span>
-                            </button>
+                            <div class="split menu-wrap">
+                                <button class="primary" on:click=move |_| { if let Some(f) = file_input.get() { f.click() } }>
+                                    <I icon=Icon::Upload/><span class="label">{tr(K::Upload)}</span>
+                                </button>
+                                <button class="primary caret" aria-haspopup="menu" aria-expanded=move || upload_menu.get().to_string()
+                                    aria-label=move || i.t(K::UploadFolder)
+                                    on:click=move |e| { e.stop_propagation(); upload_menu.update(|o| *o = !*o) }>
+                                    <I icon=Icon::ChevronDown/>
+                                </button>
+                                <Show when=move || upload_menu.get()>
+                                    <div class="menu" role="menu" on:click=|e| e.stop_propagation()>
+                                        <button role="menuitem" on:click=move |_| { upload_menu.set(false); if let Some(f) = file_input.get() { f.click() } }>
+                                            <I icon=Icon::File/>{tr(K::UploadFiles)}
+                                        </button>
+                                        <button role="menuitem" on:click=move |_| { upload_menu.set(false); if let Some(f) = folder_input.get() { f.click() } }>
+                                            <I icon=Icon::Folder/>{tr(K::UploadFolder)}
+                                        </button>
+                                    </div>
+                                </Show>
+                            </div>
                         </Show>
+                        <A href=move || format!("/trash/{}", space.get()) attr:class="button ghost icon-only" attr:title=move || i.t(K::Trash) attr:aria-label=move || i.t(K::Trash)>
+                            <I icon=Icon::Trash/>
+                        </A>
                         <input type="file" multiple class="visually-hidden" node_ref=file_input on:change=on_pick tabindex="-1" aria-hidden="true"/>
+                        <input type="file" multiple class="visually-hidden" node_ref=folder_input on:change=on_pick_folder tabindex="-1" aria-hidden="true"/>
                     </div>
                 </header>
                 <div class="content" class:with-preview=move || open_file.get().is_some()>
                     <div class="listing">
-                        <Suspense fallback=|| view! { <div class="list-loading"><Spinner/></div> }>
-                            {move || listing.get().map(|(items, _)| match items {
-                                Ok(items) => view! { <ItemList items=items filter=filter/> }.into_any(),
-                                Err(e) => view! { <div class="empty"><I icon=Icon::Alert/><p>{err_text(i, &e)}</p></div> }.into_any(),
-                            })}
-                        </Suspense>
+                            {move || match list_state.get() {
+                                ListState::Loading => view! { <div class="list-loading"><Spinner/></div> }.into_any(),
+                                ListState::Failed(e) => view! { <div class="empty"><I icon=Icon::Alert/><p>{err_text(i, &e)}</p></div> }.into_any(),
+                                ListState::Ready => view! { <ItemList items=Signal::from(items_now) filter=filter/> }.into_any(),
+                            }}
+                        
                     </div>
                     {move || open_file.get().map(|item| view! { <FilePreview item=item/> })}
                 </div>
@@ -174,12 +250,16 @@ pub fn Drive() -> impl IntoView {
 }
 
 /// Uploads a batch with one quiet progress note, not one per file.
-fn upload_batch(app: AppState, i: I18n, toasts: Toasts, space: String, folder: Option<String>, files: Vec<web_sys::File>) {
+fn upload_batch(app: AppState, i: I18n, toasts: Toasts, space: String, folder: Option<String>, files: Vec<Upload>) {
     if files.is_empty() {
         return;
     }
-    let n = files.len();
-    let first = files[0].name();
+    if files.len() > MAX_BATCH {
+        toasts.push(i.f(K::TooManyFiles, &[&crate::i18n::digits(i.lang.get_untracked(), &MAX_BATCH.to_string())]), true);
+        return;
+    }
+    let n = files.iter().filter(|u| u.file.is_some()).count();
+    let first = files.iter().find_map(|u| u.file.as_ref().map(|f| f.name())).unwrap_or_default();
     let title = move |k: K, done: usize| {
         if n == 1 {
             format!("{} · {}", i.t(k), first)
@@ -189,31 +269,61 @@ fn upload_batch(app: AppState, i: I18n, toasts: Toasts, space: String, folder: O
         }
     };
     let tid = toasts.progress(title(K::Encrypting, 0));
-    let sizes: Vec<f64> = files.iter().map(|f| f.size().max(1.0)).collect();
-    let total: f64 = sizes.iter().sum();
+    let total: f64 = files.iter().filter_map(|u| u.file.as_ref()).map(|f| f.size().max(1.0)).sum::<f64>().max(1.0);
     leptos::task::spawn_local(async move {
         let mut done_bytes = 0.0;
         let mut failed = None;
-        for (k, f) in files.into_iter().enumerate() {
+        // Folders made so far, by path below the current folder.
+        let mut made: std::collections::HashMap<Vec<String>, Option<String>> = std::collections::HashMap::new();
+        made.insert(Vec::new(), folder.clone());
+        let mut k = 0;
+        let mut last_shown = js_sys::Date::now();
+        'files: for u in files {
+            // Make (or find) each folder on the way down.
+            for depth in 1..=u.dirs.len() {
+                let path = u.dirs[..depth].to_vec();
+                if made.contains_key(&path) {
+                    continue;
+                }
+                let parent = made.get(&u.dirs[..depth - 1]).cloned().flatten();
+                match app.client().ensure_folder(&space, parent.as_deref(), &u.dirs[depth - 1]).await {
+                    Ok(f) => {
+                        made.insert(path, Some(f.id));
+                    }
+                    Err(e) => {
+                        failed = Some(e);
+                        break 'files;
+                    }
+                }
+            }
+            let Some(f) = u.file else { continue };
+            let parent = made.get(&u.dirs).cloned().flatten();
             let base = done_bytes;
-            let share = sizes[k];
+            let share = f.size().max(1.0);
             let progress: Rc<dyn Fn(f64)> = Rc::new(move |p| toasts.set_progress(tid, (base + p * share) / total));
-            match app.client().upload_file(&space, folder.as_deref(), f, progress).await {
-                Ok(_) => app.changed(),
+            match app.client().upload_file(&space, parent.as_deref(), f, progress).await {
+                // Show new files every few seconds, not after each one.
+                Ok(_) if js_sys::Date::now() - last_shown > 3000.0 => {
+                    last_shown = js_sys::Date::now();
+                    app.changed();
+                }
+                Ok(_) => {}
                 Err(e) => {
                     failed = Some(e);
                     break;
                 }
             }
             done_bytes += share;
+            k += 1;
             if n > 1 {
                 toasts.list.try_update(|l| {
                     if let Some(t) = l.iter_mut().find(|t| t.id == tid) {
-                        t.text = title(K::Encrypting, k + 1);
+                        t.text = title(K::Encrypting, k);
                     }
                 });
             }
         }
+        app.changed();
         match failed {
             None => toasts.finish(tid, title(K::Uploaded, n)),
             Some(e) => {
@@ -319,31 +429,30 @@ fn MembersButton(space: Space) -> impl IntoView {
 }
 
 #[component]
-fn ItemList(items: Vec<Item>, filter: RwSignal<String>) -> impl IntoView {
+fn ItemList(items: Signal<Vec<Item>>, filter: RwSignal<String>) -> impl IntoView {
     let ctx = expect_context::<Ctx>();
     let i = use_i18n();
-    let total = items.len();
-    let items = StoredValue::new(items);
     let shown = move || {
         let q = filter.get().to_lowercase();
-        items.with_value(|v| v.iter().filter(|it| q.is_empty() || it.name.to_lowercase().contains(&q)).cloned().collect::<Vec<_>>())
+        items.with(|v| v.iter().filter(|it| q.is_empty() || it.name.to_lowercase().contains(&q)).cloned().collect::<Vec<_>>())
     };
-    if total == 0 {
-        return view! {
+    let empty = Memo::new(move |_| items.with(|v| v.is_empty()));
+    let many = Memo::new(move |_| items.with(|v| v.len() > 8));
+    move || if empty.get() {
+        view! {
             <div class="empty">
                 <div class="empty-art"><I icon=Icon::Folder/></div>
                 <h2>{tr(K::EmptyTitle)}</h2>
                 <Show when=move || ctx.can_write.get()><p class="muted">{tr(K::EmptyBody)}</p></Show>
             </div>
         }
-        .into_any();
-    }
-    view! {
+        .into_any()
+    } else { view! {
         <div class="list-head">
             <span class="col-name">{tr(K::Name)}</span>
             <span class="col-mod">{tr(K::Modified)}</span>
             <span class="col-size">{tr(K::Size)}</span>
-            {(total > 8).then(|| view! {
+            {move || many.get().then(|| view! {
                 <label class="filter">
                     <I icon=Icon::Search/>
                     <input type="search" placeholder=move || i.t(K::Filter) aria-label=move || i.t(K::Filter)
@@ -358,7 +467,7 @@ fn ItemList(items: Vec<Item>, filter: RwSignal<String>) -> impl IntoView {
         </ul>
         <Show when=move || shown().is_empty()><p class="muted center pad">{tr(K::NoMatch)}</p></Show>
     }
-    .into_any()
+    .into_any() }
 }
 
 #[component]
@@ -399,6 +508,8 @@ fn Row(item: Item) -> impl IntoView {
         ctx.dialog.set(d);
     };
     let (r, m, d) = (item.clone(), item.clone(), item.clone());
+    let app_row = StoredValue::new(app.clone());
+    let menu_close = move || menu.set(false);
     let handle = window_event_listener(ev::click, move |_| menu.set(false));
     on_cleanup(move || handle.remove());
     view! {
@@ -421,7 +532,7 @@ fn Row(item: Item) -> impl IntoView {
                         {ctx.can_write.get_untracked().then(|| view! {
                             <button role="menuitem" on:click=move |_| set(Dialog::Rename(r.clone()))><I icon=Icon::Pencil/>{tr(K::Rename)}</button>
                             <button role="menuitem" on:click=move |_| set(Dialog::Move(m.clone()))><I icon=Icon::Move/>{tr(K::Move)}</button>
-                            <button role="menuitem" class="danger" on:click=move |_| set(Dialog::Delete(d.clone()))><I icon=Icon::Trash/>{tr(K::Delete)}</button>
+                            <button role="menuitem" class="danger" on:click=move |_| { menu_close(); move_to_trash(app_row.get_value(), ctx, i, toasts, d.clone()) }><I icon=Icon::Trash/>{tr(K::Delete)}</button>
                         })}
                     </div>
                 }) }}
@@ -538,7 +649,6 @@ fn Dialogs(space_info: Signal<Option<Space>>) -> impl IntoView {
         Dialog::NewFolder => i.t(K::NewFolder).to_string(),
         Dialog::Rename(_) => i.t(K::Rename).to_string(),
         Dialog::Move(it) => i.f(K::MoveTitle, &[&it.name]),
-        Dialog::Delete(it) => i.f(K::DeleteTitle, &[&it.name]),
         Dialog::Share => i.f(K::PeopleIn, &[&space_info.get().map(|s| s.name).unwrap_or_default()]),
         Dialog::None => String::new(),
     });
@@ -550,7 +660,6 @@ fn Dialogs(space_info: Signal<Option<Space>>) -> impl IntoView {
                     Dialog::NewFolder => view! { <NameForm item=None/> }.into_any(),
                     Dialog::Rename(it) => view! { <NameForm item=Some(it)/> }.into_any(),
                     Dialog::Move(it) => view! { <MoveForm item=it/> }.into_any(),
-                    Dialog::Delete(it) => view! { <DeleteForm item=it/> }.into_any(),
                     _ => ().into_any(),
                 }}
             </Modal>
@@ -614,41 +723,35 @@ fn NameForm(item: Option<Item>) -> impl IntoView {
     }
 }
 
-#[component]
-fn DeleteForm(item: Item) -> impl IntoView {
-    let ctx = expect_context::<Ctx>();
-    let app = use_app();
-    let i = use_i18n();
-    let toasts = expect_context::<Toasts>();
-    let busy = RwSignal::new(false);
-    let folder = item.is_folder();
-    let go = move |_| {
-        busy.set(true);
-        let app = app.clone();
-        let item = item.clone();
-        leptos::task::spawn_local(async move {
-            match app.client().delete(&item).await {
-                Ok(()) => {
-                    if ctx.open_file.get_untracked().is_some_and(|f| f.id == item.id) {
-                        ctx.open_file.try_set(None);
-                    }
-                    app.changed();
-                    ctx.dialog.try_set(Dialog::None);
+/// Moves an item to the trash at once, with Undo on the note: nothing is
+/// lost until someone empties the trash, so no question first.
+fn move_to_trash(app: AppState, ctx: Ctx, i: I18n, toasts: Toasts, item: Item) {
+    leptos::task::spawn_local(async move {
+        match app.client().delete(&item).await {
+            Ok(()) => {
+                if ctx.open_file.get_untracked().is_some_and(|f| f.id == item.id) {
+                    ctx.open_file.try_set(None);
                 }
-                Err(e) => {
-                    busy.try_set(false);
-                    report(i, toasts, &e);
-                }
+                app.changed();
+                let undo = {
+                    let app = app.clone();
+                    let item = item.clone();
+                    Callback::new(move |_| {
+                        let app = app.clone();
+                        let item = item.clone();
+                        leptos::task::spawn_local(async move {
+                            match app.client().restore(&item).await {
+                                Ok(()) => app.changed(),
+                                Err(e) => report(i, toasts, &e),
+                            }
+                        });
+                    })
+                };
+                toasts.with_action(i.f(K::MovedToTrash, &[&item.name]), i.t(K::Undo).into(), undo);
             }
-        });
-    };
-    view! {
-        <p>{if folder { tr(K::DeleteFolderBody)() } else { tr(K::DeleteBody)() }}</p>
-        <div class="actions">
-            <button class="secondary" on:click=move |_| ctx.dialog.set(Dialog::None)>{tr(K::Cancel)}</button>
-            <button class="danger-solid" disabled=move || busy.get() on:click=go><I icon=Icon::Trash/>{tr(K::Delete)}</button>
-        </div>
-    }
+            Err(e) => report(i, toasts, &e),
+        }
+    });
 }
 
 /// Browse folders of the same space and pick where the item goes.
@@ -734,4 +837,105 @@ fn MoveForm(item: Item) -> impl IntoView {
             <button class="primary" disabled=move || busy.get() || !here_ok() on:click=go>{tr(K::MoveHere)}</button>
         </div>
     }
+}
+
+/// At most this many files and folders in one upload.
+const MAX_BATCH: usize = 10_000;
+
+/// One thing to upload: a file (or, with no file, an empty folder) and the
+/// folders it sits in below the folder it was dropped on.
+pub struct Upload {
+    dirs: Vec<String>,
+    file: Option<web_sys::File>,
+}
+
+/// A folder name from the person's computer, or None if it can't be one.
+fn dir_name(s: &str) -> Option<String> {
+    let s = s.trim();
+    (!s.is_empty() && s != "." && s != ".." && s.chars().count() <= 255).then(|| s.to_string())
+}
+
+/// Files from a file input; with `folders`, keeps each file's folder path.
+fn from_list(files: &web_sys::FileList, folders: bool) -> Vec<Upload> {
+    (0..files.length())
+        .filter_map(|n| files.item(n))
+        .filter_map(|f| {
+            let mut dirs = Vec::new();
+            if folders {
+                let rel = js_sys::Reflect::get(&f, &"webkitRelativePath".into()).ok().and_then(|v| v.as_string()).unwrap_or_default();
+                let mut parts: Vec<&str> = rel.split('/').collect();
+                parts.pop(); // the file's own name
+                for p in parts {
+                    dirs.push(dir_name(p)?);
+                }
+            }
+            Some(Upload { dirs, file: Some(f) })
+        })
+        .collect()
+}
+
+/// Entries of a drop (files and folders), taken while the event lasts.
+fn dropped_entries(dt: &web_sys::DataTransfer) -> Vec<JsValue> {
+    let items = dt.items();
+    let mut out = Vec::new();
+    for n in 0..items.length() {
+        let Some(item) = items.get(n) else { continue };
+        if item.kind() != "file" {
+            continue;
+        }
+        let get = js_sys::Reflect::get(&item, &"webkitGetAsEntry".into()).ok().and_then(|f| f.dyn_into::<js_sys::Function>().ok());
+        if let Some(entry) = get.and_then(|f| f.call0(&item).ok()).filter(|e| !e.is_null() && !e.is_undefined()) {
+            out.push(entry);
+        }
+    }
+    out
+}
+
+/// Calls `obj.method(success, error)` and waits for the callback.
+async fn callback(obj: &JsValue, method: &str) -> Option<JsValue> {
+    let f: js_sys::Function = js_sys::Reflect::get(obj, &method.into()).ok()?.dyn_into().ok()?;
+    let obj = obj.clone();
+    let p = js_sys::Promise::new(&mut |ok, err| {
+        let _ = f.call2(&obj, &ok, &err);
+    });
+    wasm_bindgen_futures::JsFuture::from(p).await.ok()
+}
+
+/// Walks a dropped file or folder, depth first.
+fn walk<'a>(entry: JsValue, dirs: Vec<String>, out: &'a mut Vec<Upload>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>> {
+    Box::pin(async move {
+        if out.len() > MAX_BATCH {
+            return;
+        }
+        let flag = |k: &str| js_sys::Reflect::get(&entry, &k.into()).ok().and_then(|v| v.as_bool()).unwrap_or(false);
+        let name = js_sys::Reflect::get(&entry, &"name".into()).ok().and_then(|v| v.as_string()).unwrap_or_default();
+        if flag("isFile") {
+            if let Some(f) = callback(&entry, "file").await.and_then(|f| f.dyn_into::<web_sys::File>().ok()) {
+                out.push(Upload { dirs, file: Some(f) });
+            }
+        } else if flag("isDirectory") {
+            let Some(name) = dir_name(&name) else { return };
+            let mut here = dirs;
+            here.push(name);
+            out.push(Upload { dirs: here.clone(), file: None });
+            let Some(reader) = js_sys::Reflect::get(&entry, &"createReader".into())
+                .ok()
+                .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
+                .and_then(|f| f.call0(&entry).ok())
+            else {
+                return;
+            };
+            // readEntries hands back a batch at a time until it returns none.
+            loop {
+                let Some(batch) = callback(&reader, "readEntries").await else { break };
+                let batch: js_sys::Array = batch.unchecked_into();
+                if batch.length() == 0 || out.len() > MAX_BATCH {
+                    break;
+                }
+                for e in batch.iter() {
+                    walk(e, here.clone(), out).await;
+                }
+            }
+        }
+    })
 }

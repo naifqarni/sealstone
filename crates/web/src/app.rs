@@ -37,14 +37,34 @@ pub struct AppState {
     pub waiting: RwSignal<Option<String>>,
     /// This browser caught the server contradicting what it saw before.
     pub alarm: RwSignal<Option<crate::client::Alarm>>,
+    /// The spaces you're in, loaded once for every screen that needs them.
+    pub spaces: RwSignal<Option<Vec<crate::client::Space>>>,
+    /// How many contacts' keys changed since you last looked.
+    pub key_changes: RwSignal<usize>,
+    /// A reload is already scheduled (see `changed`).
+    queued: StoredValue<bool>,
 }
 
 impl AppState {
     pub fn client(&self) -> Client {
         self.client.get_value()
     }
+    /// Something changed: reload what's on screen. Calls within 250 ms are
+    /// folded into one reload, since each reload fetches and checks the log
+    /// (a folder upload would otherwise reload after every file).
     pub fn changed(&self) {
-        self.changes.update(|n| *n += 1);
+        if self.queued.try_get_value().unwrap_or(true) {
+            return;
+        }
+        self.queued.set_value(true);
+        let (changes, queued, account) = (self.changes, self.queued, self.account);
+        leptos::task::spawn_local(async move {
+            gloo_timers::future::TimeoutFuture::new(250).await;
+            queued.try_set_value(false);
+            if account.try_get_untracked().flatten().is_some() {
+                changes.try_update(|n| *n += 1);
+            }
+        });
     }
 }
 
@@ -92,6 +112,9 @@ pub fn App(client: Client) -> impl IntoView {
         pending_code: RwSignal::new(None),
         waiting: RwSignal::new(None),
         alarm: RwSignal::new(None),
+        spaces: RwSignal::new(None),
+        key_changes: RwSignal::new(0),
+        queued: StoredValue::new(false),
     };
     provide_context(state.clone());
     provide_context(Toasts::new());
@@ -117,6 +140,38 @@ pub fn App(client: Client) -> impl IntoView {
     // Restore a session that is still unlocked (the core keeps it).
     let ready = RwSignal::new(false);
     let alarm = state.alarm;
+    {
+        // Someone else changed something: reload what's on screen.
+        let state = state.clone();
+        crate::client::on_change(std::rc::Rc::new(move |_space| state.changed()));
+    }
+    {
+        // One list of spaces for the sidebar and every page.
+        let state = state.clone();
+        let res = LocalResource::new({
+            let state = state.clone();
+            move || {
+                let state = state.clone();
+                state.changes.track();
+                let signed_in = state.account.with(|a| a.is_some());
+                async move {
+                    if !signed_in {
+                        return (None, 0);
+                    }
+                    // Spaces first: loading them is what finds key changes.
+                    let spaces = state.client().spaces().await.ok();
+                    let changed = state.client().key_changes().await.map(|v| v.len()).unwrap_or(0);
+                    (spaces, changed)
+                }
+            }
+        });
+        Effect::new(move |_| {
+            if let Some((v, n)) = res.get() {
+                state.spaces.set(v);
+                state.key_changes.set(n);
+            }
+        });
+    }
     crate::client::on_alarm(std::rc::Rc::new(move |k| {
         let _ = alarm.try_set(Some(k));
     }));
@@ -143,6 +198,7 @@ pub fn App(client: Client) -> impl IntoView {
                     <Route path=path!("/approve") view=|| view! { <Guard><pages::device::Approve/></Guard> }/>
                     <Route path=path!("/s/:space") view=|| view! { <Guard><pages::drive::Drive/></Guard> }/>
                     <Route path=path!("/s/:space/:folder") view=|| view! { <Guard><pages::drive::Drive/></Guard> }/>
+                    <Route path=path!("/trash/:space") view=|| view! { <Guard><pages::trash::Trash/></Guard> }/>
                     <Route path=path!("/settings") view=|| view! { <Guard><pages::settings::Settings/></Guard> }/>
                 </Routes>
             </Show>

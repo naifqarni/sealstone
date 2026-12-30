@@ -309,6 +309,7 @@ pub fn Alarm(kind: crate::client::Alarm) -> impl IntoView {
     let body = match kind {
         crate::client::Alarm::History => K::AlarmBody,
         crate::client::Alarm::Identity => K::AlarmIdentity,
+        crate::client::Alarm::AccountChanged(by_recovery) => return view! { <AccountChanged by_recovery/> }.into_any(),
     };
     view! {
         <div class="center-page alarm" role="alert">
@@ -317,6 +318,35 @@ pub fn Alarm(kind: crate::client::Alarm) -> impl IntoView {
                 <h1>{tr(K::AlarmTitle)}</h1>
                 <p>{tr(body)}</p>
                 <p class="muted">{tr(K::AlarmWhat)}</p>
+            </main>
+        </div>
+    }
+    .into_any()
+}
+
+/// The account changed on another device (new keys, this browser removed,
+/// or the recovery code used). Not an attack by itself, so this is calm,
+/// unless the recovery code was used and that might not have been you.
+#[component]
+fn AccountChanged(by_recovery: bool) -> impl IntoView {
+    // A full reload starts a fresh worker with nothing left of this session.
+    let go = |path: &'static str| move |_| {
+        if let Some(w) = web_sys::window() {
+            let _ = w.location().assign(path);
+        }
+    };
+    view! {
+        <div class="center-page" role="alert">
+            <main class="device-card">
+                <div class=if by_recovery { "recovery-icon bad" } else { "recovery-icon" }>
+                    <I icon=if by_recovery { Icon::Alert } else { Icon::Key }/>
+                </div>
+                <h1>{tr(if by_recovery { K::AccountRecoveredTitle } else { K::AccountChangedTitle })}</h1>
+                <p>{tr(if by_recovery { K::AccountRecoveredBody } else { K::AccountChangedBody })}</p>
+                <div class="actions center">
+                    {by_recovery.then(|| view! { <button class="secondary" on:click=go("/recover")>{tr(K::UseRecoveryCode)}</button> })}
+                    <button class="primary" on:click=go("/signin")>{tr(K::SignInAgain)}</button>
+                </div>
             </main>
         </div>
     }
