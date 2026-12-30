@@ -134,8 +134,8 @@ impl DriveClient for WorkerClient {
     async fn cancel_pending(&self) {
         let _ = self.send(Cmd::CancelPending).await;
     }
-    async fn recover(&self, username: &str, code: &str, new_password: &str) -> Result<(Account, String, u8)> {
-        expect!(self.send(Cmd::Recover { username: username.into(), code: code.into(), new_password: new_password.into() }).await,
+    async fn recover(&self, username: &str, code: &str, new_password: &str, keep_devices: bool) -> Result<(Account, String, u8)> {
+        expect!(self.send(Cmd::Recover { username: username.into(), code: code.into(), new_password: new_password.into(), keep_devices }).await,
             Reply::AccountAndCode(a, c, g) => (a, c, g))
     }
     async fn sign_out(&self, forget: bool) {
@@ -144,8 +144,17 @@ impl DriveClient for WorkerClient {
     async fn devices(&self) -> Result<Vec<Device>> {
         expect!(self.send(Cmd::Devices).await, Reply::Devices(v) => v)
     }
-    async fn remove_device(&self, id: &str) -> Result<()> {
-        expect!(self.send(Cmd::RemoveDevice { id: id.into() }).await, Reply::Done => ())
+    async fn remove_device(&self, id: &str, password: &str) -> Result<()> {
+        expect!(self.send(Cmd::RemoveDevice { id: id.into(), password: password.into() }).await, Reply::Done => ())
+    }
+    async fn rotate_keys(&self, password: &str) -> Result<()> {
+        expect!(self.send(Cmd::RotateKeys { password: password.into() }).await, Reply::Done => ())
+    }
+    async fn key_changes(&self) -> Result<Vec<KeyChange>> {
+        expect!(self.send(Cmd::KeyChanges).await, Reply::KeyChanges(v) => v)
+    }
+    async fn clear_key_changes(&self) {
+        let _ = self.send(Cmd::ClearKeyChanges).await;
     }
     async fn device_requests(&self) -> Result<Vec<DeviceRequest>> {
         expect!(self.send(Cmd::DeviceRequests).await, Reply::DeviceRequests(v) => v)
@@ -159,8 +168,8 @@ impl DriveClient for WorkerClient {
     async fn end_session(&self, id: &str) -> Result<()> {
         expect!(self.send(Cmd::EndSession { id: id.into() }).await, Reply::Done => ())
     }
-    async fn new_recovery_code(&self, password: &str) -> Result<(String, u8)> {
-        expect!(self.send(Cmd::NewRecoveryCode { password: password.into() }).await, Reply::CodeToConfirm(c, g) => (c, g))
+    async fn new_recovery_code(&self, password: &str, current_code: &str) -> Result<(String, u8)> {
+        expect!(self.send(Cmd::NewRecoveryCode { password: password.into(), current_code: current_code.into() }).await, Reply::CodeToConfirm(c, g) => (c, g))
     }
     async fn change_password(&self, old: &str, new: &str) -> Result<()> {
         expect!(self.send(Cmd::ChangePassword { old: old.into(), new: new.into() }).await, Reply::Done => ())

@@ -39,6 +39,8 @@ pub struct AppState {
     pub alarm: RwSignal<Option<crate::client::Alarm>>,
     /// The spaces you're in, loaded once for every screen that needs them.
     pub spaces: RwSignal<Option<Vec<crate::client::Space>>>,
+    /// How many contacts' keys changed since you last looked.
+    pub key_changes: RwSignal<usize>,
     /// A reload is already scheduled (see `changed`).
     queued: StoredValue<bool>,
 }
@@ -111,6 +113,7 @@ pub fn App(client: Client) -> impl IntoView {
         waiting: RwSignal::new(None),
         alarm: RwSignal::new(None),
         spaces: RwSignal::new(None),
+        key_changes: RwSignal::new(0),
         queued: StoredValue::new(false),
     };
     provide_context(state.clone());
@@ -151,12 +154,21 @@ pub fn App(client: Client) -> impl IntoView {
                 let state = state.clone();
                 state.changes.track();
                 let signed_in = state.account.with(|a| a.is_some());
-                async move { if signed_in { state.client().spaces().await.ok() } else { None } }
+                async move {
+                    if !signed_in {
+                        return (None, 0);
+                    }
+                    // Spaces first: loading them is what finds key changes.
+                    let spaces = state.client().spaces().await.ok();
+                    let changed = state.client().key_changes().await.map(|v| v.len()).unwrap_or(0);
+                    (spaces, changed)
+                }
             }
         });
         Effect::new(move |_| {
-            if let Some(v) = res.get() {
+            if let Some((v, n)) = res.get() {
                 state.spaces.set(v);
+                state.key_changes.set(n);
             }
         });
     }

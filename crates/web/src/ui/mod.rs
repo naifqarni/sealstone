@@ -89,12 +89,7 @@ pub fn Spinner() -> impl IntoView {
 
 /// A modal dialog. Escape and the backdrop close it; focus moves inside.
 #[component]
-pub fn Modal(
-    open: RwSignal<bool>,
-    title: Signal<String>,
-    children: ChildrenFn,
-    #[prop(optional)] wide: bool,
-) -> impl IntoView {
+pub fn Modal(open: RwSignal<bool>, title: Signal<String>, children: ChildrenFn, #[prop(optional)] wide: bool) -> impl IntoView {
     let panel = NodeRef::<html::Div>::new();
     let i = use_i18n();
     let title_id = "modal-title";
@@ -102,10 +97,7 @@ pub fn Modal(
         if open.get() {
             if let Some(el) = panel.get() {
                 // Focus the first field or button inside.
-                let target = el
-                    .query_selector("input, select, textarea, button.primary, button")
-                    .ok()
-                    .flatten();
+                let target = el.query_selector("input, select, textarea, button.primary, button").ok().flatten();
                 if let Some(t) = target.and_then(|t| wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(t).ok()) {
                     let _ = t.focus();
                 }

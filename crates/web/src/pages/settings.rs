@@ -24,10 +24,12 @@ pub fn Settings() -> impl IntoView {
                         <p class="muted">{tr(K::YourSafetyHelp)}</p>
                         {acct.map(|a| view! { <SafetyDigits number=a.safety_number/> })}
                     </section>
+                    <KeyChanges/>
                     <Devices/>
                     <Sessions/>
                     <PasswordCard/>
                     <RecoveryCard/>
+                    <NewKeysCard/>
                     <section class="card">
                         <h2>{tr(K::Appearance)}</h2>
                         <div class="segmented" role="radiogroup" aria-label=move || i.t(K::Appearance)>
@@ -65,15 +67,40 @@ fn Devices() -> impl IntoView {
             async move { app.client().devices().await }
         })
     };
-    let remove = move |_| {
+    let password = RwSignal::new(String::new());
+    let pw_err = RwSignal::new(None::<String>);
+    let busy = RwSignal::new(false);
+    Effect::new(move |_| {
+        if removing.get().is_none() {
+            password.set(String::new());
+            pw_err.set(None);
+        }
+    });
+    let remove = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
         let Some(d) = removing.get_untracked() else { return };
+        if busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
         let app = app.clone();
         leptos::task::spawn_local(async move {
-            if let Err(e) = app.client().remove_device(&d.id).await {
-                toasts.push(err_text(i, &e), true);
+            match app.client().remove_device(&d.id, &password.get_untracked()).await {
+                Ok(()) => {
+                    toasts.push(i.f(K::DeviceRemoved, &[&d.name]), false);
+                    removing.try_set(None);
+                    reload.try_update(|n| *n += 1);
+                    app.changed();
+                }
+                Err(crate::client::ClientError::BadCredentials) => {
+                    pw_err.try_set(Some(i.t(K::ErrWrongPassword).into()));
+                }
+                Err(e) => {
+                    toasts.push(err_text(i, &e), true);
+                    removing.try_set(None);
+                }
             }
-            removing.try_set(None);
-            reload.try_update(|n| *n += 1);
+            busy.try_set(false);
         });
     };
     view! {
@@ -108,10 +135,16 @@ fn Devices() -> impl IntoView {
                 <div class="confirm" role="alertdialog">
                     <p class="strong">{i.f(K::RemoveDeviceTitle, &[&d.name])}</p>
                     <p class="muted">{tr(K::RemoveDeviceBody)}</p>
-                    <div class="actions">
-                        <button class="secondary" on:click=move |_| removing.set(None)>{tr(K::Cancel)}</button>
-                        <button class="danger-solid" on:click=remove.clone()>{tr(K::Remove)}</button>
-                    </div>
+                    <form on:submit=remove.clone() class="narrow">
+                        <Field label=K::Password value=password kind="password" autocomplete="current-password" id="rd-pw" autofocus=true
+                            error=Signal::derive(move || pw_err.get())/>
+                        <div class="actions">
+                            <button type="button" class="secondary" on:click=move |_| removing.set(None)>{tr(K::Cancel)}</button>
+                            <button type="submit" class="danger-solid" disabled=move || busy.get() || password.get().is_empty()>
+                                {move || if busy.get() { view! { <Spinner/>{i.t(K::Remove)} }.into_any() } else { i.t(K::Remove).into_any() }}
+                            </button>
+                        </div>
+                    </form>
                 </div>
             })}
             <A href="/approve" attr:class="button secondary"><I icon=Icon::Plus/>{tr(K::ApproveNew)}</A>
@@ -204,7 +237,9 @@ fn PasswordCard() -> impl IntoView {
                     }
                     toasts.push(i.t(K::PasswordChanged).into(), false);
                 }
-                Err(e) => { old_err.try_set(Some(err_text(i, &e))); }
+                Err(e) => {
+                    old_err.try_set(Some(err_text(i, &e)));
+                }
             }
             busy.try_set(false);
         });
@@ -232,12 +267,14 @@ fn RecoveryCard() -> impl IntoView {
     let i = use_i18n();
     let open = RwSignal::new(false);
     let password = RwSignal::new(String::new());
+    let current = RwSignal::new(String::new());
     let error = RwSignal::new(None::<String>);
     let code = RwSignal::new(None::<(String, u8)>);
     let busy = RwSignal::new(false);
     Effect::new(move |_| {
         if !open.get() {
             password.set(String::new());
+            current.set(String::new());
             error.set(None);
             code.set(None);
             busy.set(false);
@@ -252,9 +289,13 @@ fn RecoveryCard() -> impl IntoView {
         busy.set(true);
         let app = app.clone();
         leptos::task::spawn_local(async move {
-            match app.client().new_recovery_code(&password.get_untracked()).await {
-                Ok(c) => { code.try_set(Some(c)); }
-                Err(e) => { error.try_set(Some(err_text(i, &e))); }
+            match app.client().new_recovery_code(&password.get_untracked(), &current.get_untracked()).await {
+                Ok(c) => {
+                    code.try_set(Some(c));
+                }
+                Err(e) => {
+                    error.try_set(Some(err_text(i, &e)));
+                }
             }
             busy.try_set(false);
         });
@@ -272,11 +313,12 @@ fn RecoveryCard() -> impl IntoView {
                         None => view! {
                             <form on:submit=submit.clone()>
                                 <p class="muted">{tr(K::ConfirmWithPassword)}</p>
+                                <Field label=K::RecoveryCode value=current ltr=true mono=true autocomplete="off" id="rc-current"/>
                                 <Field label=K::Password value=password kind="password" autocomplete="current-password" id="rc-pw"
                                     error=Signal::derive(move || error.get())/>
                                 <div class="actions">
                                     <button type="button" class="secondary" on:click=move |_| open.set(false)>{tr(K::Cancel)}</button>
-                                    <button type="submit" class="primary" disabled=move || busy.get() || password.get().is_empty()>{tr(K::Continue)}</button>
+                                    <button type="submit" class="primary" disabled=move || busy.get() || password.get().is_empty() || current.get().is_empty()>{tr(K::Continue)}</button>
                                 </div>
                             </form>
                         }.into_any(),
@@ -287,5 +329,118 @@ fn RecoveryCard() -> impl IntoView {
                 }
             </Modal>
         </section>
+    }
+}
+
+/// "My keys may have leaked": new account keys, every space moved to them.
+#[component]
+fn NewKeysCard() -> impl IntoView {
+    let app = use_app();
+    let i = use_i18n();
+    let toasts = expect_context::<Toasts>();
+    let open = RwSignal::new(false);
+    let password = RwSignal::new(String::new());
+    let error = RwSignal::new(None::<String>);
+    let busy = RwSignal::new(false);
+    Effect::new(move |_| {
+        if !open.get() {
+            password.set(String::new());
+            error.set(None);
+        }
+    });
+    let submit = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        if busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        let app = app.clone();
+        leptos::task::spawn_local(async move {
+            match app.client().rotate_keys(&password.get_untracked()).await {
+                Ok(()) => {
+                    open.try_set(false);
+                    toasts.push(i.t(K::NewKeysDone).into(), false);
+                    // The safety number changed.
+                    if let Some(a) = app.client().current().await {
+                        app.account.try_set(Some(a));
+                    }
+                    app.changed();
+                }
+                Err(crate::client::ClientError::BadCredentials) => {
+                    error.try_set(Some(i.t(K::ErrWrongPassword).into()));
+                }
+                Err(e) => {
+                    error.try_set(Some(err_text(i, &e)));
+                }
+            }
+            busy.try_set(false);
+        });
+    };
+    view! {
+        <section class="card">
+            <h2>{tr(K::NewKeys)}</h2>
+            <p class="muted">{tr(K::NewKeysHelp)}</p>
+            <button class="secondary" on:click=move |_| open.set(true)><I icon=Icon::Key/>{tr(K::MakeNewKeys)}</button>
+            <Modal open=open title=Signal::derive(move || i.t(K::MakeNewKeys).to_string())>
+                {let submit = submit.clone(); move || view! {
+                <form on:submit=submit.clone()>
+                    <p class="muted">{tr(K::NewKeysBody)}</p>
+                    <Field label=K::Password value=password kind="password" autocomplete="current-password" id="nk-pw"
+                        error=Signal::derive(move || error.get())/>
+                    <div class="actions">
+                        <button type="button" class="secondary" on:click=move |_| open.set(false)>{tr(K::Cancel)}</button>
+                        <button type="submit" class="primary" disabled=move || busy.get() || password.get().is_empty()>
+                            {move || if busy.get() { view! { <Spinner/>{i.t(K::MakeNewKeys)} }.into_any() } else { i.t(K::MakeNewKeys).into_any() }}
+                        </button>
+                    </div>
+                </form>
+                }}
+            </Modal>
+        </section>
+    }
+}
+
+/// People whose keys changed since you last looked, with both numbers, so
+/// you can compare the new one with them in person.
+#[component]
+fn KeyChanges() -> impl IntoView {
+    let app = use_app();
+    let list = {
+        let app = app.clone();
+        let changes = app.changes;
+        LocalResource::new(move || {
+            let app = app.clone();
+            changes.track();
+            async move { app.client().key_changes().await.unwrap_or_default() }
+        })
+    };
+    let clear = move |_| {
+        let app = app.clone();
+        leptos::task::spawn_local(async move {
+            app.client().clear_key_changes().await;
+            app.key_changes.try_set(0);
+            list.refetch();
+        });
+    };
+    view! {
+        {move || list.get().filter(|v| !v.is_empty()).map(|v| view! {
+            <section class="card notice-card" id="key-changes">
+                <h2><I icon=Icon::Alert/>{tr(K::KeyChangesTitle)}</h2>
+                <p class="muted">{tr(K::KeyChangesHelp)}</p>
+                <ul class="key-changes">
+                    {v.into_iter().map(|k| view! {
+                        <li>
+                            <p class="strong" dir="ltr">{k.username.clone()}</p>
+                            {k.by_recovery.then(|| view! { <p class="small warn-text">{tr(K::KeyChangeByRecovery)}</p> })}
+                            <div class="safety-pair">
+                                <div><p class="muted small">{tr(K::OldNumber)}</p><SafetyDigits number=k.old_safety_number.clone()/></div>
+                                <div><p class="muted small">{tr(K::NewNumber)}</p><SafetyDigits number=k.new_safety_number.clone()/></div>
+                            </div>
+                        </li>
+                    }).collect_view()}
+                </ul>
+                <button class="secondary" on:click=clear.clone()><I icon=Icon::Check/>{tr(K::MarkChecked)}</button>
+            </section>
+        })}
     }
 }

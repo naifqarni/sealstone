@@ -17,8 +17,29 @@ use wasm_bindgen::prelude::*;
 
 /// Elements a template may never contain.
 const REFUSED_TAGS: &[&str] = &[
-    "script", "iframe", "frame", "frameset", "object", "embed", "base", "link", "meta", "style", "form", "portal", "math",
-    "foreignobject", "use", "animate", "set", "handler", "noscript", "template", "svg:script", "xmp", "plaintext",
+    "script",
+    "iframe",
+    "frame",
+    "frameset",
+    "object",
+    "embed",
+    "base",
+    "link",
+    "meta",
+    "style",
+    "form",
+    "portal",
+    "math",
+    "foreignobject",
+    "use",
+    "animate",
+    "set",
+    "handler",
+    "noscript",
+    "template",
+    "svg:script",
+    "xmp",
+    "plaintext",
 ];
 /// Attributes that take a URL: only a plain same-site path is allowed.
 const URL_ATTRS: &[&str] = &["href", "src", "action", "formaction", "xlink:href", "poster", "data", "srcset", "background", "ping"];

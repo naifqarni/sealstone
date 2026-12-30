@@ -68,7 +68,13 @@ Every signature and KDF use carries a `sealstone/v1/...` label.
 
 * Username: ASCII `[a-z][a-z0-9._-]{1,30}[a-z0-9]` (`identity::check_username`).
 * `AccountSecrets` = two 32-byte seeds (Ed25519, X-Wing). Never leaves a device unencrypted.
-* `IdentityRecord` = `PublicIdentity {username, sign_pk, kem_pk, created_at}` + self-signature. Goes into the transparency log at sign-up. Safety number: `IdentityRecord::safety_number()` (60 digits).
+* `IdentityRecord` = `PublicIdentity {username, version, prev, sign_pk, kem_pk, recovery_sign_pk, recovery_kem_pk, devices, created_at}` + self-signature by `sign_pk` + `authority`. Every version goes into the transparency log, and the verifiable map holds the current one. Safety number: `IdentityRecord::safety_number()` (60 digits, over the account keys only).
+* **Versions** (`identity::check_successor`, applied by the map, replayed by auditing witnesses, and checked again by devices):
+  * v0 has `authority = Genesis`, `prev = 0`. Every later version has `version + 1`, `prev = hash(previous record)`.
+  * `Authority::Account(sig)`: signed by the previous version's account key. May change the account keys and the device list, never the recovery keys: otherwise anyone holding a device for a moment could kill the owner's code and keep the account (SEAL-41). Other sessions follow a device-only change silently (`Session::new_devices` lists what was added) when their keys are unchanged and their device is still listed; otherwise they get `AccountChanged`.
+  * `Authority::Recovery(sig)`: signed by the previous version's recovery key (derived from the recovery code). May change anything, and must set new recovery keys (the old code has been typed into a browser).
+  * Removing a device requires new account keys (the device held the old ones).
+  * `devices`: 1 to 32 `DeviceKey {device_id, kem_pk}`; the device list is logged, so a device the account didn't add can't hide.
 * **The password alone never protects the keys** (review finding SEAL-05).
   The server can run OPAQUE's OPRF itself, so it could guess passwords
   offline against anything sealed under the export key. So:
@@ -92,13 +98,14 @@ Every signature and KDF use carries a `sealstone/v1/...` label.
   server returns `password_wrap` and that device's bundle. A browser with
   no device (or a removed one) gets a session that can only ask for
   approval (`client::Login::NeedsApproval`).
-* New device: it makes a one-time X-Wing key and posts a request. It shows
+* New device: it makes its device state (its X-Wing key comes from the device secret) and posts a request. It shows
   `approval_code = H(username, request_id, device_id, kem_pk, name)[..16]`
   as 26 characters and a QR code. A signed-in device lists requests,
   recomputes the code from what the server shows, and approves only if the
   typed or scanned code matches (so the server can't swap the key or the
-  name). The secrets go `kem_seal`ed to the new device, which registers
-  its bundle with a signature by the account key. Requests last 10
+  name). The approving device signs the next identity version with the new
+  device added, seals the key history for it, and posts both; the server
+  logs the version and stores the bundle. Requests last 10
   minutes, work once, and at most 5 are pending. The screen says: "Only
   enter a code shown on a device you are holding right now."
 * Reload: the tab keeps `password_key` under a session-only,
@@ -107,12 +114,32 @@ Every signature and KDF use carries a `sealstone/v1/...` label.
 * Password change: re-register OPAQUE (signed by the account key after
   re-entering the password), re-wrap the same `password_key`. Every device
   keeps working.
-* Recovery: opens the recovery copy, sets a new password and a new code,
-  and registers this browser as a device. Other devices keep working.
-* Removing a device deletes its bundle and signs it out. **Limit:** a
-  device stolen while unlocked keeps the keys it already has until account
-  key rotation exists (not built). The device list is not logged yet
-  (planned: signed, logged like identities).
+* Bundles hold a `KeyHistory {current, older}` (at most 16 older), so a
+  device can still read spaces that have not moved to the newest keys.
+  Any device that has the secrets can seal them for another listed device
+  from its public key alone; that is how new keys reach every device.
+* **Key rotation** (`Session::rotate_keys`, "my keys may have leaked";
+  also `remove_devices`): re-enter the password, make new account keys,
+  sign the next version with the old key, seal the new key history for
+  every remaining device and the recovery key, post `/identity/rotate`.
+  Then the device moves itself to the new keys in every space
+  (`Op::ReplaceMember`, new epoch for everyone).
+* **Recovery** (`Session::recover`): the recovery code opens the recovery
+  copy and signs the next version (`Authority::Recovery`) with new account
+  keys, a new code, this browser as a device, and either the other devices
+  (they get the new keys) or none. Spaces move on the next sync.
+* Others follow: a newer logged version of a contact is accepted (and
+  shown in `Session::key_changes`, saying whether recovery was used); an
+  older one, or a different record of the same version, is refused. Owners
+  swap in members whose keys changed (`replace_stale_members` in
+  `sync_all`), so a leaked old key stops working even if its owner never
+  syncs that space. A change signed with the member's **recovery code**
+  is never swapped in automatically (someone may have found the code,
+  SEAL-42): it waits in `held_replacements()` until an owner compares the
+  new safety number and calls `let_back_in`. Every device enforces this:
+  a recovered member's new keys may move themselves only into spaces where
+  the member was an owner. A device whose own account changed elsewhere gets
+  `ClientError::AccountChanged` and signs in again.
 
 ## 6. Spaces: signed, encrypted logs [settled shape; op list draft]
 
@@ -136,6 +163,7 @@ epoch, number and size of wraps, body size) and nothing else.
 
 Ops (inside `body`) **[draft]**: `Create{name, owner}`, `AddMember{member: IdentityRecord, role, log_index}`,
 `SetRole{member, role}`, `RemoveMember{member, recipients}`, `Rekey{recipients}`,
+`ReplaceMember{old, between, new, log_index, recipients}` (a member's newer keys; `between` holds the versions in between so every device checks the whole signed chain itself; signed by the new keys or an owner; new epoch to exactly the members after the swap),
 `Rename{name}`, `Content(ContentOp)` where ContentOp is `NewFolder`, `PutFile`
 (new file or new version), `Rename`, `Move`, `Trash`, `Restore`, `Purge`.
 
@@ -166,12 +194,13 @@ plan).
 | `GET /session`, `POST /logout`, `GET /sessions`, `DELETE /sessions/{id}` | session | session management |
 | `POST /reauth/start`, `/reauth/finish` | session | re-check the password → single-use challenge |
 | `POST /password/start`, `/password/finish` | session + challenge + account signature | re-register OPAQUE; new `password_wrap` |
-| `POST /recovery/start`, `/recovery/register-start`, `/recovery/register-finish` | challenge + account signature | account recovery; registers a device |
-| `POST /devices/request`, `GET /devices/requests/{id}` | session | new device asks and polls |
-| `GET /devices/requests`, `POST /devices/requests/{id}/approve` | session on an approved device | approve a new device |
-| `POST /devices/register` | session whose request was approved + account signature | store the new device's bundle |
-| `GET /devices`, `DELETE /devices/{id}` | session | device list, removal |
-| `GET /identities/{username}` | session | `IdentityRecord` + its log index |
+| `POST /recovery/start`, `/recovery/register-start`, `/recovery/register-finish` | challenge + signature (start: current account key; finish: the new key, in a recovery-signed version) | account recovery: logs the new version, stores bundles, drops every session and every device not listed |
+| `POST /identity/rotate` | session + challenge + signature by the new key | logs the next version (`Authority::Account`), new `password_wrap`, recovery bundle, one bundle per listed device; devices not listed lose bundle and sessions → `IdentityUpdated` |
+| `POST /devices/request`, `GET /devices/requests/{id}` | session | new device asks and polls (`approved`); then `GET /session` carries its bundle |
+| `GET /devices/requests`, `POST /devices/requests/{id}/approve` | session on an approved device | the next identity version adding exactly the requested `{device_id, kem_pk}`, plus its bundle; logged → `IdentityUpdated` |
+| `GET /devices` | session | names and dates; must list exactly the logged devices |
+| `GET /identities/{username}[?version=v]` | session | current (or one older) `IdentityRecord` + its log index |
+| `GET /identities/{username}/history?from=v` | session | every version after v, oldest first, ending at the current one |
 | `GET /spaces` | session | spaces the account can access (server-side ACL) |
 | `GET /spaces/{id}/entries?from=seq` | member | `SignedEntry`s with their log leaf index |
 | `POST /spaces/{id}/entries` | member | append one entry, answered only once a witnessed checkpoint covers it; `409` if not the head. Includes plaintext ACL change for membership ops |
@@ -267,8 +296,15 @@ different keys that decrypt one ciphertext to two different things
 * Losing every device and the recovery code means losing the account. A
   forgotten password needs the recovery code (every sign-in needs the
   password).
-* A device stolen while unlocked keeps the account keys until key rotation
-  exists.
+* A device stolen while unlocked can use the keys it holds until someone
+  removes it (`remove_devices`: new keys, logged; spaces move). It keeps
+  what it already decrypted and the older epochs' keys.
+* A recovery code can only be replaced with the code itself
+  (`new_recovery_code(password, current_code)`). A lost code can't be
+  replaced from a device, on purpose (SEAL-41); keep the code safe.
+* Whoever holds the recovery code can take the account over; the logged
+  `Authority::Recovery` version makes it visible to the owner's devices
+  (`AccountChanged { by_recovery: true }`) and contacts (`KeyChange`).
 
 ## 10. Proofs [settled scope; see docs/PROOFS.md once written]
 

@@ -131,6 +131,10 @@ pub enum ClientError {
     Offline,
     #[error("{0}'s security keys changed")]
     KeyChanged(String),
+    /// The account's keys changed on another device (or by recovery, when
+    /// true): this browser must sign in again.
+    #[error("the account changed on another device")]
+    AccountChanged(bool),
     #[error("your session has ended")]
     SignedOut,
     #[error("an invite code is needed")]
@@ -153,7 +157,6 @@ pub enum ClientError {
 }
 
 pub type Result<T> = std::result::Result<T, ClientError>;
-
 
 /// A device holding this account's keys.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,59 +182,175 @@ pub struct DeviceRequest {
 pub enum SignedIn {
     Ready(Account),
     /// The password was right, but this browser holds no keys yet.
-    NeedsApproval { username: String },
+    NeedsApproval {
+        username: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Cmd {
     Current,
-    Signup { username: String, password: String, invite: Option<String> },
+    Signup {
+        username: String,
+        password: String,
+        invite: Option<String>,
+    },
     /// Checks one group of the recovery code just shown (1-based).
-    ConfirmCode { group: u8, typed: String },
-    Login { username: String, password: String },
+    ConfirmCode {
+        group: u8,
+        typed: String,
+    },
+    Login {
+        username: String,
+        password: String,
+    },
     /// On a browser waiting for approval: ask, and get the code to show.
     RequestDevice,
     /// On a browser waiting for approval: has another device said yes?
     PollDevice,
     CancelPending,
-    Recover { username: String, code: String, new_password: String },
+    /// `keep_devices`: the other signed-in devices keep working. If the
+    /// recovery is because a device was lost or stolen, they shouldn't.
+    Recover {
+        username: String,
+        code: String,
+        new_password: String,
+        keep_devices: bool,
+    },
     /// `forget` also deletes this browser's device keys.
-    Logout { forget: bool },
+    Logout {
+        forget: bool,
+    },
     Devices,
-    RemoveDevice { id: Id },
+    /// Removing a device makes new account keys, so it needs the password.
+    RemoveDevice {
+        id: Id,
+        password: String,
+    },
+    /// New account keys, removing nothing.
+    RotateKeys {
+        password: String,
+    },
+    /// Contacts whose keys changed since you last looked.
+    KeyChanges,
+    ClearKeyChanges,
     DeviceRequests,
     /// Approves the request whose code matches what the person typed.
-    ApproveDevice { id: Id, code: String },
+    ApproveDevice {
+        id: Id,
+        code: String,
+    },
     Sessions,
-    EndSession { id: Id },
-    NewRecoveryCode { password: String },
-    ChangePassword { old: String, new: String },
-    FindPerson { username: String },
+    EndSession {
+        id: Id,
+    },
+    NewRecoveryCode {
+        password: String,
+        current_code: String,
+    },
+    ChangePassword {
+        old: String,
+        new: String,
+    },
+    FindPerson {
+        username: String,
+    },
     /// Strength of a password being typed (0 to 4) and whether it's accepted.
-    CheckPassword { password: String, username: String },
+    CheckPassword {
+        password: String,
+        username: String,
+    },
     Spaces,
-    CreateSpace { name: String },
-    List { space: Id, folder: Option<Id> },
-    Path { space: Id, folder: Option<Id> },
-    NewFolder { space: Id, parent: Option<Id>, name: String },
+    CreateSpace {
+        name: String,
+    },
+    List {
+        space: Id,
+        folder: Option<Id>,
+    },
+    Path {
+        space: Id,
+        folder: Option<Id>,
+    },
+    NewFolder {
+        space: Id,
+        parent: Option<Id>,
+        name: String,
+    },
     /// The file itself travels next to the message, as a browser File.
-    Upload { space: Id, parent: Option<Id>, name: String, mime: String, modified: u64 },
-    Download { space: Id, node: Id },
-    Rename { space: Id, node: Id, name: String },
-    Move { space: Id, node: Id, folder: Option<Id> },
-    Trash { space: Id, node: Id },
+    Upload {
+        space: Id,
+        parent: Option<Id>,
+        name: String,
+        mime: String,
+        modified: u64,
+    },
+    Download {
+        space: Id,
+        node: Id,
+    },
+    Rename {
+        space: Id,
+        node: Id,
+        name: String,
+    },
+    Move {
+        space: Id,
+        node: Id,
+        folder: Option<Id>,
+    },
+    Trash {
+        space: Id,
+        node: Id,
+    },
     /// Items in the space's trash (trashed, with no trashed parent).
-    Trashed { space: Id },
-    Restore { space: Id, node: Id },
+    Trashed {
+        space: Id,
+    },
+    Restore {
+        space: Id,
+        node: Id,
+    },
     /// Deletes a trashed item for good.
-    Purge { space: Id, node: Id },
+    Purge {
+        space: Id,
+        node: Id,
+    },
     /// The folder with this name under `parent`, made if missing.
-    EnsureFolder { space: Id, parent: Option<Id>, name: String },
-    Integrity { space: Id },
-    Members { space: Id },
-    AddMember { space: Id, username: String, role: Role },
-    ChangeRole { space: Id, username: String, role: Role },
-    RemoveMember { space: Id, username: String },
+    EnsureFolder {
+        space: Id,
+        parent: Option<Id>,
+        name: String,
+    },
+    Integrity {
+        space: Id,
+    },
+    Members {
+        space: Id,
+    },
+    AddMember {
+        space: Id,
+        username: String,
+        role: Role,
+    },
+    ChangeRole {
+        space: Id,
+        username: String,
+        role: Role,
+    },
+    RemoveMember {
+        space: Id,
+        username: String,
+    },
+}
+
+/// A contact's keys changed: show both safety numbers so the person can check.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyChange {
+    pub username: String,
+    pub old_safety_number: String,
+    pub new_safety_number: String,
+    pub by_recovery: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -243,13 +362,20 @@ pub enum Reply {
     /// person must type back.
     AccountAndCode(Account, String, u8),
     Confirmed(bool),
-    ApprovalCode { code: String, expires: u64 },
+    ApprovalCode {
+        code: String,
+        expires: u64,
+    },
     Devices(Vec<Device>),
     DeviceRequests(Vec<DeviceRequest>),
     CodeToConfirm(String, u8),
+    KeyChanges(Vec<KeyChange>),
     Sessions(Vec<Session>),
     Person(Person),
-    Strength { score: u8, ok: bool },
+    Strength {
+        score: u8,
+        ok: bool,
+    },
     Spaces(Vec<Space>),
     Space(Space),
     Items(Vec<Item>),
@@ -266,11 +392,19 @@ pub enum Reply {
 pub enum Event {
     /// The worker has loaded and is listening.
     Ready,
-    Answer { id: u32, result: Result<Reply> },
-    Progress { id: u32, done: f64 },
+    Answer {
+        id: u32,
+        result: Result<Reply>,
+    },
+    Progress {
+        id: u32,
+        done: f64,
+    },
     /// The server said something changed: a space (None: the list of
     /// spaces). The worker has already fetched and checked it.
-    Changed { space: Option<Id> },
+    Changed {
+        space: Option<Id>,
+    },
 }
 
 /// Page to worker.

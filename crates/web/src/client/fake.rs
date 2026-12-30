@@ -102,6 +102,12 @@ pub fn check_username(u: &str) -> Result<()> {
 }
 
 impl FakeClient {
+    fn check_password_of_me(&self, password: &str) -> Result<()> {
+        let me = self.me()?;
+        let st = self.st.borrow();
+        if st.accounts.get(&me).map(|a| a.password.as_str()) == Some(password) { Ok(()) } else { Err(ClientError::BadCredentials) }
+    }
+
     pub fn new() -> Self {
         Self { latency: 120, ..Default::default() }
     }
@@ -152,18 +158,9 @@ impl FakeClient {
         let safety = digits(username);
         let sid = self.id();
         let mut st = self.st.borrow_mut();
-        st.accounts.insert(
-            username.into(),
-            Acct { password: password.into(), recovery: normalize_code(&code), safety: safety.clone() },
-        );
+        st.accounts.insert(username.into(), Acct { password: password.into(), recovery: normalize_code(&code), safety: safety.clone() });
         st.spaces.push(SpaceRec {
-            space: Space {
-                id: sid,
-                name: "My files".into(),
-                personal: true,
-                your_role: Role::Owner,
-                member_count: 1,
-            },
+            space: Space { id: sid, name: "My files".into(), personal: true, your_role: Role::Owner, member_count: 1 },
             members: vec![(username.into(), Role::Owner)],
             nodes: BTreeMap::new(),
         });
@@ -174,20 +171,8 @@ impl FakeClient {
         let mut st = self.st.borrow_mut();
         st.me = Some(username.into());
         st.sessions = vec![
-            Session {
-                id: "s1".into(),
-                label: "This browser".into(),
-                started: now(),
-                last_seen: now(),
-                this_one: true,
-            },
-            Session {
-                id: "s2".into(),
-                label: "Firefox on Linux".into(),
-                started: now() - 86_400,
-                last_seen: now() - 7_200,
-                this_one: false,
-            },
+            Session { id: "s1".into(), label: "This browser".into(), started: now(), last_seen: now(), this_one: true },
+            Session { id: "s2".into(), label: "Firefox on Linux".into(), started: now() - 86_400, last_seen: now() - 7_200, this_one: false },
         ];
     }
 
@@ -272,10 +257,21 @@ impl DriveClient for FakeClient {
         ])
     }
 
-    async fn remove_device(&self, _id: &str) -> Result<()> {
+    async fn remove_device(&self, _id: &str, password: &str) -> Result<()> {
         self.wait().await;
-        Ok(())
+        self.check_password_of_me(password)
     }
+
+    async fn rotate_keys(&self, password: &str) -> Result<()> {
+        self.wait().await;
+        self.check_password_of_me(password)
+    }
+
+    async fn key_changes(&self) -> Result<Vec<KeyChange>> {
+        Ok(vec![])
+    }
+
+    async fn clear_key_changes(&self) {}
 
     async fn device_requests(&self) -> Result<Vec<DeviceRequest>> {
         self.wait().await;
@@ -291,7 +287,7 @@ impl DriveClient for FakeClient {
         }
     }
 
-    async fn recover(&self, username: &str, code: &str, new_password: &str) -> Result<(Account, String, u8)> {
+    async fn recover(&self, username: &str, code: &str, new_password: &str, _keep_devices: bool) -> Result<(Account, String, u8)> {
         self.wait().await;
         let fresh = {
             let mut st = self.st.borrow_mut();
@@ -330,7 +326,7 @@ impl DriveClient for FakeClient {
         Ok(())
     }
 
-    async fn new_recovery_code(&self, password: &str) -> Result<(String, u8)> {
+    async fn new_recovery_code(&self, password: &str, _current_code: &str) -> Result<(String, u8)> {
         self.wait().await;
         let me = self.me()?;
         let fresh = {
@@ -363,7 +359,13 @@ impl DriveClient for FakeClient {
 
     async fn password_strength(&self, password: &str, _username: &str) -> (u8, bool) {
         let n = password.chars().count();
-        let score = match n { 0..=7 => 0, 8..=11 => 1, 12..=15 => 2, 16..=19 => 3, _ => 4 };
+        let score = match n {
+            0..=7 => 0,
+            8..=11 => 1,
+            12..=15 => 2,
+            16..=19 => 3,
+            _ => 4,
+        };
         (score, score == 4)
     }
     async fn find_person(&self, username: &str) -> Result<Person> {
@@ -399,27 +401,16 @@ impl DriveClient for FakeClient {
         let me = self.me()?;
         let id = self.id();
         let sp = Space { id, name: name.into(), personal: false, your_role: Role::Owner, member_count: 1 };
-        self.st.borrow_mut().spaces.push(SpaceRec {
-            space: sp.clone(),
-            members: vec![(me, Role::Owner)],
-            nodes: BTreeMap::new(),
-        });
+        self.st.borrow_mut().spaces.push(SpaceRec { space: sp.clone(), members: vec![(me, Role::Owner)], nodes: BTreeMap::new() });
         Ok(sp)
     }
 
     async fn list(&self, space: &str, folder: Option<&str>) -> Result<Vec<Item>> {
         self.wait().await;
         self.role(space)?;
-        let mut v = self.with_space(space, |s| {
-            s.nodes
-                .values()
-                .filter(|n| n.parent.as_deref() == folder && !n.trashed)
-                .map(|n| n.item.clone())
-                .collect::<Vec<_>>()
-        })?;
-        v.sort_by(|a, b| {
-            b.is_folder().cmp(&a.is_folder()).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
+        let mut v =
+            self.with_space(space, |s| s.nodes.values().filter(|n| n.parent.as_deref() == folder && !n.trashed).map(|n| n.item.clone()).collect::<Vec<_>>())?;
+        v.sort_by(|a, b| b.is_folder().cmp(&a.is_folder()).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
         Ok(v)
     }
 
@@ -448,28 +439,13 @@ impl DriveClient for FakeClient {
             if s.nodes.values().any(|n| !n.trashed && n.parent.as_deref() == parent && n.item.name == name) {
                 return Err(ClientError::NameTaken);
             }
-            let item = Item {
-                id: id.clone(),
-                space: space.into(),
-                name: name.into(),
-                kind: ItemKind::Folder,
-                modified: now(),
-                modified_by: me,
-            };
+            let item = Item { id: id.clone(), space: space.into(), name: name.into(), kind: ItemKind::Folder, modified: now(), modified_by: me };
             s.nodes.insert(id, Node { item: item.clone(), parent: parent.map(String::from), bytes: vec![], trashed: false });
             Ok(item)
         })?
     }
 
-    async fn upload(
-        &self,
-        space: &str,
-        parent: Option<&str>,
-        name: &str,
-        mime: &str,
-        bytes: Vec<u8>,
-        progress: Rc<dyn Fn(f64)>,
-    ) -> Result<Item> {
+    async fn upload(&self, space: &str, parent: Option<&str>, name: &str, mime: &str, bytes: Vec<u8>, progress: Rc<dyn Fn(f64)>) -> Result<Item> {
         self.can_write(space)?;
         let me = self.me()?;
         for i in 1..=5 {
@@ -479,11 +455,7 @@ impl DriveClient for FakeClient {
         let id = self.id();
         self.with_space(space, |s| {
             // Same name in the same folder: a new version of that file.
-            let existing = s
-                .nodes
-                .values()
-                .find(|n| !n.trashed && n.parent.as_deref() == parent && n.item.name == name)
-                .map(|n| n.item.id.clone());
+            let existing = s.nodes.values().find(|n| !n.trashed && n.parent.as_deref() == parent && n.item.name == name).map(|n| n.item.id.clone());
             let id = existing.unwrap_or(id);
             let item = Item {
                 id: id.clone(),
@@ -501,8 +473,7 @@ impl DriveClient for FakeClient {
     async fn download(&self, item: &Item) -> Result<Vec<u8>> {
         self.wait().await;
         self.role(&item.space)?;
-        self.with_space(&item.space, |s| s.nodes.get(&item.id).map(|n| n.bytes.clone()))?
-            .ok_or(ClientError::Other("missing".into()))
+        self.with_space(&item.space, |s| s.nodes.get(&item.id).map(|n| n.bytes.clone()))?.ok_or(ClientError::Other("missing".into()))
     }
 
     async fn rename(&self, item: &Item, name: &str) -> Result<()> {
@@ -606,12 +577,7 @@ impl DriveClient for FakeClient {
         let st = self.st.borrow();
         Ok(list
             .into_iter()
-            .map(|(u, role)| Member {
-                safety_number: st.accounts.get(&u).map(|a| a.safety.clone()).unwrap_or_default(),
-                you: u == me,
-                username: u,
-                role,
-            })
+            .map(|(u, role)| Member { safety_number: st.accounts.get(&u).map(|a| a.safety.clone()).unwrap_or_default(), you: u == me, username: u, role })
             .collect())
     }
 

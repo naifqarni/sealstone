@@ -1,16 +1,21 @@
-//! Sealing an account's secrets for the server to keep, and recovery codes.
+//! Sealing an account's secrets for the server to keep, device keys, and
+//! recovery codes.
 
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 use crate::Error;
-use crate::crypto::{self, SecretKey};
+use crate::crypto::{self, KemSecret, SecretKey, SigningKey};
 use crate::fixed;
-use crate::identity::{AccountSecrets, check_username};
+use crate::identity::{AccountSecrets, DeviceKey, RecoveryPublic, check_username};
 
 const BUNDLE_AAD: &str = "sealstone/v1/bundle";
 
-/// The account's secrets, encrypted. Safe to store on the server.
+/// Most older key versions a bundle carries (to read spaces not yet moved
+/// to the newest keys).
+pub const MAX_OLDER_KEYS: usize = 16;
+
+/// Something encrypted for the server to keep.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub struct SealedBundle(#[serde(with = "fixed::vec")] pub Vec<u8>);
 
@@ -18,34 +23,46 @@ fn aad(username: &str, kind: &str) -> Vec<u8> {
     crypto::sha256_parts(BUNDLE_AAD, &[username.as_bytes(), kind.as_bytes()]).to_vec()
 }
 
-pub fn seal_bundle(secrets: &AccountSecrets, key: &SecretKey, username: &str, kind: BundleKind) -> SealedBundle {
-    let mut plain = fixed::encode(secrets);
-    let out = crypto::seal(key, &plain, &aad(username, kind.label()));
-    plain.zeroize();
-    SealedBundle(out)
+/// The account's current secrets and, newest first, the ones they replaced.
+#[derive(Clone, Serialize, Deserialize, Zeroize, zeroize::ZeroizeOnDrop)]
+pub struct KeyHistory {
+    pub current: AccountSecrets,
+    pub older: Vec<AccountSecrets>,
 }
 
-pub fn open_bundle(sealed: &SealedBundle, key: &SecretKey, username: &str, kind: BundleKind) -> Result<AccountSecrets, Error> {
-    let mut plain = crypto::open(key, &sealed.0, &aad(username, kind.label()))?;
-    let s = fixed::decode(&plain);
-    plain.zeroize();
-    s
+impl core::fmt::Debug for KeyHistory {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "KeyHistory({} older)", self.older.len())
+    }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BundleKind {
-    /// Sealed under a device key (device secret plus password key).
-    Device,
-    /// Sealed under the recovery code.
-    Recovery,
-}
+impl KeyHistory {
+    pub fn new(current: AccountSecrets) -> Self {
+        KeyHistory { current, older: Vec::new() }
+    }
 
-impl BundleKind {
-    fn label(self) -> &'static str {
-        match self {
-            BundleKind::Device => "device",
-            BundleKind::Recovery => "recovery",
+    /// The history after replacing the current secrets with `next`.
+    pub fn rotated(&self, next: AccountSecrets) -> Self {
+        let mut older = vec![self.current.clone()];
+        older.extend(self.older.iter().cloned());
+        older.truncate(MAX_OLDER_KEYS);
+        KeyHistory { current: next, older }
+    }
+
+    pub fn all(&self) -> impl Iterator<Item = &AccountSecrets> {
+        core::iter::once(&self.current).chain(self.older.iter())
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        fixed::encode(self)
+    }
+
+    fn decode(b: &[u8]) -> Result<Self, Error> {
+        let h: KeyHistory = fixed::decode(b)?;
+        if h.older.len() > MAX_OLDER_KEYS {
+            return Err(Error::Malformed("key history"));
         }
+        Ok(h)
     }
 }
 
@@ -54,15 +71,17 @@ impl BundleKind {
 //
 // The server must never hold anything that a password guess opens: it can
 // run OPAQUE's OPRF itself, so it can guess passwords offline. So account
-// secrets are sealed per device, under a key made of two halves:
+// secrets are sealed per device, in two layers:
 //
-// * the device secret: 256 random bits that never leave the device;
-// * the password key: derived from the account secrets, kept on the server
-//   only wrapped under the OPAQUE export key, and released only after a
-//   successful (online, rate-limited) sign-in.
+// * to the device's own X-Wing key (its secret never leaves the device);
+// * under the password key: derived from the account secrets, kept on the
+//   server only wrapped under the OPAQUE export key, and released only
+//   after a successful (online, rate-limited) sign-in.
 //
-// The server alone lacks the device secret. A copied browser profile alone
-// lacks the password key. Both together are needed.
+// The server alone lacks the device key. A copied browser profile alone
+// lacks the password key. Both together are needed. Any device holding the
+// account secrets can make a bundle for another listed device from its
+// public key alone, which is how new keys reach every device.
 // ---------------------------------------------------------------------------
 
 /// The password key, wrapped under the OPAQUE export key (server keeps it).
@@ -77,6 +96,35 @@ pub fn unwrap_password_key(wrap: &SealedBundle, export_key: &[u8], username: &st
     let out: Result<[u8; 32], _> = raw.as_slice().try_into();
     raw.zeroize();
     Ok(SecretKey::from_bytes(out.map_err(|_| Error::Malformed("password key"))?))
+}
+
+fn device_context(username: &str, device_id: &[u8; 16]) -> Vec<u8> {
+    crypto::sha256_parts("sealstone/v1/device-bundle", &[username.as_bytes(), device_id]).to_vec()
+}
+
+fn device_inner_key(password_key: &SecretKey, username: &str, device_id: &[u8; 16]) -> SecretKey {
+    password_key.derive("sealstone/v1/bundle-key/device", &[username.as_bytes(), device_id])
+}
+
+/// Seals `keys` for one listed device.
+pub fn seal_for_device(keys: &KeyHistory, device: &DeviceKey, username: &str) -> Result<SealedBundle, Error> {
+    let k = device_inner_key(&keys.current.password_key(), username, &device.device_id);
+    let mut plain = keys.encode();
+    let inner = crypto::seal(&k, &plain, &aad(username, "device"));
+    plain.zeroize();
+    Ok(SealedBundle(crypto::kem_seal(&device.kem_pk, &inner, &device_context(username, &device.device_id))?))
+}
+
+fn recovery_context(username: &str) -> Vec<u8> {
+    crypto::sha256_parts("sealstone/v1/recovery-bundle", &[username.as_bytes()]).to_vec()
+}
+
+/// Seals `keys` for the recovery code (to its public key).
+pub fn seal_for_recovery(keys: &KeyHistory, recovery_kem_pk: &[u8], username: &str) -> Result<SealedBundle, Error> {
+    let mut plain = keys.encode();
+    let out = crypto::kem_seal(recovery_kem_pk, &plain, &recovery_context(username));
+    plain.zeroize();
+    Ok(SealedBundle(out?))
 }
 
 /// What a device keeps locally (the web app: IndexedDB, wrapped by a
@@ -111,22 +159,24 @@ impl DeviceState {
         Ok(s)
     }
 
-    /// The key that seals this device's copy of the account secrets.
-    pub fn bundle_key(&self, password_key: &SecretKey) -> SecretKey {
-        let mut ikm = [0u8; 64];
-        ikm[..32].copy_from_slice(&self.secret);
-        ikm[32..].copy_from_slice(password_key.as_bytes());
-        let k = crypto::hkdf(&ikm, self.username.as_bytes(), "sealstone/v1/bundle-key/device", &[&self.device_id]);
-        ikm.zeroize();
-        k
+    fn kem(&self) -> KemSecret {
+        let k = crypto::hkdf(&self.secret, &self.device_id, "sealstone/v1/device-kem", &[]);
+        KemSecret::from_seed(*k.as_bytes())
     }
 
-    pub fn seal(&self, secrets: &AccountSecrets) -> SealedBundle {
-        seal_bundle(secrets, &self.bundle_key(&secrets.password_key()), &self.username, BundleKind::Device)
+    /// The public half, as listed in the account's identity.
+    pub fn public(&self) -> DeviceKey {
+        DeviceKey { device_id: self.device_id, kem_pk: self.kem().public().to_vec() }
     }
 
-    pub fn open(&self, bundle: &SealedBundle, password_key: &SecretKey) -> Result<AccountSecrets, Error> {
-        open_bundle(bundle, &self.bundle_key(password_key), &self.username, BundleKind::Device)
+    /// Opens this device's bundle with the password key.
+    pub fn open(&self, bundle: &SealedBundle, password_key: &SecretKey) -> Result<KeyHistory, Error> {
+        let inner = crypto::kem_open(&self.kem(), &bundle.0, &device_context(&self.username, &self.device_id))?;
+        let k = device_inner_key(password_key, &self.username, &self.device_id);
+        let mut plain = crypto::open(&k, &inner, &aad(&self.username, "device"))?;
+        let h = KeyHistory::decode(&plain);
+        plain.zeroize();
+        h
     }
 }
 
@@ -149,9 +199,6 @@ pub fn parse_approval_code(s: &str) -> Result<[u8; 16], Error> {
 }
 
 /// KEM context for the account secrets sent to a new device.
-pub fn approval_context(username: &str, request_id: &[u8; 16], device_id: &[u8; 16]) -> Vec<u8> {
-    crypto::sha256_parts("sealstone/v1/device-approval", &[username.as_bytes(), request_id, device_id]).to_vec()
-}
 
 // ---------------------------------------------------------------------------
 // Recovery codes: 160 random bits as 32 Crockford base32 characters.
@@ -198,11 +245,32 @@ impl RecoveryCode {
         crypto::ct_eq(typed.as_bytes(), want.as_bytes())
     }
 
-    /// The key that seals the recovery copy of the account's secrets. The
-    /// code has 160 random bits, so no slow hashing is needed.
-    pub fn bundle_key(&self, username: &str) -> Result<SecretKey, Error> {
+    /// The recovery keys this code stands for. The code has 160 random
+    /// bits, so no slow hashing is needed.
+    fn keys(&self, username: &str) -> Result<(SigningKey, KemSecret), Error> {
         check_username(username)?;
-        Ok(crypto::hkdf(&self.0, username.as_bytes(), "sealstone/v1/bundle-key/recovery", &[]))
+        let s = crypto::hkdf(&self.0, username.as_bytes(), "sealstone/v1/recovery/sign", &[]);
+        let k = crypto::hkdf(&self.0, username.as_bytes(), "sealstone/v1/recovery/kem", &[]);
+        Ok((SigningKey::from_seed(*s.as_bytes()), KemSecret::from_seed(*k.as_bytes())))
+    }
+
+    pub fn public(&self, username: &str) -> Result<RecoveryPublic, Error> {
+        let (s, k) = self.keys(username)?;
+        Ok(RecoveryPublic { sign_pk: s.public(), kem_pk: k.public().to_vec() })
+    }
+
+    /// The signing key that approves a recovery (`Authority::Recovery`).
+    pub fn signing_key(&self, username: &str) -> Result<SigningKey, Error> {
+        Ok(self.keys(username)?.0)
+    }
+
+    /// Opens the recovery bundle.
+    pub fn open(&self, bundle: &SealedBundle, username: &str) -> Result<KeyHistory, Error> {
+        let (_, k) = self.keys(username)?;
+        let mut plain = crypto::kem_open(&k, &bundle.0, &recovery_context(username))?;
+        let h = KeyHistory::decode(&plain);
+        plain.zeroize();
+        h
     }
 }
 
@@ -306,30 +374,35 @@ mod tests {
 
     #[test]
     fn device_bundle_needs_both_halves() {
-        let s = AccountSecrets::generate();
+        let keys = KeyHistory::new(AccountSecrets::generate());
         let dev = DeviceState::generate("sara");
-        let b = dev.seal(&s);
-        assert!(dev.open(&b, &s.password_key()).is_ok());
-        // Without the password key (stolen profile) or the device secret (server): no.
+        let b = seal_for_device(&keys, &dev.public(), "sara").unwrap();
+        let pk = keys.current.password_key();
+        assert!(dev.open(&b, &pk).is_ok());
+        // Without the password key (stolen profile) or the device key (server): no.
         assert!(dev.open(&b, &SecretKey::generate()).is_err());
-        assert!(DeviceState::generate("sara").open(&b, &s.password_key()).is_err());
+        assert!(DeviceState::generate("sara").open(&b, &pk).is_err());
         let export = [7u8; 64];
-        let w = wrap_password_key(&s.password_key(), &export, "sara");
-        assert_eq!(unwrap_password_key(&w, &export, "sara").unwrap().as_bytes(), s.password_key().as_bytes());
+        let w = wrap_password_key(&pk, &export, "sara");
+        assert_eq!(unwrap_password_key(&w, &export, "sara").unwrap().as_bytes(), pk.as_bytes());
         assert!(unwrap_password_key(&w, &[8u8; 64], "sara").is_err());
         assert!(unwrap_password_key(&w, &export, "sarah").is_err());
         assert_eq!(DeviceState::decode(&dev.encode()).unwrap(), dev);
+        // History keeps older keys, newest first, capped.
+        let mut h = keys.clone();
+        for _ in 0..20 {
+            h = h.rotated(AccountSecrets::generate());
+        }
+        assert_eq!(h.older.len(), MAX_OLDER_KEYS);
     }
 
     #[test]
-    fn bundles_bind_user_and_kind() {
-        let s = AccountSecrets::generate();
+    fn recovery_bundles_bind_user() {
+        let keys = KeyHistory::new(AccountSecrets::generate());
         let code = RecoveryCode::generate();
-        let k = code.bundle_key("sara").unwrap();
-        let b = seal_bundle(&s, &k, "sara", BundleKind::Recovery);
-        assert!(open_bundle(&b, &k, "sara", BundleKind::Recovery).is_ok());
-        assert!(open_bundle(&b, &k, "sarah", BundleKind::Recovery).is_err());
-        assert!(open_bundle(&b, &k, "sara", BundleKind::Device).is_err());
-        assert!(open_bundle(&b, &code.bundle_key("ali").unwrap(), "sara", BundleKind::Recovery).is_err());
+        let b = seal_for_recovery(&keys, &code.public("sara").unwrap().kem_pk, "sara").unwrap();
+        assert!(code.open(&b, "sara").is_ok());
+        assert!(code.open(&b, "sarah").is_err());
+        assert!(RecoveryCode::generate().open(&b, "sara").is_err());
     }
 }

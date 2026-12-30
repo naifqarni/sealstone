@@ -11,7 +11,7 @@ use sealstone_core::account::DeviceState;
 use sealstone_core::account::SealedBundle;
 use sealstone_core::api::{self, AclChange, LogLeaf};
 use sealstone_core::auth::{self, ActiveSuite as S};
-use sealstone_core::client::{ClientConfig, ClientError, Login, Result, Session, Transport, TrustState};
+use sealstone_core::client::{ClientConfig, ClientError, Login, Result, Session, Signup, Transport, TrustState};
 use sealstone_core::crypto::{self, Hash, SigningKey};
 use sealstone_core::fixed;
 use sealstone_core::identity::IdentityRecord;
@@ -34,6 +34,8 @@ struct User {
     rec: SealedBundle,
     personal: SpaceId,
     devices: BTreeMap<api::DeviceId, (String, SealedBundle)>,
+    /// Every logged version, oldest first, with its log index.
+    history: Vec<(IdentityRecord, u64)>,
 }
 
 struct DevRequest {
@@ -42,8 +44,7 @@ struct DevRequest {
     device_id: api::DeviceId,
     name: String,
     kem_pk: Vec<u8>,
-    sealed: Option<Vec<u8>>,
-    collected: bool,
+    approved: bool,
 }
 
 struct Sess {
@@ -88,6 +89,8 @@ struct Evil {
     hide_tail: bool,
     /// Accept appends but keep them out of the log (a private fork).
     skip_log: bool,
+    /// Leave every space out of this user's space list.
+    hide_spaces_from: Option<String>,
 }
 
 type Shared = Rc<RefCell<Server>>;
@@ -173,10 +176,34 @@ impl Server {
         n.to_string()
     }
 
+    /// A new identity version: must follow the last one (the map checks
+    /// the same rules and the auditors replay them), then it is logged.
+    /// Devices not in it lose their bundles and sessions.
+    fn new_version(&mut self, user: &str, record: IdentityRecord, bundles: Vec<api::DeviceBundle>) -> Result<u64> {
+        let u = &self.users[user];
+        sealstone_core::identity::check_successor(&u.identity, &record).map_err(|_| err(400, "bad_identity"))?;
+        let listed: Vec<api::DeviceId> = record.identity.devices.iter().map(|d| d.device_id).collect();
+        if bundles.iter().any(|b| !listed.contains(&b.device_id)) {
+            return Err(err(400, "bad_device"));
+        }
+        let idx = self.append_leaf(LogLeaf::Identity(record.clone()));
+        let u = self.users.get_mut(user).unwrap();
+        u.identity = record.clone();
+        u.log_index = idx;
+        u.history.push((record, idx));
+        for b in bundles {
+            let name = u.devices.get(&b.device_id).map(|(n, _)| n.clone()).unwrap_or_default();
+            u.devices.insert(b.device_id, (name, b.bundle));
+        }
+        u.devices.retain(|d, _| listed.contains(d));
+        self.sessions.retain(|_, v| v.user != user || v.device.is_none_or(|d| listed.contains(&d)));
+        Ok(idx)
+    }
+
     fn start_session(&mut self, user: &str, device: Option<api::DeviceId>) -> ([u8; 32], api::SessionInfo) {
         let token: [u8; 32] = crypto::random();
         let sid: [u8; 16] = crypto::random();
-        let device = device.filter(|d| self.users[user].devices.contains_key(d));
+        let device = device.filter(|d| self.users[user].devices.contains_key(d) && self.users[user].identity.device(d).is_some());
         self.sessions.insert(token, Sess { user: user.into(), sid, device });
         (token, self.info(&token))
     }
@@ -265,8 +292,11 @@ impl Device {
             ("POST", ["signup", "finish"]) => {
                 let r: api::SignupFinish = dec(&body)?;
                 r.identity.verify().map_err(|_| err(400, "bad_identity"))?;
-                if r.identity.identity.username != r.username || s.users.contains_key(&r.username) {
+                if r.identity.identity.username != r.username || s.users.contains_key(&r.username) || r.identity.identity.version != 0 {
                     return Err(err(400, "bad_identity"));
+                }
+                if r.identity.identity.devices.len() != 1 || r.identity.identity.devices[0].device_id != r.device.device_id {
+                    return Err(err(400, "bad_device"));
                 }
                 let upload = RegistrationUpload::<S>::deserialize(&r.registration_upload).map_err(|_| err(400, "bad"))?;
                 let personal = space::SignedEntry::decode(&r.personal_space).map_err(|_| err(400, "bad"))?.header.space;
@@ -276,12 +306,13 @@ impl Device {
                     r.username.clone(),
                     User {
                         file: ServerRegistration::finish(upload),
-                        identity: r.identity,
+                        identity: r.identity.clone(),
                         log_index,
                         pw_wrap: r.password_wrap,
                         rec: r.recovery_bundle,
                         personal,
                         devices,
+                        history: vec![(r.identity, log_index)],
                     },
                 );
                 s.append_entry(&r.username, personal, api::AppendEntry { entry: r.personal_space, acl: None })?;
@@ -409,20 +440,55 @@ impl Device {
                 if s.challenges.remove(&r.challenge) != Some(r.username.clone()) {
                     return Err(err(403, "bad_challenge"));
                 }
-                let pk = s.users[&r.username].identity.identity.sign_pk;
-                let payload = fixed::encode(&(&r.registration_upload, &r.password_wrap, &r.recovery_bundle, &r.device));
+                // Signed by the new keys, which the recovery key vouches for.
+                if !matches!(r.record.authority, sealstone_core::identity::Authority::Recovery(_)) || r.record.identity.username != r.username {
+                    return Err(err(400, "bad_identity"));
+                }
+                let pk = r.record.identity.sign_pk;
+                let payload = fixed::encode(&(&r.registration_upload, &r.record, &r.password_wrap, &r.recovery_bundle, &r.device, &r.bundles));
                 api::verify_account_proof(&pk, &r.username, &r.challenge, "recovery-finish", &payload, &r.signature).map_err(|_| err(403, "bad_proof"))?;
+                if r.record.device(&r.device.device_id).is_none() || r.bundles.len() + 1 != r.record.identity.devices.len() {
+                    return Err(err(400, "bad_device"));
+                }
                 let upload = RegistrationUpload::<S>::deserialize(&r.registration_upload).map_err(|_| err(400, "bad"))?;
-                let user = s.users.get_mut(&r.username).unwrap();
+                let name = r.username.clone();
+                s.sessions.retain(|_, v| v.user != name);
+                let mut bundles = r.bundles;
+                bundles.push(api::DeviceBundle { device_id: r.device.device_id, bundle: r.device.bundle.clone() });
+                s.new_version(&name, r.record, bundles)?;
+                let user = s.users.get_mut(&name).unwrap();
                 user.file = ServerRegistration::finish(upload);
                 user.pw_wrap = r.password_wrap;
                 user.rec = r.recovery_bundle;
-                user.devices.insert(r.device.device_id, (r.device.name, r.device.bundle));
-                let name = r.username.clone();
-                s.sessions.retain(|_, v| v.user != name);
+                user.devices.get_mut(&r.device.device_id).unwrap().0 = r.device.name;
                 let (tok, info) = s.start_session(&name, Some(r.device.device_id));
                 *self.cookie.borrow_mut() = Some(tok);
                 ok(&info)
+            }
+            ("POST", ["identity", "rotate"]) => {
+                let u = self.user(&s)?;
+                let r: api::IdentityRotate = dec(&body)?;
+                if s.challenges.remove(&r.challenge) != Some(u.clone()) {
+                    return Err(err(403, "bad_challenge"));
+                }
+                let pk = r.record.identity.sign_pk;
+                let payload = fixed::encode(&(&r.record, &r.password_wrap, &r.recovery_bundle, &r.bundles));
+                api::verify_account_proof(&pk, &u, &r.challenge, "identity-rotate", &payload, &r.signature).map_err(|_| err(403, "bad_proof"))?;
+                if r.bundles.len() != r.record.identity.devices.len() {
+                    return Err(err(400, "bad_identity"));
+                }
+                let log_index = s.new_version(&u, r.record, r.bundles)?;
+                let user = s.users.get_mut(&u).unwrap();
+                user.pw_wrap = r.password_wrap;
+                user.rec = r.recovery_bundle;
+                ok(&api::IdentityUpdated { log_index })
+            }
+            ("GET", ["identities", name, "history"]) => {
+                self.user(&s)?;
+                let from: u64 = q.get("from").and_then(|v| v.parse().ok()).ok_or(err(400, "bad"))?;
+                let u = s.users.get(*name).ok_or(err(404, "not_found"))?;
+                let records = u.history.iter().skip(from as usize + 1).map(|(r, i)| api::IdentityLookup { record: r.clone(), log_index: *i }).collect();
+                ok(&api::IdentityHistory { records })
             }
             ("GET", ["identities", name]) => {
                 self.user(&s)?;
@@ -432,10 +498,18 @@ impl Device {
                     }
                 }
                 let u = s.users.get(*name).ok_or(err(404, "not_found"))?;
+                if let Some(v) = q.get("version") {
+                    let v: usize = v.parse().map_err(|_| err(400, "bad"))?;
+                    let (r, i) = u.history.get(v).ok_or(err(404, "not_found"))?;
+                    return ok(&api::IdentityLookup { record: r.clone(), log_index: *i });
+                }
                 ok(&api::IdentityLookup { record: u.identity.clone(), log_index: u.log_index })
             }
             ("GET", ["spaces"]) => {
                 let u = self.user(&s)?;
+                if s.evil.hide_spaces_from.as_deref() == Some(u.as_str()) {
+                    return ok(&api::SpaceList { spaces: vec![] });
+                }
                 let spaces = s
                     .spaces
                     .iter()
@@ -530,8 +604,7 @@ impl Device {
                     return Err(err(429, "too_many_requests"));
                 }
                 let id: [u8; 16] = crypto::random();
-                s.requests
-                    .insert(id, DevRequest { user: u, token: tok, device_id: r.device_id, name: r.name, kem_pk: r.kem_pk, sealed: None, collected: false });
+                s.requests.insert(id, DevRequest { user: u, token: tok, device_id: r.device_id, name: r.name, kem_pk: r.kem_pk, approved: false });
                 ok(&api::DeviceRequestCreated { request_id: id, expires_at: now() + 600 })
             }
             ("GET", ["devices", "requests"]) => {
@@ -543,7 +616,7 @@ impl Device {
                 let requests = s
                     .requests
                     .iter()
-                    .filter(|(_, q)| q.user == u && q.sealed.is_none())
+                    .filter(|(_, q)| q.user == u && !q.approved)
                     .map(|(id, q)| api::PendingDevice {
                         request_id: *id,
                         device_id: q.device_id,
@@ -563,33 +636,34 @@ impl Device {
                 }
                 let id: [u8; 16] = parse_id(id)?;
                 let r: api::DeviceApproval = dec(&body)?;
-                let q = s.requests.get_mut(&id).filter(|q| q.user == u && q.sealed.is_none()).ok_or(err(404, "not_found"))?;
-                q.sealed = Some(r.sealed);
-                ok(&())
+                let q = s.requests.get(&id).filter(|q| q.user == u && !q.approved).ok_or(err(404, "not_found"))?;
+                // The new version must add exactly the requesting device.
+                let (dev_id, name, kem, req_tok) = (q.device_id, q.name.clone(), q.kem_pk.clone(), q.token);
+                let prev = &s.users[&u].identity.identity.devices;
+                let next = &r.record.identity.devices;
+                if next.len() != prev.len() + 1 || next[..prev.len()] != prev[..] || next[prev.len()].device_id != dev_id || next[prev.len()].kem_pk != kem {
+                    return Err(err(400, "bad_device"));
+                }
+                if r.record.identity.sign_pk != s.users[&u].identity.identity.sign_pk {
+                    return Err(err(400, "bad_identity"));
+                }
+                s.users.get_mut(&u).unwrap().devices.insert(dev_id, (name, r.bundle.clone()));
+                let log_index = s.new_version(&u, r.record, vec![api::DeviceBundle { device_id: dev_id, bundle: r.bundle }])?;
+                s.requests.get_mut(&id).unwrap().approved = true;
+                if let Some(sess) = s.sessions.get_mut(&req_tok) {
+                    sess.device = Some(dev_id);
+                }
+                ok(&api::IdentityUpdated { log_index })
             }
             ("GET", ["devices", "requests", id]) => {
                 let tok = self.token()?;
                 let id: [u8; 16] = parse_id(id)?;
-                let q = s.requests.get_mut(&id).filter(|q| q.token == tok && !q.collected).ok_or(err(404, "not_found"))?;
-                let sealed = q.sealed.clone();
-                q.collected = sealed.is_some();
-                ok(&api::DeviceRequestStatus { sealed: sealed.map(api::Bytes) })
-            }
-            ("POST", ["devices", "register"]) => {
-                let tok = self.token()?;
-                let u = self.user(&s)?;
-                let r: api::DeviceRegister = dec(&body)?;
-                let q = s.requests.get(&r.request_id).filter(|q| q.token == tok && q.collected).ok_or(err(403, "not_approved"))?;
-                if q.device_id != r.device.device_id || q.name != r.device.name {
-                    return Err(err(400, "bad_device"));
+                let q = s.requests.get(&id).filter(|q| q.token == tok).ok_or(err(404, "not_found"))?;
+                let approved = q.approved;
+                if approved {
+                    s.requests.remove(&id);
                 }
-                let pk = s.users[&u].identity.identity.sign_pk;
-                let ch = crypto::sha256(&r.request_id);
-                api::verify_account_proof(&pk, &u, &ch, "device-register", &fixed::encode(&r.device), &r.signature).map_err(|_| err(403, "bad_proof"))?;
-                s.requests.remove(&r.request_id);
-                s.users.get_mut(&u).unwrap().devices.insert(r.device.device_id, (r.device.name, r.device.bundle));
-                s.sessions.get_mut(&tok).unwrap().device = Some(r.device.device_id);
-                ok(&s.info(&tok))
+                ok(&api::DeviceRequestStatus { approved })
             }
             ("GET", ["devices"]) => {
                 let tok = self.token()?;
@@ -607,13 +681,6 @@ impl Device {
                     })
                     .collect();
                 ok(&api::DeviceList { devices })
-            }
-            ("DELETE", ["devices", id]) => {
-                let u = self.user(&s)?;
-                let id: api::DeviceId = parse_id(id)?;
-                s.users.get_mut(&u).unwrap().devices.remove(&id).ok_or(err(404, "not_found"))?;
-                s.sessions.retain(|_, v| !(v.user == u && v.device == Some(id)));
-                Ok(vec![])
             }
             ("POST", ["log", "inclusion"]) => {
                 let r: api::InclusionRequest = dec(&body)?;
@@ -765,34 +832,71 @@ fn devices_reload_password_change_and_recovery() {
         assert_eq!(phone_s.account.record, s.account.record);
         assert_eq!(s.devices(&d).await.unwrap().devices.len(), 2);
         ready(Session::login(&device(&srv), cfg.clone(), "sara", PW, Some(&phone)).await);
+        // A session opened before the approval follows the new version
+        // (same keys, still listed) instead of failing.
+        let mut again = again;
+        again.sync_all(&d).await.unwrap();
+        assert_eq!(again.account.record, s.account.record);
+        assert_eq!(again.new_devices(), &[phone.device_id]);
 
         // Wrong password.
         assert!(matches!(Session::login(&device(&srv), cfg.clone(), "sara", "not the password!!", Some(&laptop)).await, Err(ClientError::WrongPassword)));
         // Weak passwords are refused before anything is sent.
-        assert!(matches!(s.change_password(&d, PW, "password123456", false).await, Err(ClientError::NotAllowed { code: "password_weak", .. })));
+        assert!(matches!(s.change_password(&d, PW, "password123456").await, Err(ClientError::NotAllowed { code: "password_weak", .. })));
         // The current password is re-checked.
-        assert!(matches!(s.change_password(&d, "wrong current password", PW2, false).await, Err(ClientError::WrongPassword)));
+        assert!(matches!(s.change_password(&d, "wrong current password", PW2).await, Err(ClientError::WrongPassword)));
         // Unknown user looks the same.
         assert!(matches!(Session::login(&device(&srv), cfg.clone(), "nobody", PW, None).await, Err(ClientError::WrongPassword)));
 
         // Password change: every device keeps working with the new password.
-        s.change_password(&d, PW, PW2, false).await.unwrap();
+        s.change_password(&d, PW, PW2).await.unwrap();
         assert!(Session::login(&device(&srv), cfg.clone(), "sara", PW, Some(&laptop)).await.is_err());
         ready(Session::login(&device(&srv), cfg.clone(), "sara", PW2, Some(&laptop)).await);
         ready(Session::login(&device(&srv), cfg.clone(), "sara", PW2, Some(&phone)).await);
 
-        // Removing the phone: it can't open the account any more.
-        s.remove_device(&d, &phone.device_id).await.unwrap();
+        // The device list is in the logged identity.
+        assert_eq!(s.account.record.identity.devices.len(), 2);
+        assert_eq!(s.account.record.identity.version, 1);
+        // This device can't remove itself.
+        assert!(s.remove_devices(&d, PW2, &[laptop.device_id]).await.is_err());
+        // Removing the phone: new account keys, logged; the phone can't
+        // open the account any more, the laptop gets the new keys.
+        let old_safety = s.safety_number();
+        s.remove_devices(&d, PW2, &[phone.device_id]).await.unwrap();
+        assert_ne!(s.safety_number(), old_safety);
+        assert_eq!(s.account.record.identity.devices.len(), 1);
         assert!(matches!(Session::login(&device(&srv), cfg.clone(), "sara", PW2, Some(&phone)).await, Ok(Login::NeedsApproval(_))));
+        let mut l2 = ready(Session::login(&device(&srv), cfg.clone(), "sara", PW2, Some(&laptop)).await);
+        assert_eq!(l2.account.record, s.account.record);
+        // A session opened before a change elsewhere notices it.
+        let dd = device(&srv);
+        let mut l3 = ready(Session::login(&dd, cfg.clone(), "sara", PW2, Some(&laptop)).await);
+        l3.sync_all(&dd).await.unwrap();
+        s.rotate_keys(&d, PW2, &[]).await.unwrap();
+        assert!(matches!(l3.sync_all(&dd).await, Err(ClientError::AccountChanged { by_recovery: false }) | Err(ClientError::Server { status: 401, .. })));
+        drop(l2.sync_all(&device(&srv)).await);
 
-        // Recovery with the code makes a new device; the laptop still works.
+        // Recovery with the code: new keys, new code, this browser becomes
+        // the only device (the laptop is removed).
         let d3 = device(&srv);
-        let r = Session::recover(&d3, cfg.clone(), "sara", &code, PW3, "Desktop").await.unwrap();
+        let r = Session::recover(&d3, cfg.clone(), "sara", &code, PW3, "Desktop", false).await.unwrap();
         assert_ne!(r.recovery_code.display(), code);
+        assert!(matches!(r.session.account.record.authority, sealstone_core::identity::Authority::Recovery(_)));
         ready(Session::login(&device(&srv), cfg.clone(), "sara", PW3, Some(&r.device)).await);
-        ready(Session::login(&device(&srv), cfg.clone(), "sara", PW3, Some(&laptop)).await);
+        assert!(matches!(Session::login(&device(&srv), cfg.clone(), "sara", PW3, Some(&laptop)).await, Ok(Login::NeedsApproval(_))));
         // The old code no longer works.
-        assert!(Session::recover(&device(&srv), cfg.clone(), "sara", &code, PW2, "x").await.is_err());
+        assert!(Session::recover(&device(&srv), cfg.clone(), "sara", &code, PW2, "x", true).await.is_err());
+        // A new code from a signed-in device: the old one stops working.
+        let mut rs = r.session;
+        assert!(rs.new_recovery_code(&d3, PW3, &code).await.is_err(), "a device alone can't change the code");
+        let code_b = rs.new_recovery_code(&d3, PW3, &r.recovery_code.display()).await.unwrap();
+        assert!(Session::recover(&device(&srv), cfg.clone(), "sara", &r.recovery_code.display(), PW2, "x", true).await.is_err());
+        let r = Signup { session: rs, recovery_code: code_b, device: r.device };
+        // Keeping the other devices: they get the new keys.
+        let code2 = r.recovery_code.display();
+        let r2 = Session::recover(&device(&srv), cfg.clone(), "sara", &code2, PW, "Tablet", true).await.unwrap();
+        assert_eq!(r2.session.account.record.identity.devices.len(), 2);
+        ready(Session::login(&device(&srv), cfg.clone(), "sara", PW, Some(&r.device)).await);
     });
 }
 
@@ -875,5 +979,99 @@ fn memory_between_sign_ins() {
         let mut s3 = ready(Session::login(&d, cfg.clone(), "sara", PW, Some(&laptop)).await);
         s3.import_trust(&forked).unwrap();
         assert!(s3.sync_all(&d).await.is_err());
+    });
+}
+
+#[test]
+fn rotation_moves_spaces_and_others_follow() {
+    run(async {
+        let (srv, cfg) = new_server();
+        let (sd, ad, cd) = (device(&srv), device(&srv), device(&srv));
+        let (mut sara, _) = signup(&sd, &cfg, "sara").await;
+        let (mut ali, _) = signup(&ad, &cfg, "ali").await;
+        let (mut cem, cem_dev) = signup(&cd, &cfg, "cem").await;
+        let fin = sara.create_space(&sd, "Finance").await.unwrap();
+        let doc = sara.upload(&sd, &fin, None, "a.txt", "text/plain", 1, b"before").await.unwrap();
+        sara.share(&sd, &fin, "ali", Role::Editor).await.unwrap();
+        sara.share(&sd, &fin, "cem", Role::Editor).await.unwrap();
+        ali.sync_all(&ad).await.unwrap();
+        cem.sync_all(&cd).await.unwrap();
+        let old_epoch = ali.space(&fin).unwrap().epoch;
+
+        // Ali thinks his keys leaked: new keys; he moves himself in every
+        // space (and the old files stay readable).
+        let old_ali = ali.account.sign_pk();
+        ali.rotate_keys(&ad, PW, &[]).await.unwrap();
+        let v = ali.space(&fin).unwrap();
+        assert!(v.problems.is_empty(), "{:?}", v.problems);
+        assert!(v.epoch > old_epoch);
+        assert_eq!(v.role_of(&ali.account.sign_pk()), Some(Role::Editor));
+        assert_eq!(v.role_of(&old_ali), None);
+        let fv = ali.file_version(&fin, &doc, None).unwrap();
+        let mut got = Vec::new();
+        ali.download(&ad, &fin, &fv, |c| got.extend(c)).await.unwrap();
+        assert_eq!(got, b"before");
+
+        // Sara sees the change, with the new safety number to compare.
+        sara.sync_all(&sd).await.unwrap();
+        let ch = sara.key_changes().to_vec();
+        assert_eq!(ch.len(), 1, "{ch:?}");
+        assert_eq!(ch[0].username, "ali");
+        assert!(!ch[0].by_recovery);
+        assert_eq!(ch[0].new_safety_number, ali.safety_number());
+        let after = sara.upload(&sd, &fin, None, "b.txt", "text/plain", 1, b"after").await.unwrap();
+        ali.sync_space(&ad, &fin).await.unwrap();
+        assert!(ali.space(&fin).unwrap().nodes.contains_key(&after));
+
+        // Cem rotates while the server hides the space from him: he can't
+        // move himself there, so Sara (an owner) swaps in his new keys.
+        srv.borrow_mut().evil.hide_spaces_from = Some("cem".into());
+        let old_cem = cem.account.sign_pk();
+        cem.rotate_keys(&cd, PW, &[]).await.unwrap();
+        srv.borrow_mut().evil.hide_spaces_from = None;
+        sara.sync_all(&sd).await.unwrap();
+        let v = sara.space(&fin).unwrap();
+        assert_eq!(v.role_of(&old_cem), None);
+        assert_eq!(v.role_of(&cem.account.sign_pk()), Some(Role::Editor));
+        let d = device(&srv);
+        let mut cem2 = ready(Session::login(&d, cfg.clone(), "cem", PW, Some(&cem_dev)).await);
+        cem2.sync_all(&d).await.unwrap();
+        assert!(cem2.space(&fin).unwrap().nodes.contains_key(&after));
+
+        // Dana's recovery code is used (by her, or by someone who found
+        // it): her own space moves, but Sara's space waits for Sara to
+        // compare the new safety number (SEAL-42).
+        let dd = device(&srv);
+        let su = Session::signup(&dd, cfg.clone(), "dana", PW, None, "Laptop", now()).await.unwrap();
+        let dana_code = su.recovery_code.display();
+        let mut dana = su.session;
+        let dmine = dana.personal_space;
+        dana.upload(&dd, &dmine, None, "d.txt", "text/plain", 1, b"d").await.unwrap();
+        sara.share(&sd, &fin, "dana", Role::Editor).await.unwrap();
+        dana.sync_all(&dd).await.unwrap();
+        let old_dana = dana.account.sign_pk();
+        let d2 = device(&srv);
+        let mut dana = Session::recover(&d2, cfg.clone(), "dana", &dana_code, PW3, "New laptop", false).await.unwrap().session;
+        dana.sync_all(&d2).await.unwrap();
+        assert_eq!(dana.space(&dmine).unwrap().role_of(&dana.account.sign_pk()), Some(Role::Owner));
+        assert_eq!(dana.space(&fin).unwrap().role_of(&old_dana), Some(Role::Editor), "not let in by herself");
+        sara.sync_all(&sd).await.unwrap();
+        let held = sara.held_replacements().to_vec();
+        assert_eq!(held.len(), 1, "{held:?}");
+        assert_eq!(held[0].username, "dana");
+        assert_eq!(held[0].new_safety_number, dana.safety_number());
+        assert!(sara.key_changes().iter().any(|c| c.username == "dana" && c.by_recovery));
+        assert_eq!(sara.space(&fin).unwrap().role_of(&old_dana), Some(Role::Editor));
+        sara.let_back_in(&sd, &fin, &held[0].old_sign_pk).await.unwrap();
+        assert!(sara.held_replacements().is_empty());
+        dana.sync_all(&d2).await.unwrap();
+        assert_eq!(dana.space(&fin).unwrap().role_of(&dana.account.sign_pk()), Some(Role::Editor));
+        assert!(dana.space(&fin).unwrap().nodes.contains_key(&after));
+
+        // A server can't roll Ali back to his old keys for Sara.
+        let old_rec = srv.borrow().users["ali"].history[0].0.clone();
+        srv.borrow_mut().evil.swap_identity_of = Some(("ali".into(), old_rec));
+        assert!(sara.lookup(&sd, "ali").await.is_err());
+        srv.borrow_mut().evil.swap_identity_of = None;
     });
 }

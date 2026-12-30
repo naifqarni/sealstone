@@ -66,10 +66,15 @@ fn connect(generation: u32) {
                 if known.is_some_and(|n| n >= next_seq) {
                     return;
                 }
+                mark_stale();
                 post(&Event::Changed { space: Some(hex::encode(space)) }, None);
             }
-            api::Event::SpacesChanged => post(&Event::Changed { space: None }, None),
-            api::Event::Checkpoint { .. } => {}
+            api::Event::SpacesChanged => {
+                mark_stale();
+                post(&Event::Changed { space: None }, None)
+            }
+            // Costs nothing now: the next command fetches the new checkpoint.
+            api::Event::Checkpoint { .. } => mark_stale(),
         }
     });
     let onclose = Closure::<dyn FnMut(web_sys::CloseEvent)>::new(move |_| {
@@ -106,3 +111,6 @@ fn retry(generation: u32) {
     });
 }
 
+fn mark_stale() {
+    STATE.with(|st| st.borrow_mut().stale_log = true);
+}
