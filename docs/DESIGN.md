@@ -16,9 +16,16 @@ The server, its database, its storage and its operators are untrusted for
 confidentiality and integrity. They may read, change, drop, reorder or replay
 anything they hold, and show different users different data. Devices must
 detect all of that except: refusing or delaying service, and learning
-metadata listed in section 9. Witnesses are run by independent parties; the
-design is safe as long as fewer than `quorum` of them collude with the
-server. The web app's code is served by the same server (section 9 says what
+metadata listed in section 9. Witnesses are run by independent parties. Two
+different histories each need `quorum` (q) cosignatures out of n
+witnesses, so they share at least 2q - n of them: the design stops a split
+view as long as fewer than 2q - n witnesses collude with the server
+(`TrustPolicy::colluders_tolerated` gives 2q - n - 1). Policies with q at or
+below n/2 are refused, since honest witnesses alone could cosign both. With
+one witness, or 2 of 3, a single colluding witness is enough (formal
+analysis F1, SEAL-51). Writes need a checkpoint witnessed in the last
+`WRITE_MAX_AGE_SECS` (90 s), so a server can hide a removal or a key change
+from a writer for at most that long; reads accept `max_age` (SEAL-50). The web app's code is served by the same server (section 9 says what
 that means).
 
 ## 2. Crate layout [settled]

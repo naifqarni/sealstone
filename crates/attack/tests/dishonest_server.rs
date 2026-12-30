@@ -5,7 +5,7 @@
 
 mod evil;
 
-use evil::{device, login, new_server, new_server_audited, now, run, signup};
+use evil::{advance_clock, device, login, new_server, new_server_audited, now, run, signup};
 use sealstone_core::api::LogLeaf;
 use sealstone_core::client::{ClientError, TrustState};
 use sealstone_core::crypto;
@@ -300,6 +300,56 @@ fn hidden_removal_is_detected_before_writing() {
             let leaked = view.nodes.values().any(|n| n.name == "salaries.xlsx");
             panic!("Bob encrypted a new file for a space whose removal the server hid from him; removed member can read it: {leaked}");
         }
+    });
+}
+
+/// SEAL-50 (formal F2): the server keeps serving a writer the last
+/// checkpoint from before a removal. It is still fresh (cosigned two
+/// minutes ago, inside max_age), extends what the writer saw, and its map
+/// agrees with the writer's view, so the writer encrypts a new file with
+/// the old epoch key. The writer is told the change wasn't confirmed, but
+/// the removed member already has the entry and the chunks.
+#[test]
+fn seal50_stale_checkpoint_hides_a_removal_from_a_writer() {
+    run(async {
+        let (srv, cfg) = new_server();
+        let (sd, bd, ad) = (device(&srv), device(&srv), device(&srv));
+        let (mut sara, _) = signup(&sd, &cfg, "sara").await;
+        let (mut bob, _) = signup(&bd, &cfg, "bob").await;
+        let (mut ali, _) = signup(&ad, &cfg, "ali").await;
+        let fin = sara.create_space(&sd, "Finance").await.unwrap();
+        sara.share(&sd, &fin, "bob", Role::Editor).await.unwrap();
+        sara.share(&sd, &fin, "ali", Role::Editor).await.unwrap();
+        bob.sync_all(&bd).await.unwrap();
+        ali.sync_all(&ad).await.unwrap();
+        let (before, log_before) = {
+            let s = srv.borrow();
+            (s.spaces[&fin].entries.len() as u64, s.leaves.len())
+        };
+        // Sara removes Ali; the removal is logged and witnessed, two minutes
+        // after Bob last looked.
+        advance_clock(120);
+        sara.remove_member(&sd, &fin, "ali").await.unwrap();
+        // From now on the server shows Bob the log and space from before it,
+        // with cosignatures from two minutes ago, and forks his writes to Ali.
+        {
+            let mut s = srv.borrow_mut();
+            s.evil.checkpoint_size = Some(log_before);
+            s.evil.cosign_time = Some(now() - 120);
+            s.evil.freeze_for.insert("bob".into(), (fin, before));
+            s.evil.shadow_appends_from.insert("bob".into(), vec!["ali".into()]);
+        }
+        let wrote = bob.upload(&bd, &fin, None, "salaries.xlsx", "application/octet-stream", 1, b"secret numbers").await;
+        let s = srv.borrow();
+        let Some(forked) = s.shadow.entries.get(&fin) else {
+            return; // Bob's device refused to write: fixed.
+        };
+        let mut raw: Vec<Vec<u8>> = s.spaces[&fin].entries[..before as usize].iter().map(|(b, _)| b.clone()).collect();
+        raw.extend(forked.iter().map(|(_, b)| b.clone()));
+        let mut view = sealstone_core::space::SpaceView::new(fin);
+        view.apply_entries(&sealstone_core::space::ReaderKeys::from_account(&ali.account), &raw).unwrap();
+        let leaked = view.nodes.values().any(|n| n.name == "salaries.xlsx");
+        assert!(!leaked, "a removed member reads a file written after her removal (writer was told: {:?})", wrote.err());
     });
 }
 

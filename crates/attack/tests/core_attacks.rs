@@ -78,7 +78,9 @@ fn identity_record_with_small_order_key_is_rejected() {
 
 fn policy(quorum: usize) -> (SigningKey, Vec<SigningKey>, TrustPolicy) {
     let log = SigningKey::from_seed([1; 32]);
-    let ws: Vec<SigningKey> = (0..3).map(|i| SigningKey::from_seed([10 + i; 32])).collect();
+    // A quorum must be more than half of the witnesses (SEAL-51).
+    let n = if quorum == 1 { 1 } else { 3 };
+    let ws: Vec<SigningKey> = (0..n).map(|i| SigningKey::from_seed([10 + i; 32])).collect();
     let p = TrustPolicy::new(
         "example.com/log",
         NoteVerifier::new("example.com/log", log.public(), VerifierKind::Ed25519).unwrap(),

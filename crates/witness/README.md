@@ -155,8 +155,12 @@ witness continues from where it was.
 
 Put each witness in the devices' trust policy with all of its keys (one
 Ed25519 key, plus an ML-DSA-44 key if it has one; devices then need both).
-Suggested starting point: 5 witnesses, quorum 3, and at least 3 of the 5 run
-by parties independent of you (the customer, an auditor, a public witness).
+A quorum q of n witnesses stops a split view only while fewer than 2q - n
+of them collude with you (two quorums overlap in 2q - n witnesses), and
+devices refuse q at or below n/2. Suggested starting point: 4 witnesses,
+quorum 3 (survives one colluding or one offline witness), or 5 with quorum 4
+for two colluders; most of them run by parties independent of you (the
+customer, an auditor, a public witness).
 Name the auditing ones in the policy (`TrustPolicy::with_auditors`) and
 require at least one; the bundled witness runs in auditing mode.
 If you run all of the witnesses yourself, they prove little.
