@@ -1,0 +1,24 @@
+[package]
+name = "sealstone-tlog"
+description = "Sealstone transparency log, server side: O(log n) node storage, proofs, and checkpoint publishing to C2SP witnesses"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[features]
+default = ["http"]
+# The reqwest-based witness transport. Without it, bring your own `WitnessTransport`.
+http = ["dep:reqwest"]
+
+[dependencies]
+sealstone-core.workspace = true
+thiserror.workspace = true
+base64.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+proptest = "1"
+sealstone-witness = { path = "../witness" }
+tempfile = "3"

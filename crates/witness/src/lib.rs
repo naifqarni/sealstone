@@ -1,0 +1,297 @@
+//! A transparency log witness (c2sp.org/tlog-witness).
+//!
+//! A witness remembers, for each log it follows, the latest checkpoint it
+//! cosigned. It cosigns a new checkpoint only if the log proves the new tree
+//! contains the old one unchanged (an RFC 9162 consistency proof). An honest
+//! witness therefore never cosigns two different histories of the same log,
+//! which is what lets devices detect a server that shows people different
+//! histories: each history needs a quorum of witness cosignatures, and the
+//! quorums overlap.
+//!
+//! The protocol logic is [`Witness::add_checkpoint`], a pure function of
+//! the request, the configuration and the stored state, so the rules are
+//! easy to test exhaustively. [`store`] keeps the state in SQLite with
+//! synchronous commits; [`server`] is the HTTP front.
+
+pub mod config;
+pub mod server;
+pub mod store;
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use sealstone_core::crypto::{Hash, SigningKey, sha256};
+use sealstone_core::merkle::{root as merkle_root, verify_consistency};
+use sealstone_core::note::{
+    AddCheckpoint, Checkpoint, NoteSig, NoteVerifier, SignedNote, VerifierKind, cosign, verify_sig,
+};
+
+pub use store::{SqliteStore, Store, Stored};
+
+/// Largest request body accepted (a checkpoint with many post-quantum
+/// signatures plus 63 proof hashes fits easily).
+pub const MAX_BODY: usize = 256 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("configuration: {0}")]
+    Config(String),
+    #[error("storage: {0}")]
+    Store(String),
+    #[error(transparent)]
+    Core(#[from] sealstone_core::Error),
+}
+
+/// One log this witness follows.
+#[derive(Clone, Debug)]
+pub struct LogConfig {
+    pub origin: String,
+    /// The log's keys. A checkpoint needs a valid signature from at least
+    /// one, and none of them may be invalid.
+    pub keys: Vec<NoteVerifier>,
+}
+
+/// An HTTP reply, independent of the web framework.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reply {
+    pub status: u16,
+    pub content_type: &'static str,
+    pub body: Vec<u8>,
+}
+
+impl Reply {
+    fn text(status: u16, msg: &str) -> Self {
+        Reply {
+            status,
+            content_type: "text/plain; charset=utf-8",
+            body: format!("{msg}\n").into_bytes(),
+        }
+    }
+}
+
+pub struct Witness<S> {
+    name: String,
+    key: SigningKey,
+    logs: BTreeMap<String, LogConfig>,
+    store: Mutex<S>,
+}
+
+impl<S: Store> Witness<S> {
+    pub fn new(name: &str, key: SigningKey, logs: Vec<LogConfig>, store: S) -> Result<Self, Error> {
+        // Validates the name the same way note verifiers do.
+        NoteVerifier::new(name, key.public(), VerifierKind::Cosignature)?;
+        let mut map = BTreeMap::new();
+        for l in logs {
+            if l.origin.is_empty()
+                || l.origin.len() > 255
+                || l.origin.contains('+')
+                || l.origin
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Err(Error::Config(format!("invalid log origin {:?}", l.origin)));
+            }
+            if l.keys.is_empty() {
+                return Err(Error::Config(format!("log {} has no keys", l.origin)));
+            }
+            for k in &l.keys {
+                if k.key == key.public() {
+                    return Err(Error::Config("a log key equals the witness key".into()));
+                }
+            }
+            if map.insert(l.origin.clone(), l).is_some() {
+                return Err(Error::Config("a log is configured twice".into()));
+            }
+        }
+        Ok(Witness {
+            name: name.to_string(),
+            key,
+            logs: map,
+            store: Mutex::new(store),
+        })
+    }
+
+    /// The witness's cosignature verifier key (vkey), to put in trust policies.
+    pub fn verifier(&self) -> NoteVerifier {
+        NoteVerifier::new(&self.name, self.key.public(), VerifierKind::Cosignature)
+            .expect("name checked in new")
+    }
+
+    /// `POST <prefix>/add-checkpoint`, exactly as c2sp.org/tlog-witness
+    /// specifies, including its status codes. `now` is POSIX seconds.
+    pub fn add_checkpoint(&self, body: &[u8], now: u64) -> Reply {
+        if body.len() > MAX_BODY {
+            return Reply::text(413, "request too large");
+        }
+        let Ok(body) = std::str::from_utf8(body) else {
+            return Reply::text(400, "request is not UTF-8");
+        };
+        let req = match AddCheckpoint::parse(body) {
+            Ok(r) => r,
+            Err(e) => return Reply::text(400, &format!("malformed request: {e}")),
+        };
+        let note = match SignedNote::parse(&req.checkpoint) {
+            Ok(n) => n,
+            Err(e) => return Reply::text(400, &format!("malformed checkpoint note: {e}")),
+        };
+        if !strict_checkpoint_text(&note.text) {
+            return Reply::text(400, "malformed checkpoint text");
+        }
+        let cp = match Checkpoint::parse_body(&note.text) {
+            Ok(c) => c,
+            Err(e) => return Reply::text(400, &format!("malformed checkpoint: {e}")),
+        };
+        let Some(log) = self.logs.get(&cp.origin) else {
+            return Reply::text(404, "unknown log origin");
+        };
+
+        // Signatures: ignore unknown keys; every line under a known key must
+        // verify; at least one must.
+        let mut log_sigs: Vec<NoteSig> = Vec::new();
+        for sig in &note.sigs {
+            let Some(v) = log
+                .keys
+                .iter()
+                .find(|k| k.name == sig.name && k.key_id() == sig.key_id)
+            else {
+                continue;
+            };
+            if verify_sig(&note.text, sig, v).is_err() {
+                return Reply::text(403, "a signature from a known log key does not verify");
+            }
+            if !log_sigs.contains(sig) {
+                log_sigs.push(sig.clone());
+            }
+        }
+        if log_sigs.is_empty() {
+            return Reply::text(403, "checkpoint is not signed by the log");
+        }
+
+        if req.old_size > cp.size {
+            return Reply::text(400, "old size is larger than the checkpoint size");
+        }
+
+        // From here to the end, the stored state may not change under us
+        // (the rollback race in the spec). The store also checks the old
+        // size again inside its own transaction.
+        let mut store = match self.store.lock() {
+            Ok(s) => s,
+            Err(_) => return Reply::text(500, "internal error"),
+        };
+        let prev = match store.latest(&cp.origin) {
+            Ok(p) => p,
+            Err(_) => return Reply::text(500, "storage error"),
+        };
+        let prev_size = prev.as_ref().map_or(0, |p| p.size);
+        if req.old_size != prev_size {
+            return Reply {
+                status: 409,
+                content_type: "text/x.tlog.size",
+                body: format!("{prev_size}\n").into_bytes(),
+            };
+        }
+
+        let reject = |store: &mut S, why: &str| {
+            // Validly signed but inconsistent: keep it as evidence.
+            let _ = store.record_evidence(&cp.origin, body, why, now);
+            Reply::text(422, why)
+        };
+        if cp.size == 0 && cp.root != merkle_root(&[]) {
+            return reject(
+                &mut store,
+                "a size-zero checkpoint must have the empty tree's root",
+            );
+        }
+        match &prev {
+            None => {
+                if !req.proof.is_empty() {
+                    return reject(
+                        &mut store,
+                        "no consistency proof is expected from size zero",
+                    );
+                }
+            }
+            Some(p) => {
+                if let Err(e) = verify_consistency(p.size, cp.size, &p.root, &cp.root, &req.proof) {
+                    return reject(
+                        &mut store,
+                        &format!("consistency proof does not verify: {e}"),
+                    );
+                }
+            }
+        }
+
+        // Timestamps never go backwards, even if the clock does.
+        let ts = now.max(prev.as_ref().map_or(0, |p| p.timestamp));
+        let sig = match cosign(&note.text, &self.name, &self.key, ts) {
+            Ok(s) => s,
+            Err(_) => return Reply::text(500, "internal error"),
+        };
+        let mut kept = SignedNote {
+            text: note.text.clone(),
+            sigs: log_sigs,
+        };
+        kept.sigs.push(sig.clone());
+        let new = Stored {
+            size: cp.size,
+            root: cp.root,
+            timestamp: ts,
+            note: kept.to_string(),
+        };
+        match store.update(&cp.origin, prev.as_ref().map(|p| p.size), &new) {
+            Ok(true) => {}
+            Ok(false) => return Reply::text(409, "concurrent update"),
+            Err(_) => return Reply::text(500, "storage error"),
+        }
+        drop(store);
+        Reply {
+            status: 200,
+            content_type: "text/plain; charset=utf-8",
+            body: sig.line().into_bytes(),
+        }
+    }
+
+    /// `GET <prefix>/<hex sha256(origin)>/checkpoint`: the latest
+    /// checkpoint this witness cosigned for that log.
+    pub fn get_checkpoint(&self, origin_hash: &str) -> Reply {
+        let Some(log) = self
+            .logs
+            .keys()
+            .find(|o| hex::encode(sha256(o.as_bytes())) == origin_hash)
+        else {
+            return Reply::text(404, "unknown log");
+        };
+        let Ok(mut store) = self.store.lock() else {
+            return Reply::text(500, "internal error");
+        };
+        match store.latest(log) {
+            Ok(Some(s)) => Reply {
+                status: 200,
+                content_type: "text/plain; charset=utf-8",
+                body: s.note.into_bytes(),
+            },
+            Ok(None) => Reply::text(404, "no checkpoint cosigned for this log yet"),
+            Err(_) => Reply::text(500, "storage error"),
+        }
+    }
+
+    pub fn logs(&self) -> impl Iterator<Item = &LogConfig> {
+        self.logs.values()
+    }
+}
+
+/// Checkpoint text lines must all be non-empty (c2sp.org/tlog-checkpoint:
+/// at least three lines, extension lines non-empty).
+fn strict_checkpoint_text(text: &str) -> bool {
+    let Some(body) = text.strip_suffix('\n') else {
+        return false;
+    };
+    let lines: Vec<&str> = body.split('\n').collect();
+    lines.len() >= 3 && lines.iter().all(|l| !l.is_empty())
+}
+
+/// Hash type re-exported for the store.
+pub type RootHash = Hash;
+
+#[cfg(test)]
+mod tests;
