@@ -27,7 +27,7 @@ if [ -f "$loader" ]; then
   [ -n "$glue" ] && [ -n "$wasm" ] || { echo "unexpected worker loader" >&2; exit 1; }
   # Both go into JavaScript below: only plain file names are accepted.
   for v in "$glue" "$wasm"; do
-    case "$v" in *[!A-Za-z0-9._/-]*) echo "unexpected worker loader path: $v" >&2; exit 1 ;; esac
+    case "$v" in *[!A-Za-z0-9._/-]* | /* | *//* | *..*) echo "unexpected worker loader path: $v" >&2; exit 1 ;; esac
   done
   cat > "$loader" <<JS
 "use strict";
