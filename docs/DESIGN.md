@@ -202,6 +202,11 @@ devices never trust it.
   show a second key for a username. Auditing witnesses replay the log with
   `map::Auditor` and refuse to cosign a checkpoint that breaks a rule or
   doesn't end on a correct `MapRoot`.
+  The trust policy names the auditing witnesses (`TrustPolicy::with_auditors`)
+  and requires `audit_quorum` of them on every checkpoint; production builds
+  must require at least one (SEAL-29). On top of that, every `sync_all`
+  checks the map still holds the account's own identity, so a server that
+  shows others a second key for someone is seen by that person's devices.
 * **Only confirmed entries are used** (SEAL-17): devices apply only entries
   under a witnessed checkpoint. An entry the server never logs (a private
   fork) is never shown or built on, and the writer is told the change was

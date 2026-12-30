@@ -827,8 +827,12 @@ impl Session {
     // ----- spaces -----------------------------------------------------------
 
     /// Lists the spaces this account belongs to and brings each up to date.
+    /// Call it right after sign-in or resume and then regularly: it also
+    /// checks that the witnessed map still holds this account's own identity
+    /// (a server showing others a second key for us fails here, SEAL-29).
     pub async fn sync_all<T: Transport>(&mut self, t: &T) -> Result<Vec<SpaceId>> {
         self.refresh_log(t).await?;
+        self.check_own_identity(t).await?;
         let list: api::SpaceList = fetch(t, "/spaces").await?;
         let mut ids = Vec::new();
         for s in list.spaces {
