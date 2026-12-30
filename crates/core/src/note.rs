@@ -122,6 +122,10 @@ impl Checkpoint {
         if !text.ends_with('\n') {
             return Err(Error::Malformed("checkpoint must end with a newline"));
         }
+        // Sealstone uses no extension lines: nothing may follow the root.
+        if lines.next() != Some("") || lines.next().is_some() {
+            return Err(Error::Malformed("unexpected checkpoint extension lines"));
+        }
         Ok(Checkpoint { origin: origin.to_string(), size, root })
     }
 }
@@ -249,7 +253,8 @@ pub fn verify_sig(text: &str, sig: &NoteSig, v: &NoteVerifier) -> Result<u64, Er
 }
 
 /// Which log a device trusts and which witnesses it needs. This is built
-/// into the client, never fetched from the server.
+/// into the client, never fetched from the server. Build it with
+/// [`TrustPolicy::new`], which refuses policies where one key could count twice.
 #[derive(Clone, Debug)]
 pub struct TrustPolicy {
     pub origin: String,
@@ -257,45 +262,103 @@ pub struct TrustPolicy {
     pub witnesses: Vec<NoteVerifier>,
     /// How many distinct witnesses must cosign.
     pub quorum: usize,
+    /// A checkpoint whose quorum-th newest cosignature is older than this is
+    /// refused as stale (the server may be freezing the log).
+    pub max_age_secs: u64,
 }
 
 /// A checkpoint that passed the trust policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedCheckpoint {
     pub checkpoint: Checkpoint,
-    /// The newest witness timestamp among the counted cosignatures.
+    /// The quorum-th newest witness timestamp among the counted cosignatures.
     pub witnessed_at: u64,
     /// Names of the witnesses whose cosignatures verified.
     pub witnesses: Vec<String>,
 }
 
+/// Allowed clock difference for cosignatures from the future.
+pub const MAX_CLOCK_SKEW_SECS: u64 = 300;
+
 impl TrustPolicy {
-    pub fn verify(&self, note: &str) -> Result<VerifiedCheckpoint, Error> {
+    pub fn new(origin: &str, log: NoteVerifier, witnesses: Vec<NoteVerifier>, quorum: usize, max_age_secs: u64) -> Result<Self, Error> {
+        let p = TrustPolicy { origin: origin.to_string(), log, witnesses, quorum, max_age_secs };
+        p.check()?;
+        Ok(p)
+    }
+
+    fn check(&self) -> Result<(), Error> {
+        if self.log.kind != VerifierKind::Ed25519 {
+            return Err(Error::Invalid("the log key must be a note signing key"));
+        }
+        if self.quorum == 0 || self.quorum > self.witnesses.len() {
+            return Err(Error::Invalid("witness quorum is not satisfiable"));
+        }
+        for (i, w) in self.witnesses.iter().enumerate() {
+            if w.kind != VerifierKind::Cosignature {
+                return Err(Error::Invalid("witness keys must be cosignature keys"));
+            }
+            if w.key == self.log.key {
+                return Err(Error::Invalid("a witness may not use the log's key"));
+            }
+            for o in &self.witnesses[..i] {
+                if o.key == w.key || o.name == w.name {
+                    return Err(Error::Invalid("the same witness is listed twice"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Verifies a checkpoint note, its freshness against `now` (seconds since
+    /// the Unix epoch), and the witness quorum.
+    pub fn verify(&self, note: &str, now: u64) -> Result<VerifiedCheckpoint, Error> {
+        self.check()?;
         let n = SignedNote::parse(note)?;
         let cp = Checkpoint::parse_body(&n.text)?;
         if cp.origin != self.origin {
             return Err(Error::Proof("checkpoint is for a different log"));
         }
-        if self.quorum == 0 || self.quorum > self.witnesses.len() {
-            return Err(Error::Invalid("witness quorum is not satisfiable"));
+        let known = |s: &NoteSig| {
+            core::iter::once(&self.log).chain(self.witnesses.iter()).find(|v| v.name == s.name && v.key_id() == s.key_id)
+        };
+        // A known key with a bad signature spoils the whole note (c2sp signed-note).
+        let mut log_ok = false;
+        for s in &n.sigs {
+            if let Some(v) = known(s) {
+                verify_sig(&n.text, s, v).map_err(|_| Error::Proof("a known key's signature on the checkpoint is invalid"))?;
+                if v == &self.log {
+                    log_ok = true;
+                }
+            }
         }
-        let log_ok = n.sigs.iter().any(|s| verify_sig(&n.text, s, &self.log).is_ok());
         if !log_ok {
             return Err(Error::Proof("checkpoint is not signed by the log"));
         }
         let mut names = Vec::new();
-        let mut newest = 0u64;
+        let mut times = Vec::new();
         for w in &self.witnesses {
-            // Count each witness once, however many lines it has.
-            if let Some(ts) = n.sigs.iter().find_map(|s| verify_sig(&n.text, s, w).ok()) {
+            // Count each witness once (its newest line), however many lines it has.
+            let best = n.sigs.iter().filter_map(|s| verify_sig(&n.text, s, w).ok()).max();
+            if let Some(ts) = best {
+                if ts > now.saturating_add(MAX_CLOCK_SKEW_SECS) {
+                    return Err(Error::Proof("a witness cosignature is dated in the future"));
+                }
                 names.push(w.name.clone());
-                newest = newest.max(ts);
+                times.push(ts);
             }
         }
         if names.len() < self.quorum {
             return Err(Error::Proof("not enough witnesses cosigned the checkpoint"));
         }
-        Ok(VerifiedCheckpoint { checkpoint: cp, witnessed_at: newest, witnesses: names })
+        // The quorum-th newest time: one colluding witness can't make an old
+        // checkpoint look fresh.
+        times.sort_unstable_by(|a, b| b.cmp(a));
+        let witnessed_at = times[self.quorum - 1];
+        if now.saturating_sub(witnessed_at) > self.max_age_secs {
+            return Err(Error::Proof("the witnesses have not confirmed the log recently; the server may be holding back changes"));
+        }
+        Ok(VerifiedCheckpoint { checkpoint: cp, witnessed_at, witnesses: names })
     }
 }
 
@@ -352,16 +415,17 @@ mod tests {
     fn setup() -> (SigningKey, Vec<SigningKey>, TrustPolicy) {
         let log = SigningKey::from_seed([1; 32]);
         let ws: Vec<SigningKey> = (0..3).map(|i| SigningKey::from_seed([10 + i; 32])).collect();
-        let policy = TrustPolicy {
-            origin: "example.com/log".into(),
-            log: NoteVerifier::new("example.com/log", log.public(), VerifierKind::Ed25519).unwrap(),
-            witnesses: ws
-                .iter()
+        let policy = TrustPolicy::new(
+            "example.com/log",
+            NoteVerifier::new("example.com/log", log.public(), VerifierKind::Ed25519).unwrap(),
+            ws.iter()
                 .enumerate()
                 .map(|(i, w)| NoteVerifier::new(&format!("w{i}.example"), w.public(), VerifierKind::Cosignature).unwrap())
                 .collect(),
-            quorum: 2,
-        };
+            2,
+            3600,
+        )
+        .unwrap();
         (log, ws, policy)
     }
 
@@ -370,20 +434,29 @@ mod tests {
         let (log, ws, policy) = setup();
         let cp = Checkpoint { origin: "example.com/log".into(), size: 7, root: [3; 32] };
         let mut n = sign_checkpoint(&cp, "example.com/log", &log).unwrap();
-        assert!(policy.verify(&n.to_string()).is_err());
-        n.sigs.push(cosign(&n.text, "w0.example", &ws[0], 100).unwrap());
+        let now = 10_000;
+        assert!(policy.verify(&n.to_string(), now).is_err());
+        n.sigs.push(cosign(&n.text, "w0.example", &ws[0], 9_000).unwrap());
         // The same witness twice still counts once.
-        n.sigs.push(cosign(&n.text, "w0.example", &ws[0], 101).unwrap());
-        assert!(policy.verify(&n.to_string()).is_err());
-        n.sigs.push(cosign(&n.text, "w2.example", &ws[2], 200).unwrap());
-        let v = policy.verify(&n.to_string()).unwrap();
+        n.sigs.push(cosign(&n.text, "w0.example", &ws[0], 9_990).unwrap());
+        assert!(policy.verify(&n.to_string(), now).is_err());
+        n.sigs.push(cosign(&n.text, "w2.example", &ws[2], 9_500).unwrap());
+        let v = policy.verify(&n.to_string(), now).unwrap();
         assert_eq!(v.checkpoint, cp);
-        assert_eq!(v.witnessed_at, 200);
-        // A witness signing under another witness's name is not counted.
+        // Quorum 2: the second newest time counts, not the newest.
+        assert_eq!(v.witnessed_at, 9_500);
+        // Stale: an hour after the second-newest cosignature.
+        assert!(policy.verify(&n.to_string(), 9_500 + 3601).is_err());
+        // Dated in the future.
+        let mut fut = n.clone();
+        fut.sigs.push(cosign(&fut.text, "w1.example", &ws[1], now + 1000).unwrap());
+        assert!(policy.verify(&fut.to_string(), now).is_err());
+        // A witness signing under another witness's name: a known key with a
+        // bad signature rejects the whole note.
         let mut forged = sign_checkpoint(&cp, "example.com/log", &log).unwrap();
-        forged.sigs.push(cosign(&forged.text, "w0.example", &ws[0], 1).unwrap());
-        forged.sigs.push(cosign(&forged.text, "w1.example", &ws[0], 1).unwrap());
-        assert!(policy.verify(&forged.to_string()).is_err());
+        forged.sigs.push(cosign(&forged.text, "w0.example", &ws[0], 9_999).unwrap());
+        forged.sigs.push(cosign(&forged.text, "w1.example", &ws[0], 9_999).unwrap());
+        assert!(policy.verify(&forged.to_string(), now).is_err());
     }
 
     #[test]
@@ -394,10 +467,25 @@ mod tests {
         n.sigs.push(cosign(&n.text, "w0.example", &ws[0], 1).unwrap());
         n.sigs.push(cosign(&n.text, "w1.example", &ws[1], 1).unwrap());
         let s = n.to_string().replacen("\n7\n", "\n8\n", 1);
-        assert!(policy.verify(&s).is_err());
+        assert!(policy.verify(&s, 1).is_err());
         let other = Checkpoint { origin: "evil.com/log".into(), ..cp };
         let n2 = sign_checkpoint(&other, "example.com/log", &log).unwrap();
-        assert!(policy.verify(&n2.to_string()).is_err());
+        assert!(policy.verify(&n2.to_string(), 1).is_err());
+        assert!(Checkpoint::parse_body("o\n1\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nextra\n").is_err());
+        assert!(Checkpoint::parse_body("o\n1\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n").is_ok());
+    }
+
+    #[test]
+    fn policy_refuses_double_counting() {
+        let (log, ws, p) = setup();
+        let w0 = p.witnesses[0].clone();
+        let lv = p.log.clone();
+        assert!(TrustPolicy::new("o", lv.clone(), vec![w0.clone(), w0.clone()], 1, 60).is_err());
+        let renamed = NoteVerifier::new("other.example", ws[0].public(), VerifierKind::Cosignature).unwrap();
+        assert!(TrustPolicy::new("o", lv.clone(), vec![w0.clone(), renamed], 1, 60).is_err());
+        let as_log = NoteVerifier::new("w.example", log.public(), VerifierKind::Cosignature).unwrap();
+        assert!(TrustPolicy::new("o", lv.clone(), vec![as_log], 1, 60).is_err());
+        assert!(TrustPolicy::new("o", lv, vec![w0], 2, 60).is_err());
     }
 
     #[test]
