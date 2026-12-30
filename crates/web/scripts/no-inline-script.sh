@@ -22,7 +22,13 @@ loader="$dir/sealstone-worker_loader.js"
 if [ -f "$loader" ]; then
   glue=$(sed -n 's/.*importScripts("\([^"]*\)").*/\1/p' "$loader")
   wasm=$(sed -n 's/.*module_or_path: "\([^"]*\)".*/\1/p' "$loader")
+  # Trunk 0.21 and 0.22.0 call wasm_bindgen("x_bg.wasm") without an object.
+  [ -n "$wasm" ] || wasm=$(sed -n 's/.*wasm_bindgen("\([^"]*\)").*/\1/p' "$loader")
   [ -n "$glue" ] && [ -n "$wasm" ] || { echo "unexpected worker loader" >&2; exit 1; }
+  # Both go into JavaScript below: only plain file names are accepted.
+  for v in "$glue" "$wasm"; do
+    case "$v" in *[!A-Za-z0-9._/-]*) echo "unexpected worker loader path: $v" >&2; exit 1 ;; esac
+  done
   cat > "$loader" <<JS
 "use strict";
 (() => {

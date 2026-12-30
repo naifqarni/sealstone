@@ -7,7 +7,7 @@ worker; the page only sees names, sizes, roles and check results.
 ## Build
 
 ```sh
-cargo install trunk --locked
+cargo install trunk --version 0.22.3 --locked   # tested with 0.21.14 to 0.22.3
 rustup target add wasm32-unknown-unknown
 # The trust policy is compiled in. Write it on the server:
 sealstone-server trust-policy > trust.txt
