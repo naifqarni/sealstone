@@ -76,10 +76,10 @@ pub fn People(space: Space, on_close: Callback<()>) -> impl IntoView {
             let app = app.clone();
             leptos::task::spawn_local(async move {
                 match app.client().find_person(&u).await {
-                    Ok(p) => found.set(Some(p)),
-                    Err(e) => add_err.set(Some(err_text(i, &e))),
+                    Ok(p) => { found.try_set(Some(p)); }
+                    Err(e) => { add_err.try_set(Some(err_text(i, &e))); }
                 }
-                busy.set(false);
+                busy.try_set(false);
             });
         }
     };
@@ -94,14 +94,14 @@ pub fn People(space: Space, on_close: Callback<()>) -> impl IntoView {
             leptos::task::spawn_local(async move {
                 match app.client().add_member(&sid, &p.username, role.get_untracked()).await {
                     Ok(()) => {
-                        found.set(None);
-                        who.set(String::new());
-                        reload.update(|n| *n += 1);
+                        found.try_set(None);
+                        who.try_set(String::new());
+                        reload.try_update(|n| *n += 1);
                         app.changed();
                     }
-                    Err(e) => add_err.set(Some(err_text(i, &e))),
+                    Err(e) => { add_err.try_set(Some(err_text(i, &e))); }
                 }
-                busy.set(false);
+                busy.try_set(false);
             });
         }
     };
@@ -117,12 +117,12 @@ pub fn People(space: Space, on_close: Callback<()>) -> impl IntoView {
             leptos::task::spawn_local(async move {
                 match app.client().remove_member(&sid, &m.username).await {
                     Ok(()) => {
-                        removing.set(None);
-                        reload.update(|n| *n += 1);
+                        removing.try_set(None);
+                        reload.try_update(|n| *n += 1);
                         app.changed();
                     }
                     Err(e) => {
-                        removing.set(None);
+                        removing.try_set(None);
                         toasts.push(err_text(i, &e), true);
                     }
                 }
@@ -140,7 +140,7 @@ pub fn People(space: Space, on_close: Callback<()>) -> impl IntoView {
                     let k = if e == ClientError::NotAllowed { K::LastOwner } else { err_key(&e) };
                     toasts.push(i.t(k).into(), true);
                 }
-                reload.update(|n| *n += 1);
+                reload.try_update(|n| *n += 1);
                 app.changed();
             });
         }

@@ -363,10 +363,16 @@ pub fn when(lang: Lang, secs: u64) -> String {
 /// The error as a person should read it.
 pub fn err_text(i: I18n, e: &crate::client::ClientError) -> String {
     if let crate::client::ClientError::Refused { code, message } = e {
-        let _ = code;
-        if i.lang.get_untracked() == Lang::En {
-            return message.clone();
+        let k = code_key(code);
+        if k == K::ErrMessage {
+            if i.lang.get_untracked() == Lang::En && !message.is_empty() {
+                return message.clone();
+            }
+            // Unknown code: our own generic words, plus the code for support.
+            let safe: String = code.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(40).collect();
+            return format!("{} ({safe})", i.t(k));
         }
+        return i.t(k).to_string();
     }
     if let crate::client::ClientError::KeyChanged(u) = e {
         return format!("{} ({u})", i.t(K::ErrKeyChanged));

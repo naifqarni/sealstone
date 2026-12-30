@@ -68,7 +68,7 @@ fn Sessions() -> impl IntoView {
             if let Err(e) = app.client().end_session(&id).await {
                 toasts.push(err_text(i, &e), true);
             }
-            reload.update(|n| *n += 1);
+            reload.try_update(|n| *n += 1);
         });
     };
     let end = StoredValue::new(end);
@@ -129,13 +129,13 @@ fn PasswordCard() -> impl IntoView {
             match app.client().change_password(&old.get_untracked(), &new.get_untracked()).await {
                 Ok(()) => {
                     for s in [old, new, repeat] {
-                        s.set(String::new());
+                        s.try_set(String::new());
                     }
                     toasts.push(i.t(K::PasswordChanged).into(), false);
                 }
-                Err(e) => old_err.set(Some(err_text(i, &e))),
+                Err(e) => { old_err.try_set(Some(err_text(i, &e))); }
             }
-            busy.set(false);
+            busy.try_set(false);
         });
     };
     view! {
@@ -184,10 +184,10 @@ fn RecoveryCard() -> impl IntoView {
         let app = app.clone();
         leptos::task::spawn_local(async move {
             match app.client().new_recovery_code(&password.get_untracked()).await {
-                Ok(c) => code.set(Some(c)),
-                Err(e) => error.set(Some(err_text(i, &e))),
+                Ok(c) => { code.try_set(Some(c)); }
+                Err(e) => { error.try_set(Some(err_text(i, &e))); }
             }
-            busy.set(false);
+            busy.try_set(false);
         });
     };
     view! {

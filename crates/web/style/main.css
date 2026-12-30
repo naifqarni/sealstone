@@ -390,8 +390,10 @@ details summary:hover { color: var(--ink); }
 .toast-text span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .toast .ghost { color: inherit; opacity: 0.7; }
 .toast .ghost:hover { background: rgb(255 255 255 / 12%); opacity: 1; }
-.bar { block-size: 3px; border-radius: 2px; background: rgb(255 255 255 / 20%); overflow: hidden; }
-.bar > div { block-size: 100%; background: currentColor; transition: inline-size 160ms ease; }
+.bar { appearance: none; inline-size: 100%; block-size: 3px; border: 0; border-radius: 2px; background: rgb(255 255 255 / 20%); overflow: hidden; color: currentColor; }
+.bar::-webkit-progress-bar { background: rgb(255 255 255 / 20%); }
+.bar::-webkit-progress-value { background: currentColor; transition: inline-size 160ms ease; }
+.bar::-moz-progress-bar { background: currentColor; }
 
 .notfound { min-block-size: 100vh; display: grid; place-content: center; justify-items: center; gap: 1.5rem; text-align: center; padding: 2rem; }
 

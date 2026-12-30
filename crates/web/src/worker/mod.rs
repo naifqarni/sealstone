@@ -80,6 +80,8 @@ pub fn start() {
     });
     scope.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
     onmessage.forget();
+    // Messages the page sent before this point were lost; it waits for this.
+    post(&Event::Ready, None);
 }
 
 fn pump() {
@@ -126,7 +128,13 @@ fn map_err(e: core::ClientError) -> p::ClientError {
             "bad_username" => p::ClientError::BadUsername,
             "not_found" | "unknown_user" => p::ClientError::UnknownPerson,
             "forbidden" => p::ClientError::NotAllowed,
-            _ => p::ClientError::Refused { code, message },
+            // The server's own text is never shown: a lying server could
+            // put instructions in Sealstone's screens (SEAL-27). The page
+            // maps the code to its own words.
+            _ => {
+                let _ = message;
+                p::ClientError::Refused { code, message: String::new() }
+            }
         },
         C::Check(_) => p::ClientError::IntegrityFailure,
         C::KeyChanged { username } => p::ClientError::KeyChanged(username),

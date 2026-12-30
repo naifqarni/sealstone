@@ -236,9 +236,7 @@ pub fn ToastStack() -> impl IntoView {
                      else { view! { <I icon=Icon::Check/> }.into_any() }}
                     <div class="toast-text">
                         <span>{t.text.clone()}</span>
-                        {t.progress.map(|p| view! {
-                            <div class="bar"><div style=format!("inline-size:{:.0}%", p * 100.0)></div></div>
-                        })}
+                        {t.progress.map(|p| view! { <progress class="bar" max="1" value=p.to_string()></progress> })}
                     </div>
                     <button class="ghost icon-only small" aria-label=move || i.t(K::Close)
                         on:click=move |_| toasts.dismiss(t.id)><I icon=Icon::Close/></button>

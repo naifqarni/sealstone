@@ -207,7 +207,7 @@ fn upload_batch(app: AppState, i: I18n, toasts: Toasts, space: String, folder: O
             }
             done_bytes += share;
             if n > 1 {
-                toasts.list.update(|l| {
+                toasts.list.try_update(|l| {
                     if let Some(t) = l.iter_mut().find(|t| t.id == tid) {
                         t.text = title(K::Encrypting, k + 1);
                     }
@@ -591,13 +591,13 @@ fn NameForm(item: Option<Item>) -> impl IntoView {
                 None => app.client().create_folder(&ctx.space.get_untracked(), ctx.folder.get_untracked().as_deref(), &n).await.map(|_| ()),
                 Some(it) => app.client().rename(it, &n).await,
             };
-            busy.set(false);
+            busy.try_set(false);
             match r {
                 Ok(()) => {
                     app.changed();
-                    ctx.dialog.set(Dialog::None);
+                    ctx.dialog.try_set(Dialog::None);
                 }
-                Err(e) => error.set(Some(err_text(i, &e))),
+                Err(e) => { error.try_set(Some(err_text(i, &e))); }
             }
         });
     };
@@ -630,13 +630,13 @@ fn DeleteForm(item: Item) -> impl IntoView {
             match app.client().delete(&item).await {
                 Ok(()) => {
                     if ctx.open_file.get_untracked().is_some_and(|f| f.id == item.id) {
-                        ctx.open_file.set(None);
+                        ctx.open_file.try_set(None);
                     }
                     app.changed();
-                    ctx.dialog.set(Dialog::None);
+                    ctx.dialog.try_set(Dialog::None);
                 }
                 Err(e) => {
-                    busy.set(false);
+                    busy.try_set(false);
                     report(i, toasts, &e);
                 }
             }
@@ -690,10 +690,10 @@ fn MoveForm(item: Item) -> impl IntoView {
             match app.client().move_to(&item, at.get_untracked().as_deref()).await {
                 Ok(()) => {
                     app.changed();
-                    ctx.dialog.set(Dialog::None);
+                    ctx.dialog.try_set(Dialog::None);
                 }
                 Err(e) => {
-                    busy.set(false);
+                    busy.try_set(false);
                     report(i, toasts, &e);
                 }
             }

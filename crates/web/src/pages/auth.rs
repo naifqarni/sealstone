@@ -104,8 +104,8 @@ pub fn SignIn() -> impl IntoView {
                     navigate("/", Default::default());
                 }
                 Err(e) => {
-                    error.set(Some(friendly(i, &e)));
-                    busy.set(false);
+                    error.try_set(Some(friendly(i, &e)));
+                    busy.try_set(false);
                 }
             }
         });
@@ -150,12 +150,12 @@ pub fn Strength(password: RwSignal<String>, #[prop(into)] username: Signal<Strin
         leptos::task::spawn_local(async move {
             // Wait for a pause in typing; drop answers that are out of date.
             gloo_timers::future::TimeoutFuture::new(180).await;
-            if seq.get_untracked() != n {
+            if seq.try_get_untracked() != Some(n) {
                 return;
             }
             let r = app.client().password_strength(&pw, &user).await;
-            if seq.get_untracked() == n {
-                score.set(Some(r));
+            if seq.try_get_untracked() == Some(n) {
+                score.try_set(Some(r));
             }
         });
     });
@@ -231,11 +231,11 @@ pub fn SignUp() -> impl IntoView {
                     let msg = friendly(i, &e);
                     match e {
                         crate::client::ClientError::UsernameTaken | crate::client::ClientError::BadUsername => {
-                            user_err.set(Some(msg))
+                            user_err.try_set(Some(msg));
                         }
-                        _ => pass_err.set(Some(msg)),
+                        _ => { pass_err.try_set(Some(msg)); }
                     }
-                    busy.set(false);
+                    busy.try_set(false);
                 }
             }
         });
@@ -370,8 +370,8 @@ pub fn Recover() -> impl IntoView {
                     navigate("/recovery-code", Default::default());
                 }
                 Err(e) => {
-                    code_err.set(Some(friendly(i, &e)));
-                    busy.set(false);
+                    code_err.try_set(Some(friendly(i, &e)));
+                    busy.try_set(false);
                 }
             }
         });

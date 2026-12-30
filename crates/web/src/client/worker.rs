@@ -18,6 +18,9 @@ struct Pending {
 
 pub struct WorkerClient {
     worker: web_sys::Worker,
+    /// Messages held until the worker says it's ready.
+    ready: Rc<Cell<bool>>,
+    held: Rc<RefCell<Vec<(Object, Array)>>>,
     pending: Rc<RefCell<HashMap<u32, Pending>>>,
     next: Cell<u32>,
     _onmessage: Closure<dyn FnMut(web_sys::MessageEvent)>,
@@ -28,6 +31,9 @@ impl WorkerClient {
         let worker = web_sys::Worker::new(url)?;
         let pending: Rc<RefCell<HashMap<u32, Pending>>> = Rc::default();
         let p2 = pending.clone();
+        let ready = Rc::new(Cell::new(false));
+        let held: Rc<RefCell<Vec<(Object, Array)>>> = Rc::default();
+        let (r2, h2, w2) = (ready.clone(), held.clone(), worker.clone());
         let onmessage = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |e: web_sys::MessageEvent| {
             let data = e.data();
             let Some(bytes) = Reflect::get(&data, &"m".into()).ok().and_then(|m| m.dyn_into::<Uint8Array>().ok()) else {
@@ -35,6 +41,12 @@ impl WorkerClient {
             };
             let Some(ev) = decode::<Event>(&bytes.to_vec()) else { return };
             match ev {
+                Event::Ready => {
+                    r2.set(true);
+                    for (msg, transfer) in h2.borrow_mut().drain(..) {
+                        let _ = w2.post_message_with_transfer(&msg, &transfer);
+                    }
+                }
                 Event::Progress { id, done } => {
                     if let Some(f) = p2.borrow().get(&id).and_then(|p| p.progress.clone()) {
                         f(done);
@@ -49,7 +61,7 @@ impl WorkerClient {
             }
         });
         worker.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
-        Ok(Self { worker, pending, next: Cell::new(1), _onmessage: onmessage })
+        Ok(Self { worker, ready, held, pending, next: Cell::new(1), _onmessage: onmessage })
     }
 
     async fn send_with(&self, cmd: Cmd, file: Option<&web_sys::File>, progress: Option<Rc<dyn Fn(f64)>>) -> Answer {
@@ -64,7 +76,9 @@ impl WorkerClient {
             let _ = Reflect::set(&msg, &"f".into(), f);
         }
         let transfer = Array::of1(&bytes.buffer());
-        if self.worker.post_message_with_transfer(&msg, &transfer).is_err() {
+        if !self.ready.get() {
+            self.held.borrow_mut().push((msg, transfer));
+        } else if self.worker.post_message_with_transfer(&msg, &transfer).is_err() {
             self.pending.borrow_mut().remove(&id);
             return (Err(ClientError::Other("worker".into())), None);
         }

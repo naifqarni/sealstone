@@ -138,12 +138,12 @@ fn NewSpaceDialog(open: RwSignal<bool>) -> impl IntoView {
         leptos::task::spawn_local(async move {
             match app.client().create_space(&n).await {
                 Ok(s) => {
-                    open.set(false);
+                    open.try_set(false);
                     app.changed();
                     navigate(&format!("/s/{}", s.id), Default::default());
                 }
                 Err(e) => {
-                    busy.set(false);
+                    busy.try_set(false);
                     toasts.push(err_text(i, &e), true);
                 }
             }

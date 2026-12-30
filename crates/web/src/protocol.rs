@@ -133,8 +133,9 @@ pub enum ClientError {
     KeyChanged(String),
     #[error("your session has ended")]
     SignedOut,
-    /// Refused by the core's rules or the server, with a stable code and
-    /// an English message written for people.
+    /// Refused by the core's rules or the server, with a stable code. The
+    /// message is the core's own compiled-in English text, or empty when
+    /// the refusal came from the server (whose words are never shown).
     #[error("{message}")]
     Refused { code: String, message: String },
     #[error("{0}")]
@@ -199,6 +200,8 @@ pub enum Reply {
 /// Worker to page.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Event {
+    /// The worker has loaded and is listening.
+    Ready,
     Answer { id: u32, result: Result<Reply> },
     Progress { id: u32, done: f64 },
 }
