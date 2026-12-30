@@ -604,8 +604,9 @@ fn decoy_recovery(state: &AppState, username: &str) -> ApiResult<api::RecoveryCh
     let secrets =
         sealstone_core::identity::AccountSecrets::from_seeds(state.keys.prf("sealstone/v1/decoy-sign", &[u]), state.keys.prf("sealstone/v1/decoy-kem", &[u]));
     let created = u64::from_le_bytes(state.keys.prf("sealstone/v1/decoy-time", &[u])[..8].try_into().expect("8 bytes"));
-    let now = OffsetDateTime::now_utc().unix_timestamp().max(0) as u64;
-    let created_at = now.saturating_sub(created % (365 * 24 * 3600));
+    // Anchored to when this install's keys were made, never to the clock, so
+    // the decoy is as unchanging as a real record (SEAL-39).
+    let created_at = state.keys.created_at.saturating_sub(created % (365 * 24 * 3600));
     let sign_pk = sealstone_core::crypto::SigningKey::from_seed(state.keys.prf("sealstone/v1/decoy-sign", &[u])).public();
     let kem_pk = sealstone_core::crypto::KemSecret::from_seed(state.keys.prf("sealstone/v1/decoy-kem", &[u])).public().to_vec();
     let identity = sealstone_core::identity::PublicIdentity { username: username.to_string(), sign_pk, kem_pk, created_at };

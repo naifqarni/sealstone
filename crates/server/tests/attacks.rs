@@ -306,6 +306,8 @@ async fn recovery_does_not_reveal_accounts() {
     let real1: api::RecoveryChallenge = fixed::decode(&anon.post("/recovery/start", ask("sara")).await.unwrap()).unwrap();
     let real2: api::RecoveryChallenge = fixed::decode(&anon.post("/recovery/start", ask("sara")).await.unwrap()).unwrap();
     let fake1: api::RecoveryChallenge = fixed::decode(&anon.post("/recovery/start", ask("nobody")).await.unwrap()).unwrap();
+    // Across a second boundary: a decoy must not follow the clock (SEAL-39).
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     let fake2: api::RecoveryChallenge = fixed::decode(&anon.post("/recovery/start", ask("nobody")).await.unwrap()).unwrap();
     assert_eq!(real1.recovery_bundle.0, real2.recovery_bundle.0);
     assert_eq!(fake1.recovery_bundle.0, fake2.recovery_bundle.0, "decoys are stable");
