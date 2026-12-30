@@ -101,12 +101,14 @@ fn env(n: usize, quorum: usize) -> Env {
         fake.ws.lock().unwrap().insert(url, Arc::new(w));
         dirs.push(d);
     }
-    let policy = TrustPolicy {
-        origin: ORIGIN.into(),
-        log: logv,
-        witnesses: cfgs.iter().map(|c| c.verifier.clone()).collect(),
+    let policy = TrustPolicy::new(
+        ORIGIN,
+        logv,
+        cfgs.iter().map(|c| c.verifier.clone()).collect(),
         quorum,
-    };
+        3600,
+    )
+    .unwrap();
     Env {
         log,
         fake,
@@ -163,7 +165,10 @@ fn grows_and_meets_quorum() {
                 "{:?}",
                 rep.outcomes
             );
-            let v = e.policy.verify(rep.note.as_ref().unwrap()).unwrap();
+            let v = e
+                .policy
+                .verify(rep.note.as_ref().unwrap(), e.fake.now)
+                .unwrap();
             assert_eq!(v.checkpoint.size, n);
             assert_eq!(v.witnesses.len(), 3);
         }
