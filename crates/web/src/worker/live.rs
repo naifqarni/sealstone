@@ -1,0 +1,108 @@
+//! Live updates: the server's `/api/v1/events` WebSocket.
+//!
+//! Notices carry no content, only "space X now has N entries". A notice is
+//! never trusted: it only makes the page reload the list, and every reload
+//! fetches and checks the space's log as usual. So a lying or replayed
+//! notice can cost a fetch, nothing more.
+
+use super::{STATE, post};
+use crate::protocol::Event;
+use sealstone_core::api;
+use std::cell::{Cell, RefCell};
+use wasm_bindgen::JsCast;
+use wasm_bindgen::prelude::*;
+
+thread_local! {
+    static SOCKET: RefCell<Option<web_sys::WebSocket>> = const { RefCell::new(None) };
+    /// Bumped on every start and stop, so a stale reconnect does nothing.
+    static GENERATION: Cell<u32> = const { Cell::new(0) };
+    static FAILURES: Cell<u32> = const { Cell::new(0) };
+}
+
+fn url() -> Option<String> {
+    let scope: web_sys::WorkerGlobalScope = js_sys::global().unchecked_into();
+    let loc = scope.location();
+    let scheme = if loc.protocol() == "https:" { "wss" } else { "ws" };
+    Some(format!("{scheme}://{}/api/v1/events", loc.host()))
+}
+
+/// Opens the stream (closing any old one). Called once a session is open.
+pub fn start() {
+    stop();
+    let generation = GENERATION.with(|g| g.get());
+    connect(generation);
+}
+
+/// Closes the stream for good (sign-out, alarm).
+pub fn stop() {
+    GENERATION.with(|g| g.set(g.get().wrapping_add(1)));
+    FAILURES.with(|f| f.set(0));
+    if let Some(ws) = SOCKET.with(|s| s.borrow_mut().take()) {
+        ws.set_onmessage(None);
+        ws.set_onclose(None);
+        let _ = ws.close();
+    }
+}
+
+fn connect(generation: u32) {
+    if GENERATION.with(|g| g.get()) != generation {
+        return;
+    }
+    let Some(u) = url() else { return };
+    let Ok(ws) = web_sys::WebSocket::new(&u) else { return retry(generation) };
+    ws.set_binary_type(web_sys::BinaryType::Arraybuffer);
+    let onmessage = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |e: web_sys::MessageEvent| {
+        FAILURES.with(|f| f.set(0));
+        let Ok(buf) = e.data().dyn_into::<js_sys::ArrayBuffer>() else { return };
+        let bytes = js_sys::Uint8Array::new(&buf).to_vec();
+        if bytes.len() > 1024 {
+            return;
+        }
+        let Ok(ev) = sealstone_core::fixed::decode::<api::Event>(&bytes) else { return };
+        match ev {
+            api::Event::SpaceChanged { space, next_seq } => {
+                // Skip notices for entries this device already has (often its own).
+                let known = STATE.with(|st| st.borrow().session.as_ref().and_then(|s| s.space(&space).map(|v| v.next_seq)));
+                if known.is_some_and(|n| n >= next_seq) {
+                    return;
+                }
+                post(&Event::Changed { space: Some(hex::encode(space)) }, None);
+            }
+            api::Event::SpacesChanged => post(&Event::Changed { space: None }, None),
+            api::Event::Checkpoint { .. } => {}
+        }
+    });
+    let onclose = Closure::<dyn FnMut(web_sys::CloseEvent)>::new(move |_| {
+        SOCKET.with(|s| s.borrow_mut().take());
+        retry(generation);
+    });
+    ws.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
+    ws.set_onclose(Some(onclose.as_ref().unchecked_ref()));
+    // The socket keeps these until it's dropped; they're small and few.
+    onmessage.forget();
+    onclose.forget();
+    SOCKET.with(|s| *s.borrow_mut() = Some(ws));
+}
+
+/// Reconnects with backoff: 2 s, 4 s, ... up to 60 s, plus jitter.
+fn retry(generation: u32) {
+    if GENERATION.with(|g| g.get()) != generation {
+        return;
+    }
+    let n = FAILURES.with(|f| {
+        let n = f.get().saturating_add(1);
+        f.set(n);
+        n
+    });
+    let base = (2u32.saturating_pow(n.min(6))).min(60) * 1000;
+    let jitter = (js_sys::Math::random() * 1000.0) as u32;
+    wasm_bindgen_futures::spawn_local(async move {
+        gloo_timers::future::TimeoutFuture::new(base + jitter).await;
+        // Something may have changed while the stream was down.
+        if GENERATION.with(|g| g.get()) == generation {
+            post(&Event::Changed { space: None }, None);
+        }
+        connect(generation);
+    });
+}
+
