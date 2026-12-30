@@ -27,7 +27,7 @@ use crate::body::Pc;
 use crate::config::limits;
 use crate::error::{ApiError, ApiResult};
 use crate::limits::{ClientIp, check};
-use crate::session::Session;
+use crate::session::{Device, Session};
 use crate::state::AppState;
 
 fn unix(t: OffsetDateTime) -> u64 {
@@ -124,12 +124,11 @@ pub async fn pending(State(state): State<AppState>, s: Session) -> ApiResult<Pc<
 /// requesting session to it. Answered once the witnesses confirm it.
 pub async fn approve(
     State(state): State<AppState>,
-    s: Session,
+    Device(s): Device,
     ip: ClientIp,
     Path(id): Path<String>,
     Pc(req): Pc<api::DeviceApproval>,
 ) -> ApiResult<Pc<api::IdentityUpdated>> {
-    need_device(&s)?;
     let id: [u8; 16] = parse_hex(&id)?;
     check_bundle(&req.bundle)?;
     let mut tx = state.db.begin().await?;
@@ -149,7 +148,8 @@ pub async fn approve(
     let (p, n) = (&prev.identity, &req.record.identity);
     let mut want = p.devices.clone();
     want.push(identity::DeviceKey { device_id, kem_pk });
-    if n.devices != want || n.sign_pk != p.sign_pk || n.kem_pk != p.kem_pk {
+    if n.devices != want || n.sign_pk != p.sign_pk || n.kem_pk != p.kem_pk || n.recovery_sign_pk != p.recovery_sign_pk || n.recovery_kem_pk != p.recovery_kem_pk
+    {
         return Err(ApiError::BadRequest("the new version must add exactly the requested device"));
     }
     let mut log = state.log.lock(&mut tx).await?;
