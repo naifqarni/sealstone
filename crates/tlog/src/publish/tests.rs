@@ -175,7 +175,7 @@ fn lost_witness_state_recovers_via_409() {
 #[test]
 fn rolled_back_log_raises_alarm() {
     rt().block_on(async {
-        let e = env(2, 1);
+        let e = env(2, 2);
         let p = publisher(&e);
         let mut nodes = MemStore::new();
         let (n, r) = append(&mut nodes, 0, &leaves(0, 20)).await.unwrap();
