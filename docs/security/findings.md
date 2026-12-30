@@ -42,6 +42,8 @@ Review 2: core at `b31d840` (space logs, content, accounts, API types, Verus bui
 | SEAL-27 | Low | web | open | Server-supplied error text is shown verbatim inside the trusted UI |
 | SEAL-28 | Low | web | open | A release build without `SEALSTONE_TRUST` silently bakes in the dev trust file (fails closed at run time, should fail the build) |
 | SEAL-29 | High | core + witness | fixed (core `1785ad7`; needs the auditing witness and `audit_quorum >= 1` in production builds) | Nothing checks that the map matches the log: no witness audits, and `check_own_identity` is never called, so a server can publish a lying map with a second identity |
+| SEAL-30 | Medium | server (+ core design) | open | `/log/leaf` and `/log/leaves` are public, so anyone can download every username and public key (undoes SEAL-24) |
+| SEAL-31 | Low | server | open | A password-only session can list device names and fill the pending device-request slots |
 | SEAL-15 | Medium | web | fixed (`ed0f2ba`) | `AddMember.log_index` is not checked by the core; the app must check the identity's inclusion (and, with SEAL-01, that it is the only one) |
 
 ---
@@ -490,3 +492,32 @@ Still needed before "ready": the witness's auditing mode (witness thread),
 and production builds that refuse `audit_quorum = 0` (web thread's build
 config). `TrustPolicy::new` defaults to no auditors, so this is easy to get
 wrong; I'd rather the core refuse a policy with no auditors outside tests.
+
+## Server review, second pass (branch `claude/project-thread-z0pnj8` at `92c9c46`)
+
+Read: devices.rs, logmap.rs, log.rs, spaces.rs (`confirmed`), session.rs
+(`Device`), events.rs, tlog.rs, checkpoints.rs. Server tests pass on
+Postgres 16. SEAL-21..24 fixes re-checked in the code.
+
+Holds: device requests are per session, collected once, registered only
+with the account-key proof and in one transaction; removing a device
+cascades to its sessions. `LogMap` replays and re-checks the stored log,
+applies leaves to a copy and swaps it in only on commit, and every batch
+ends on a MapRoot. Proofs and leaves are limited to the newest *served*
+(witnessed) size. Appends answer only once a served checkpoint covers them.
+Event streams need a device session, check Origin, filter by membership and
+end with the session.
+
+### SEAL-30 (Medium): the user directory is public
+`GET /log/leaf` and `/log/leaves` need no session. Identity leaves carry
+usernames and public keys in clear, so anyone can list every account,
+which defeats SEAL-24's decoy recovery answers. Require a session or an
+auditor credential (per-witness token) for both. Longer term: VRF-derived
+map keys and committed (not clear) usernames in identity leaves, as CONIKS
+and Google Key Transparency do.
+
+### SEAL-31 (Low): password-only sessions
+A session that has the password but no approved device can `GET /devices`
+(device names) and can fill the five pending request slots from five
+sessions, blocking the owner's new browser for ten minutes. Require a
+device for the list; let a new request evict the oldest pending one.
