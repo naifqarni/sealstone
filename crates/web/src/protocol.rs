@@ -166,6 +166,8 @@ pub struct Device {
     pub added: u64,
     pub last_seen: u64,
     pub this_one: bool,
+    /// Added by another of your devices since this browser signed in.
+    pub new_here: bool,
 }
 
 /// A new browser asking for this account's keys.
@@ -234,6 +236,15 @@ pub enum Cmd {
     /// Contacts whose keys changed since you last looked.
     KeyChanges,
     ClearKeyChanges,
+    /// Members who used their recovery code, held out of your spaces until
+    /// you check their new safety number.
+    Held,
+    LetBackIn {
+        space: Id,
+        old: Id,
+    },
+    /// Counts for the banner: key changes, held members, new devices.
+    Notices,
     DeviceRequests,
     /// Approves the request whose code matches what the person typed.
     ApproveDevice {
@@ -353,6 +364,27 @@ pub struct KeyChange {
     pub by_recovery: bool,
 }
 
+/// A member who used their recovery code: they stay in the space with their
+/// old keys, and can't read anything new until an owner lets them back in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Held {
+    pub space: Id,
+    pub space_name: String,
+    pub username: String,
+    pub old: Id,
+    pub new_safety_number: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Notices {
+    pub key_changes: usize,
+    pub held: usize,
+    pub new_devices: usize,
+    /// The first person in each list, for a one-person banner.
+    pub first_changed: Option<String>,
+    pub first_held: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Reply {
     Done,
@@ -370,6 +402,8 @@ pub enum Reply {
     DeviceRequests(Vec<DeviceRequest>),
     CodeToConfirm(String, u8),
     KeyChanges(Vec<KeyChange>),
+    Held(Vec<Held>),
+    Notices(Notices),
     Sessions(Vec<Session>),
     Person(Person),
     Strength {

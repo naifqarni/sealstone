@@ -252,8 +252,8 @@ impl DriveClient for FakeClient {
     async fn devices(&self) -> Result<Vec<Device>> {
         self.wait().await;
         Ok(vec![
-            Device { id: "d1".into(), name: "Chrome · Linux".into(), added: now() - 3600, last_seen: now(), this_one: true },
-            Device { id: "d2".into(), name: "Safari · iPhone".into(), added: now() - 86_400 * 9, last_seen: now() - 86_400, this_one: false },
+            Device { id: "d1".into(), name: "Chrome · Linux".into(), added: now() - 3600, last_seen: now(), this_one: true, new_here: false },
+            Device { id: "d2".into(), name: "Safari · iPhone".into(), added: now() - 86_400 * 9, last_seen: now() - 86_400, this_one: false, new_here: false },
         ])
     }
 
@@ -272,6 +272,18 @@ impl DriveClient for FakeClient {
     }
 
     async fn clear_key_changes(&self) {}
+
+    async fn held(&self) -> Result<Vec<Held>> {
+        Ok(vec![])
+    }
+
+    async fn let_back_in(&self, _space: &str, _old: &str) -> Result<()> {
+        Ok(())
+    }
+
+    async fn notices(&self) -> Result<Notices> {
+        Ok(Notices::default())
+    }
 
     async fn device_requests(&self) -> Result<Vec<DeviceRequest>> {
         self.wait().await;

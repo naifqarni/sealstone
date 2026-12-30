@@ -24,6 +24,7 @@ pub fn Settings() -> impl IntoView {
                         <p class="muted">{tr(K::YourSafetyHelp)}</p>
                         {acct.map(|a| view! { <SafetyDigits number=a.safety_number/> })}
                     </section>
+                    <HeldCard/>
                     <KeyChanges/>
                     <Devices/>
                     <Sessions/>
@@ -104,7 +105,7 @@ fn Devices() -> impl IntoView {
         });
     };
     view! {
-        <section class="card">
+        <section class="card" id="devices">
             <h2>{tr(K::Devices)}</h2>
             <p class="muted">{tr(K::DevicesHelp)}</p>
             <Suspense fallback=|| view! { <Spinner/> }>
@@ -118,7 +119,8 @@ fn Devices() -> impl IntoView {
                                     <li>
                                         <span class="row-icon"><I icon=Icon::Key/></span>
                                         <div>
-                                            <p class="strong">{d.name.clone()}{d.this_one.then(|| view! { <span class="tag">{tr(K::ThisBrowser)}</span> })}</p>
+                                            <p class="strong">{d.name.clone()}{d.this_one.then(|| view! { <span class="tag">{tr(K::ThisBrowser)}</span> })}{d.new_here.then(|| view! { <span class="tag warn">{tr(K::NewTag)}</span> })}</p>
+                                            {d.new_here.then(|| view! { <p class="small warn-text">{tr(K::NewDeviceNote)}</p> })}
                                             <p class="muted small">{move || format!("{} · {}", i.f(K::Added, &[&when(i.lang.get(), d.added)]), i.f(K::LastActive, &[&when(i.lang.get(), d.last_seen)]))}</p>
                                         </div>
                                         {(!d.this_one).then(|| view! {
@@ -418,7 +420,7 @@ fn KeyChanges() -> impl IntoView {
         let app = app.clone();
         leptos::task::spawn_local(async move {
             app.client().clear_key_changes().await;
-            app.key_changes.try_set(0);
+            app.notices.try_update(|n| n.key_changes = 0);
             list.refetch();
         });
     };
@@ -440,6 +442,67 @@ fn KeyChanges() -> impl IntoView {
                     }).collect_view()}
                 </ul>
                 <button class="secondary" on:click=clear.clone()><I icon=Icon::Check/>{tr(K::MarkChecked)}</button>
+            </section>
+        })}
+    }
+}
+
+/// Members who used their recovery code: held out of your spaces until you
+/// compare their new safety number with them (SEAL-42).
+#[component]
+fn HeldCard() -> impl IntoView {
+    let app = use_app();
+    let i = use_i18n();
+    let toasts = expect_context::<Toasts>();
+    let busy = RwSignal::new(None::<String>);
+    let list = {
+        let app = app.clone();
+        let changes = app.changes;
+        LocalResource::new(move || {
+            let app = app.clone();
+            changes.track();
+            async move { app.client().held().await.unwrap_or_default() }
+        })
+    };
+    let let_in = move |h: crate::client::Held| {
+        let app = app.clone();
+        busy.set(Some(h.old.clone() + &h.space));
+        leptos::task::spawn_local(async move {
+            match app.client().let_back_in(&h.space, &h.old).await {
+                Ok(()) => {
+                    toasts.push(i.f(K::LetBackInDone, &[&h.username, &h.space_name]), false);
+                }
+                Err(e) => {
+                    toasts.push(err_text(i, &e), true);
+                }
+            }
+            busy.try_set(None);
+            app.changed();
+        });
+    };
+    view! {
+        {move || list.get().filter(|v| !v.is_empty()).map(|v| view! {
+            <section class="card notice-card" id="held">
+                <h2><I icon=Icon::Alert/>{tr(K::HeldTitle)}</h2>
+                <p class="muted">{tr(K::HeldHelp)}</p>
+                <ul class="key-changes">
+                    {v.into_iter().map(|h| {
+                        let key = h.old.clone() + &h.space;
+                        let hh = h.clone();
+                        let let_in = let_in.clone();
+                        view! {
+                            <li>
+                                <p class="strong">{i.f(K::HeldWho, &[&h.username, &h.space_name])}</p>
+                                <div class="safety-pair">
+                                    <div><p class="muted small">{tr(K::TheirNumber)}</p><SafetyDigits number=h.new_safety_number.clone()/></div>
+                                </div>
+                                <button class="secondary" disabled=move || busy.get().as_deref() == Some(key.as_str()) on:click=move |_| let_in(hh.clone())>
+                                    <I icon=Icon::Check/>{tr(K::LetBackIn)}
+                                </button>
+                            </li>
+                        }
+                    }).collect_view()}
+                </ul>
             </section>
         })}
     }

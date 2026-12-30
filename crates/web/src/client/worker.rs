@@ -153,6 +153,15 @@ impl DriveClient for WorkerClient {
     async fn key_changes(&self) -> Result<Vec<KeyChange>> {
         expect!(self.send(Cmd::KeyChanges).await, Reply::KeyChanges(v) => v)
     }
+    async fn held(&self) -> Result<Vec<Held>> {
+        expect!(self.send(Cmd::Held).await, Reply::Held(v) => v)
+    }
+    async fn let_back_in(&self, space: &str, old: &str) -> Result<()> {
+        expect!(self.send(Cmd::LetBackIn { space: space.into(), old: old.into() }).await, Reply::Done => ())
+    }
+    async fn notices(&self) -> Result<Notices> {
+        expect!(self.send(Cmd::Notices).await, Reply::Notices(n) => n)
+    }
     async fn clear_key_changes(&self) {
         let _ = self.send(Cmd::ClearKeyChanges).await;
     }

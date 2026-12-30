@@ -73,11 +73,13 @@ pub(crate) struct State {
     /// The server said the log grew: fetch a new checkpoint before the next
     /// command instead of reusing the cached one.
     pub(crate) stale_log: bool,
+    /// The password key last saved for reloads.
+    reload_key: Option<[u8; 32]>,
 }
 
 thread_local! {
     pub(crate) static STATE: RefCell<State> =
-        const { RefCell::new(State { session: None, pending: None, shown_code: None, broken: BTreeMap::new(), stale_log: false }) };
+        const { RefCell::new(State { session: None, pending: None, shown_code: None, broken: BTreeMap::new(), stale_log: false, reload_key: None }) };
 }
 
 /// One command at a time: the core's session is not shared across awaits.
@@ -291,8 +293,25 @@ async fn with_session<R>(f: impl AsyncFnOnce(&mut Session) -> Result<R, p::Clien
     }
     // Remember what this device has now seen, so it can't be rolled back.
     let _ = store::put(&format!("trust/{}", s.username()), &s.export_trust().encode()).await;
+    // New account keys come with a new password key, which reopens the
+    // keys after a page reload: keep the saved one in step.
+    if STATE.with(|st| st.borrow().reload_key != Some(s.reload_key())) {
+        save_reload(&s).await;
+    }
     put(s);
     r
+}
+
+/// Saves what reopens the account after a page reload (with the session
+/// cookie and this device's sealed keys).
+async fn save_reload(s: &Session) {
+    let key = s.reload_key();
+    let mut rec = s.username().as_bytes().to_vec();
+    rec.push(0);
+    rec.extend_from_slice(&key);
+    let _ = store::put("reload", &rec).await;
+    rec.iter_mut().for_each(|b| *b = 0);
+    STATE.with(|st| st.borrow_mut().reload_key = Some(key));
 }
 
 /// NFC, as the core requires for every name.
@@ -344,11 +363,7 @@ async fn opened(mut s: Session, fresh_device: bool) -> Result<p::Account, p::Cli
         Err(e) => return Err(map_err(e)),
     }
     let _ = store::put(&format!("trust/{user}"), &s.export_trust().encode()).await;
-    let mut rec = user.as_bytes().to_vec();
-    rec.push(0);
-    rec.extend_from_slice(&s.reload_key());
-    let _ = store::put("reload", &rec).await;
-    rec.iter_mut().for_each(|b| *b = 0);
+    save_reload(&s).await;
     let a = account(&s);
     put(s);
     live::start();
@@ -507,6 +522,7 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
             STATE.with(|st| {
                 let mut st = st.borrow_mut();
                 st.broken.clear();
+                st.reload_key = None;
                 st.shown_code = None;
             });
             Ok(Reply::Done)
@@ -514,10 +530,18 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
         Cmd::Devices => {
             with_session(async |s| {
                 let l = s.devices(t).await.map_err(map_err)?;
+                let fresh = s.new_devices().to_vec();
                 Ok(Reply::Devices(
                     l.devices
                         .into_iter()
-                        .map(|d| p::Device { id: hex::encode(d.device_id), name: d.name, added: d.created_at, last_seen: d.last_seen, this_one: d.current })
+                        .map(|d| p::Device {
+                            id: hex::encode(d.device_id),
+                            name: d.name,
+                            added: d.created_at,
+                            last_seen: d.last_seen,
+                            this_one: d.current,
+                            new_here: fresh.contains(&d.device_id),
+                        })
                         .collect(),
                 ))
             })
@@ -554,6 +578,42 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
                         })
                         .collect(),
                 ))
+            })
+            .await
+        }
+        Cmd::Held => {
+            with_session(async |s| {
+                Ok(Reply::Held(
+                    s.held_replacements()
+                        .iter()
+                        .map(|h| p::Held {
+                            space: hex::encode(h.space),
+                            space_name: s.space(&h.space).map(|v| v.name.clone()).unwrap_or_default(),
+                            username: h.username.clone(),
+                            old: hex::encode(h.old_sign_pk),
+                            new_safety_number: h.new_safety_number.clone(),
+                        })
+                        .collect(),
+                ))
+            })
+            .await
+        }
+        Cmd::LetBackIn { space, old } => {
+            with_session(async |s| {
+                s.let_back_in(t, &id32(&space)?, &id32(&old)?).await.map_err(map_err)?;
+                Ok(Reply::Done)
+            })
+            .await
+        }
+        Cmd::Notices => {
+            with_session(async |s| {
+                Ok(Reply::Notices(p::Notices {
+                    key_changes: s.key_changes().len(),
+                    held: s.held_replacements().len(),
+                    new_devices: s.new_devices().len(),
+                    first_changed: s.key_changes().first().map(|k| k.username.clone()),
+                    first_held: s.held_replacements().first().map(|h| h.username.clone()),
+                }))
             })
             .await
         }
