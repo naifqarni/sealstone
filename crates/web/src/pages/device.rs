@@ -133,7 +133,7 @@ pub fn NewDevice() -> impl IntoView {
                                         <li>{tr(K::ApproveStep2)}</li>
                                         <li>{tr(K::ApproveStep3)}</li>
                                     </ol>
-                                    <div class="bigcode" dir="ltr" translate="no">{c.clone()}</div>
+                                    <div class="bigcode" dir="ltr" translate="no">{c.split('-').map(|g| view! { <span>{g.to_string()}</span> }).collect_view()}</div>
                                     <p class="muted small waiting"><Spinner/>{move || i.f(K::WaitingUntil, &[&when(i.lang.get(), expires)])}</p>
                                 </div>
                             </div>

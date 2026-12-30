@@ -230,7 +230,7 @@ strings! {
     ApproveStep1 => "On a device where you're signed in, open Settings.", "على جهاز سجّلت الدخول فيه، افتح الإعدادات.";
     ApproveStep2 => "Under Devices, choose Approve a new device.", "ضمن الأجهزة، اختر «اعتماد جهاز جديد».";
     ApproveStep3 => "Scan this code, or type the letters below.", "امسح هذا الرمز، أو اكتب الأحرف أدناه.";
-    WaitingUntil => "Waiting for approval. The code works until {}.", "بانتظار الاعتماد. يعمل الرمز حتى {}.";
+    WaitingUntil => "Waiting for approval. The code expires {}.", "بانتظار الاعتماد. تنتهي صلاحية الرمز {}.";
     AskAgain => "Ask again", "اطلب مجددًا";
     NoOtherDevice => "No other device? Use your recovery code", "لا يوجد جهاز آخر؟ استخدم رمز الاسترداد";
     ApproveTitle => "Approve a new device", "اعتماد جهاز جديد";

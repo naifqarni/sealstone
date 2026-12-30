@@ -60,7 +60,8 @@ fn digits(seed: &str) -> String {
         out.push_str(&format!("{:05}", h % 100000));
     }
     out.truncate(60);
-    out
+    // Same shape as the core's: 12 groups of 5, space separated.
+    out.as_bytes().chunks(5).map(|c| String::from_utf8_lossy(c).into_owned()).collect::<Vec<_>>().join(" ")
 }
 
 fn recovery_code(n: u64) -> String {

@@ -149,11 +149,8 @@ pub fn CodeBox(code: String, #[prop(optional)] highlight: usize) -> impl IntoVie
 /// A 60-digit safety number in twelve groups of five.
 #[component]
 pub fn SafetyDigits(number: String) -> impl IntoView {
-    let groups: Vec<String> = number
-        .as_bytes()
-        .chunks(5)
-        .map(|c| String::from_utf8_lossy(c).into_owned())
-        .collect();
+    // The core gives 12 groups of 5 digits separated by spaces.
+    let groups: Vec<String> = number.split_whitespace().map(str::to_string).collect();
     view! {
         <div class="safety" dir="ltr" translate="no">
             {groups.into_iter().map(|g| view! { <span>{g}</span> }).collect_view()}
