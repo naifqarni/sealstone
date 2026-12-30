@@ -144,6 +144,13 @@ jobs:
           cd source
           cargo install cargo-make --locked
           cargo make build
+      - name: Install the Rust toolchain Verus is pinned to
+        # Also needed on a cache hit: the cache holds Verus, not rustup's toolchains.
+        run: |
+          set -euo pipefail
+          tc=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' ~/verus/rust-toolchain.toml)
+          test -n "$tc"
+          rustup toolchain install "$tc" --profile minimal -c rustc-dev -c llvm-tools -c rust-src
       - name: Verify
         run: |
           export VERUS_Z3_PATH=~/verus/source/z3
