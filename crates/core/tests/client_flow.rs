@@ -787,6 +787,8 @@ fn full_flow_two_people() {
         sara.remove_member(&sara_dev, &fin, "ali").await.unwrap();
         let after = sara.upload(&sara_dev, &fin, None, "after.txt", "text/plain", 1, b"secret").await.unwrap();
         assert!(ali.sync_space(&ali_dev, &fin).await.is_err() || !ali.space(&fin).unwrap().nodes.contains_key(&after));
+        sara.sync_all(&sara_dev).await.expect("owner sync after removing a member");
+        assert!(sara.held_replacements().is_empty());
     });
 }
 

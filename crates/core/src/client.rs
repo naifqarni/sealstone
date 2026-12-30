@@ -813,6 +813,9 @@ impl Session {
             }
             leaves.push((l.log_index, LogLeaf::Identity(l.record.clone()).leaf_hash()));
         }
+        if h.records.is_empty() && cur.identity.version == from {
+            return Ok(Vec::new());
+        }
         if h.records.last().map(|l| (&l.record, l.log_index)) != Some((&cur, cur_idx)) {
             return Err(Error::Proof("the version history does not end at the current keys").into());
         }
@@ -1330,10 +1333,14 @@ impl Session {
         }
         for (id, p, role, removed_at) in todo {
             self.suspend_checked.insert((id, p.sign_pk));
+            // One member's history failing must not stop the sync; try
+            // again next time.
             let chain = match self.identity_chain(t, &p.username, p.version).await {
                 Ok(c) => c,
-                Err(ClientError::NotFound) => continue,
-                Err(e) => return Err(e),
+                Err(_) => {
+                    self.suspend_checked.remove(&(id, p.sign_pk));
+                    continue;
+                }
             };
             let recovered_before = chain.iter().any(|(r, i)| matches!(r.authority, Authority::Recovery(_)) && *i < removed_at);
             if let (true, Some((last, _))) = (recovered_before, chain.last()) {
