@@ -21,23 +21,10 @@ fn ids(max: usize) -> impl Strategy<Value = Vec<u64>> {
 fn action() -> impl Strategy<Value = Action> {
     prop_oneof![
         Just(Action::Create),
-        (1..=IDS, role(), ids(3)).prop_map(|(member, role, recipients)| Action::AddMember {
-            member,
-            role,
-            recipients
-        }),
+        (1..=IDS, role(), ids(3)).prop_map(|(member, role, recipients)| Action::AddMember { member, role, recipients }),
         (1..=IDS, role()).prop_map(|(member, role)| Action::SetRole { member, role }),
-        (1..=IDS, 0u64..4, ids(7)).prop_map(|(member, new_epoch, recipients)| {
-            Action::RemoveMember {
-                member,
-                new_epoch,
-                recipients,
-            }
-        }),
-        (0u64..4, ids(7)).prop_map(|(new_epoch, recipients)| Action::Rekey {
-            new_epoch,
-            recipients
-        }),
+        (1..=IDS, 0u64..4, ids(7)).prop_map(|(member, new_epoch, recipients)| { Action::RemoveMember { member, new_epoch, recipients } }),
+        (0u64..4, ids(7)).prop_map(|(new_epoch, recipients)| Action::Rekey { new_epoch, recipients }),
         (0u64..4).prop_map(|epoch| Action::Content { epoch }),
         (0u64..4).prop_map(|epoch| Action::Settings { epoch }),
     ]
@@ -52,45 +39,21 @@ fn role_of(s: &SpaceState, id: u64) -> Option<Role> {
 fn plausible(s: &SpaceState, author: u64, mut a: Action, fix: u8) -> Step {
     if fix & 1 == 1 {
         match &mut a {
-            Action::RemoveMember {
-                member,
-                new_epoch,
-                recipients,
-            } => {
+            Action::RemoveMember { member, new_epoch, recipients } => {
                 *new_epoch = s.epoch + 1;
-                *recipients = s
-                    .members
-                    .iter()
-                    .map(|m| m.id)
-                    .filter(|id| id != member)
-                    .collect();
+                *recipients = s.members.iter().map(|m| m.id).filter(|id| id != member).collect();
             }
-            Action::Rekey {
-                new_epoch,
-                recipients,
-            } => {
+            Action::Rekey { new_epoch, recipients } => {
                 *new_epoch = s.epoch + 1;
                 *recipients = s.members.iter().map(|m| m.id).collect();
             }
-            Action::AddMember {
-                member, recipients, ..
-            } => *recipients = vec![*member],
+            Action::AddMember { member, recipients, .. } => *recipients = vec![*member],
             Action::Content { epoch } | Action::Settings { epoch } => *epoch = s.epoch,
             _ => {}
         }
     }
-    let seq = if fix & 2 == 2 {
-        s.next_seq
-    } else {
-        s.next_seq
-            .wrapping_add(u64::from(fix >> 2) % 3)
-            .wrapping_sub(1)
-    };
-    Step {
-        seq,
-        author,
-        action: a,
-    }
+    let seq = if fix & 2 == 2 { s.next_seq } else { s.next_seq.wrapping_add(u64::from(fix >> 2) % 3).wrapping_sub(1) };
+    Step { seq, author, action: a }
 }
 
 proptest! {
@@ -181,59 +144,14 @@ proptest! {
 /// rejected entry stops the space.
 #[test]
 fn rejected_entry_is_skipped_and_later_entries_apply() {
-    let s0 = genesis(&Step {
-        seq: 0,
-        author: 1,
-        action: Action::Create,
-    })
-    .unwrap();
-    let s1 = apply(
-        &s0,
-        &Step {
-            seq: 1,
-            author: 1,
-            action: Action::AddMember {
-                member: 2,
-                role: Role::Viewer,
-                recipients: vec![2],
-            },
-        },
-    )
-    .unwrap();
+    let s0 = genesis(&Step { seq: 0, author: 1, action: Action::Create }).unwrap();
+    let s1 = apply(&s0, &Step { seq: 1, author: 1, action: Action::AddMember { member: 2, role: Role::Viewer, recipients: vec![2] } }).unwrap();
     // seq 2: the viewer writes content. Rejected.
-    assert_eq!(
-        apply(
-            &s1,
-            &Step {
-                seq: 2,
-                author: 2,
-                action: Action::Content { epoch: 0 }
-            }
-        ),
-        Err(Reject::NotWriter)
-    );
-    let (s2, why) = sealstone_policy::apply_or_skip(
-        &s1,
-        &Step {
-            seq: 2,
-            author: 2,
-            action: Action::Content { epoch: 0 },
-        },
-    )
-    .unwrap();
+    assert_eq!(apply(&s1, &Step { seq: 2, author: 2, action: Action::Content { epoch: 0 } }), Err(Reject::NotWriter));
+    let (s2, why) = sealstone_policy::apply_or_skip(&s1, &Step { seq: 2, author: 2, action: Action::Content { epoch: 0 } }).unwrap();
     assert_eq!(why, Some(Reject::NotWriter));
     assert_eq!((&s2.members, s2.epoch), (&s1.members, s1.epoch));
     // seq 3: the owner writes content. Under "skip" semantics this applies.
-    let r = apply(
-        &s2,
-        &Step {
-            seq: 3,
-            author: 1,
-            action: Action::Content { epoch: 0 },
-        },
-    );
-    assert!(
-        r.is_ok(),
-        "owner's entry after a skipped one was rejected: {r:?}"
-    );
+    let r = apply(&s2, &Step { seq: 3, author: 1, action: Action::Content { epoch: 0 } });
+    assert!(r.is_ok(), "owner's entry after a skipped one was rejected: {r:?}");
 }

@@ -5,7 +5,7 @@
 
 mod evil;
 
-use evil::{device, login, new_server, now, run, signup};
+use evil::{device, login, new_server, new_server_audited, now, run, signup};
 use sealstone_core::api::LogLeaf;
 use sealstone_core::client::{ClientError, TrustState};
 use sealstone_core::identity::Account;
@@ -25,10 +25,7 @@ macro_rules! two_people {
         #[allow(unused_mut)]
         let (mut $ali, _) = signup(&$ad, &$cfg, "ali").await;
         let $fin = $sara.create_space(&$sd, "Finance").await.unwrap();
-        $sara
-            .upload(&$sd, &$fin, None, "a.txt", "text/plain", 1, b"first")
-            .await
-            .unwrap();
+        $sara.upload(&$sd, &$fin, None, "a.txt", "text/plain", 1, b"first").await.unwrap();
         $sara.share(&$sd, &$fin, "ali", Role::Editor).await.unwrap();
         $ali.sync_all(&$ad).await.unwrap();
     };
@@ -42,19 +39,11 @@ macro_rules! two_people {
 fn reordered_entries_are_refused() {
     run(async {
         two_people!(srv, cfg, sara, sd, _ali, _ad, fin, sdev);
-        sara.upload(&sd, &fin, None, "b.txt", "text/plain", 1, b"b")
-            .await
-            .unwrap();
+        sara.upload(&sd, &fin, None, "b.txt", "text/plain", 1, b"b").await.unwrap();
         let d = device(&srv);
         let mut fresh = login(&d, &cfg, "sara", &sdev).await.unwrap();
-        srv.borrow_mut()
-            .evil
-            .reorder_for
-            .insert("sara".into(), vec![0, 2, 1, 3]);
-        assert!(
-            fresh.sync_space(&d, &fin).await.is_err(),
-            "reordered history accepted"
-        );
+        srv.borrow_mut().evil.reorder_for.insert("sara".into(), vec![0, 2, 1, 3]);
+        assert!(fresh.sync_space(&d, &fin).await.is_err(), "reordered history accepted");
     });
 }
 
@@ -65,10 +54,7 @@ fn duplicated_entry_is_refused() {
         let d = device(&srv);
         let mut fresh = login(&d, &cfg, "sara", &sdev).await.unwrap();
         srv.borrow_mut().evil.duplicate_entry = Some(1);
-        assert!(
-            fresh.sync_space(&d, &fin).await.is_err(),
-            "replayed entry accepted"
-        );
+        assert!(fresh.sync_space(&d, &fin).await.is_err(), "replayed entry accepted");
     });
 }
 
@@ -79,10 +65,7 @@ fn dropped_entry_is_refused() {
         let d = device(&srv);
         let mut fresh = login(&d, &cfg, "sara", &sdev).await.unwrap();
         srv.borrow_mut().evil.drop_entry = Some(1);
-        assert!(
-            fresh.sync_space(&d, &fin).await.is_err(),
-            "hole in history accepted"
-        );
+        assert!(fresh.sync_space(&d, &fin).await.is_err(), "hole in history accepted");
     });
 }
 
@@ -94,10 +77,7 @@ fn lying_about_log_indices_is_refused() {
         let mut fresh = login(&d, &cfg, "sara", &sdev).await.unwrap();
         // Shift indices by one: every inclusion proof is for the wrong leaf.
         srv.borrow_mut().evil.index_offset = 1;
-        assert!(
-            fresh.sync_space(&d, &fin).await.is_err(),
-            "entries proven at the wrong log positions"
-        );
+        assert!(fresh.sync_space(&d, &fin).await.is_err(), "entries proven at the wrong log positions");
     });
 }
 
@@ -105,33 +85,15 @@ fn lying_about_log_indices_is_refused() {
 fn swapped_blob_is_refused() {
     run(async {
         two_people!(srv, cfg, sara, sd, ali, ad, fin);
-        let b = sara
-            .upload(&sd, &fin, None, "b.txt", "text/plain", 1, b"second file")
-            .await
-            .unwrap();
+        let b = sara.upload(&sd, &fin, None, "b.txt", "text/plain", 1, b"second file").await.unwrap();
         ali.sync_space(&ad, &fin).await.unwrap();
-        let va = ali
-            .space(&fin)
-            .unwrap()
-            .nodes
-            .values()
-            .find(|n| n.name == "a.txt")
-            .unwrap()
-            .id;
+        let va = ali.space(&fin).unwrap().nodes.values().find(|n| n.name == "a.txt").unwrap().id;
         let a_ver = ali.file_version(&fin, &va, None).unwrap();
         let b_ver = ali.file_version(&fin, &b, None).unwrap();
         srv.borrow_mut().evil.swap_blob = Some((a_ver.chunks[0].blob, b_ver.chunks[0].blob));
         let mut got = Vec::new();
-        assert!(
-            ali.download(&ad, &fin, &a_ver, |c| got.extend(c))
-                .await
-                .is_err(),
-            "another file's chunk accepted"
-        );
-        assert!(
-            got.is_empty(),
-            "plaintext from a wrong chunk reached the app"
-        );
+        assert!(ali.download(&ad, &fin, &a_ver, |c| got.extend(c)).await.is_err(), "another file's chunk accepted");
+        assert!(got.is_empty(), "plaintext from a wrong chunk reached the app");
     });
 }
 
@@ -142,10 +104,7 @@ fn stale_witness_view_is_refused() {
         let d = device(&srv);
         let (mut sara, _) = signup(&d, &cfg, "sara").await;
         srv.borrow_mut().evil.cosign_time = Some(now() - 10 * 3600);
-        assert!(
-            sara.refresh_log(&d).await.is_err(),
-            "a checkpoint witnessed 10 hours ago was accepted as current"
-        );
+        assert!(sara.refresh_log(&d).await.is_err(), "a checkpoint witnessed 10 hours ago was accepted as current");
     });
 }
 
@@ -157,10 +116,7 @@ fn log_rollback_within_a_session_is_refused() {
         sara.refresh_log(&sd).await.unwrap();
         let size = srv.borrow().leaves.len();
         srv.borrow_mut().evil.checkpoint_size = Some(size - 1);
-        assert!(
-            sara.refresh_log(&sd).await.is_err(),
-            "the log went backwards and the client accepted it"
-        );
+        assert!(sara.refresh_log(&sd).await.is_err(), "the log went backwards and the client accepted it");
     });
 }
 
@@ -222,14 +178,16 @@ fn logged_second_identity_is_refused() {
 }
 
 /// SEAL-29: the same, but the server also publishes a map built as if
-/// omar's real identity leaf were not there. Only someone who replays the
-/// log (an auditing witness) or omar checking his own entry can tell.
+/// omar's real identity leaf were not there. With an auditing witness in
+/// the trust policy, the auditor refuses to cosign and Sara's share fails.
 #[test]
-#[ignore = "open finding SEAL-29: no one checks that the map matches the log"]
 fn lying_map_for_a_second_identity_is_refused() {
     run(async {
-        two_people!(srv, cfg, sara, sd, _ali, _ad, fin);
-        signup(&device(&srv), &cfg, "omar").await;
+        let (srv, cfg) = new_server_audited();
+        let (sd, od) = (device(&srv), device(&srv));
+        let (mut sara, _) = signup(&sd, &cfg, "sara").await;
+        let fin = sara.create_space(&sd, "Finance").await.unwrap();
+        signup(&od, &cfg, "omar").await;
         let real = srv.borrow().users["omar"].log_index;
         let (fake, _) = Account::create("omar", now()).unwrap();
         let idx = srv.borrow_mut().push_raw(LogLeaf::Identity(fake.record.clone()));
@@ -237,6 +195,41 @@ fn lying_map_for_a_second_identity_is_refused() {
         srv.borrow_mut().evil.swap_identity_of = Some(("omar".into(), fake.record.clone(), idx));
         let r = sara.share(&sd, &fin, "omar", Role::Viewer).await;
         assert!(r.is_err(), "Sara wrapped the space's keys to a key the server made for omar (map lied)");
+    });
+}
+
+/// SEAL-29 without an auditor: Sara alone can't tell, but omar's own device
+/// notices at its next sync (check_own_identity in sync_all).
+#[test]
+fn lying_map_is_noticed_by_the_victim_without_an_auditor() {
+    run(async {
+        let (srv, cfg) = new_server();
+        let (sd, od) = (device(&srv), device(&srv));
+        let (_sara, _) = signup(&sd, &cfg, "sara").await;
+        let (mut omar, _) = signup(&od, &cfg, "omar").await;
+        let real = srv.borrow().users["omar"].log_index;
+        let (fake, _) = Account::create("omar", now()).unwrap();
+        let idx = srv.borrow_mut().push_raw(LogLeaf::Identity(fake.record.clone()));
+        srv.borrow_mut().publish_map_skipping(real);
+        // The server answers omar's own lookups honestly; only the map lies.
+        let _ = idx;
+        assert!(omar.sync_all(&od).await.is_err(), "omar's device did not notice the map no longer shows its key");
+    });
+}
+
+/// The auditing witness must not get in the way of an honest server.
+#[test]
+fn audited_honest_server_works() {
+    run(async {
+        let (srv, cfg) = new_server_audited();
+        let (sd, ad) = (device(&srv), device(&srv));
+        let (mut sara, _) = signup(&sd, &cfg, "sara").await;
+        let (mut ali, _) = signup(&ad, &cfg, "ali").await;
+        let fin = sara.create_space(&sd, "Finance").await.unwrap();
+        sara.upload(&sd, &fin, None, "a.txt", "text/plain", 1, b"a").await.unwrap();
+        sara.share(&sd, &fin, "ali", Role::Editor).await.unwrap();
+        ali.sync_all(&ad).await.unwrap();
+        assert!(ali.space(&fin).unwrap().nodes.values().any(|n| n.name == "a.txt"));
     });
 }
 
@@ -258,42 +251,21 @@ fn hidden_removal_is_detected_before_writing() {
         ali.sync_all(&ad).await.unwrap();
         let before = srv.borrow().spaces[&fin].entries.len() as u64;
         // From now on Bob only sees the space up to here.
-        srv.borrow_mut()
-            .evil
-            .freeze_for
-            .insert("bob".into(), (fin, before));
+        srv.borrow_mut().evil.freeze_for.insert("bob".into(), (fin, before));
         sara.remove_member(&sd, &fin, "ali").await.unwrap();
         // Bob's next write goes to a private fork that Ali can read.
-        srv.borrow_mut()
-            .evil
-            .shadow_appends_from
-            .insert("bob".into(), vec!["ali".into()]);
-        let wrote = bob
-            .upload(
-                &bd,
-                &fin,
-                None,
-                "salaries.xlsx",
-                "application/octet-stream",
-                1,
-                b"secret numbers",
-            )
-            .await;
+        srv.borrow_mut().evil.shadow_appends_from.insert("bob".into(), vec!["ali".into()]);
+        let wrote = bob.upload(&bd, &fin, None, "salaries.xlsx", "application/octet-stream", 1, b"secret numbers").await;
         if wrote.is_ok() {
             // Show the leak: Ali, removed, replays the frozen prefix plus
             // Bob's forked entry with the keys she still has.
             let s = srv.borrow();
-            let mut raw: Vec<Vec<u8>> = s.spaces[&fin].entries[..before as usize]
-                .iter()
-                .map(|(b, _)| b.clone())
-                .collect();
+            let mut raw: Vec<Vec<u8>> = s.spaces[&fin].entries[..before as usize].iter().map(|(b, _)| b.clone()).collect();
             raw.extend(s.shadow.entries[&fin].iter().map(|(_, b)| b.clone()));
             let mut view = sealstone_core::space::SpaceView::new(fin);
             view.apply_entries(&ali.account, &raw).unwrap();
             let leaked = view.nodes.values().any(|n| n.name == "salaries.xlsx");
-            panic!(
-                "Bob encrypted a new file for a space whose removal the server hid from him; removed member can read it: {leaked}"
-            );
+            panic!("Bob encrypted a new file for a space whose removal the server hid from him; removed member can read it: {leaked}");
         }
     });
 }
@@ -324,9 +296,7 @@ fn unconfirmed_entries_are_not_built_upon() {
 fn rollback_across_sessions_is_refused() {
     run(async {
         two_people!(srv, cfg, sara, sd, _ali, _ad, fin, sdev);
-        sara.upload(&sd, &fin, None, "c.txt", "text/plain", 1, b"c")
-            .await
-            .unwrap();
+        sara.upload(&sd, &fin, None, "c.txt", "text/plain", 1, b"c").await.unwrap();
         sara.sync_all(&sd).await.unwrap();
         let saved = TrustState::decode(&sara.export_trust().encode()).unwrap();
         let size = srv.borrow().leaves.len();
@@ -336,9 +306,6 @@ fn rollback_across_sessions_is_refused() {
         let mut again = login(&sd, &cfg, "sara", &sdev).await.unwrap();
         again.import_trust(&saved).unwrap();
         let r = again.refresh_log(&sd).await;
-        assert!(
-            matches!(r, Err(ClientError::Check(_))),
-            "a returning device accepted an older log than it had seen"
-        );
+        assert!(matches!(r, Err(ClientError::Check(_))), "a returning device accepted an older log than it had seen");
     });
 }

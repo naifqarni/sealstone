@@ -25,10 +25,7 @@ fn ed25519_rejects_malleated_s() {
     crypto::verify(&k.public(), "sealstone/v1/entry", b"entry bytes", &sig).unwrap();
     let bad = ed25519::malleate(&sig);
     assert_ne!(bad, sig);
-    assert!(
-        crypto::verify(&k.public(), "sealstone/v1/entry", b"entry bytes", &bad).is_err(),
-        "S + L accepted: signatures are malleable"
-    );
+    assert!(crypto::verify(&k.public(), "sealstone/v1/entry", b"entry bytes", &bad).is_err(), "S + L accepted: signatures are malleable");
     assert!(crypto::verify_raw(&k.public(), b"x", &ed25519::malleate(&k.sign_raw(b"x"))).is_err());
 }
 
@@ -42,14 +39,8 @@ fn ed25519_rejects_small_order_key_universal_forgery() {
     let mut sig = [0u8; 64];
     sig[0] = 1; // R = neutral element, S = 0
     for msg in [&b"anything"[..], b"", b"sealstone"] {
-        assert!(
-            crypto::verify(&pk, "sealstone/v1/entry", msg, &sig).is_err(),
-            "small-order key forged a signature"
-        );
-        assert!(
-            crypto::verify_raw(&pk, msg, &sig).is_err(),
-            "small-order key forged a raw signature"
-        );
+        assert!(crypto::verify(&pk, "sealstone/v1/entry", msg, &sig).is_err(), "small-order key forged a signature");
+        assert!(crypto::verify_raw(&pk, msg, &sig).is_err(), "small-order key forged a raw signature");
     }
 }
 
@@ -64,18 +55,10 @@ fn identity_record_with_small_order_key_is_rejected() {
     let mut sig = [0u8; 64];
     sig[0] = 1;
     let rec = IdentityRecord {
-        identity: PublicIdentity {
-            username: "sara".into(),
-            sign_pk: pk,
-            kem_pk: crypto::KemSecret::from_seed([3; 32]).public().to_vec(),
-            created_at: 1,
-        },
+        identity: PublicIdentity { username: "sara".into(), sign_pk: pk, kem_pk: crypto::KemSecret::from_seed([3; 32]).public().to_vec(), created_at: 1 },
         sig,
     };
-    assert!(
-        rec.verify().is_err(),
-        "a key anyone can sign for was accepted as an identity"
-    );
+    assert!(rec.verify().is_err(), "a key anyone can sign for was accepted as an identity");
 }
 
 // ---------------------------------------------------------------------------
@@ -84,23 +67,11 @@ fn identity_record_with_small_order_key_is_rejected() {
 
 fn policy(quorum: usize) -> (SigningKey, Vec<SigningKey>, TrustPolicy) {
     let log = SigningKey::from_seed([1; 32]);
-    let ws: Vec<SigningKey> = (0..3)
-        .map(|i| SigningKey::from_seed([10 + i; 32]))
-        .collect();
+    let ws: Vec<SigningKey> = (0..3).map(|i| SigningKey::from_seed([10 + i; 32])).collect();
     let p = TrustPolicy::new(
         "example.com/log",
         NoteVerifier::new("example.com/log", log.public(), VerifierKind::Ed25519).unwrap(),
-        ws.iter()
-            .enumerate()
-            .map(|(i, w)| {
-                NoteVerifier::new(
-                    &format!("w{i}.example"),
-                    w.public(),
-                    VerifierKind::Cosignature,
-                )
-                .unwrap()
-            })
-            .collect(),
+        ws.iter().enumerate().map(|(i, w)| NoteVerifier::new(&format!("w{i}.example"), w.public(), VerifierKind::Cosignature).unwrap()).collect(),
         quorum,
         u64::MAX,
     )
@@ -116,25 +87,15 @@ fn policy(quorum: usize) -> (SigningKey, Vec<SigningKey>, TrustPolicy) {
 #[test]
 fn freshness_needs_a_quorum_not_one_witness() {
     let (log, ws, p) = policy(2);
-    let cp = Checkpoint {
-        origin: "example.com/log".into(),
-        size: 10,
-        root: [7; 32],
-    };
+    let cp = Checkpoint { origin: "example.com/log".into(), size: 10, root: [7; 32] };
     let mut n = note::sign_checkpoint(&cp, "example.com/log", &log).unwrap();
     let old = 1_000;
     let now = 1_000_000;
-    n.sigs
-        .push(note::cosign(&n.text, "w0.example", &ws[0], old).unwrap());
-    n.sigs
-        .push(note::cosign(&n.text, "w1.example", &ws[1], old).unwrap());
-    n.sigs
-        .push(note::cosign(&n.text, "w2.example", &ws[2], now).unwrap()); // colluding
+    n.sigs.push(note::cosign(&n.text, "w0.example", &ws[0], old).unwrap());
+    n.sigs.push(note::cosign(&n.text, "w1.example", &ws[1], old).unwrap());
+    n.sigs.push(note::cosign(&n.text, "w2.example", &ws[2], now).unwrap()); // colluding
     let v = p.verify(&n.to_string(), now).unwrap();
-    assert_eq!(
-        v.witnessed_at, old,
-        "one colluding witness made a stale checkpoint look fresh"
-    );
+    assert_eq!(v.witnessed_at, old, "one colluding witness made a stale checkpoint look fresh");
 }
 
 /// One witness (below quorum) dating its cosignature in the future must
@@ -145,18 +106,11 @@ fn freshness_needs_a_quorum_not_one_witness() {
 fn one_future_dated_witness_does_not_block_a_quorum() {
     let (log, ws, p) = policy(2);
     let now = 1_000_000;
-    let cp = Checkpoint {
-        origin: "example.com/log".into(),
-        size: 1,
-        root: [1; 32],
-    };
+    let cp = Checkpoint { origin: "example.com/log".into(), size: 1, root: [1; 32] };
     let mut n = note::sign_checkpoint(&cp, "example.com/log", &log).unwrap();
-    n.sigs
-        .push(note::cosign(&n.text, "w0.example", &ws[0], now).unwrap());
-    n.sigs
-        .push(note::cosign(&n.text, "w1.example", &ws[1], now).unwrap());
-    n.sigs
-        .push(note::cosign(&n.text, "w2.example", &ws[2], u64::MAX).unwrap());
+    n.sigs.push(note::cosign(&n.text, "w0.example", &ws[0], now).unwrap());
+    n.sigs.push(note::cosign(&n.text, "w1.example", &ws[1], now).unwrap());
+    n.sigs.push(note::cosign(&n.text, "w2.example", &ws[2], u64::MAX).unwrap());
     assert!(p.verify(&n.to_string(), now).is_ok());
 }
 
@@ -164,16 +118,10 @@ fn one_future_dated_witness_does_not_block_a_quorum() {
 #[test]
 fn quorum_of_future_timestamps_is_rejected() {
     let (log, ws, p) = policy(2);
-    let cp = Checkpoint {
-        origin: "example.com/log".into(),
-        size: 1,
-        root: [1; 32],
-    };
+    let cp = Checkpoint { origin: "example.com/log".into(), size: 1, root: [1; 32] };
     let mut n = note::sign_checkpoint(&cp, "example.com/log", &log).unwrap();
-    n.sigs
-        .push(note::cosign(&n.text, "w0.example", &ws[0], u64::MAX).unwrap());
-    n.sigs
-        .push(note::cosign(&n.text, "w1.example", &ws[1], u64::MAX).unwrap());
+    n.sigs.push(note::cosign(&n.text, "w0.example", &ws[0], u64::MAX).unwrap());
+    n.sigs.push(note::cosign(&n.text, "w1.example", &ws[1], u64::MAX).unwrap());
     assert!(p.verify(&n.to_string(), 1_000).is_err());
 }
 
@@ -181,37 +129,19 @@ fn quorum_of_future_timestamps_is_rejected() {
 #[test]
 fn stale_checkpoint_is_refused() {
     let log = SigningKey::from_seed([1; 32]);
-    let ws: Vec<SigningKey> = (0..2)
-        .map(|i| SigningKey::from_seed([10 + i; 32]))
-        .collect();
+    let ws: Vec<SigningKey> = (0..2).map(|i| SigningKey::from_seed([10 + i; 32])).collect();
     let p = TrustPolicy::new(
         "example.com/log",
         NoteVerifier::new("example.com/log", log.public(), VerifierKind::Ed25519).unwrap(),
-        ws.iter()
-            .enumerate()
-            .map(|(i, w)| {
-                NoteVerifier::new(
-                    &format!("w{i}.example"),
-                    w.public(),
-                    VerifierKind::Cosignature,
-                )
-                .unwrap()
-            })
-            .collect(),
+        ws.iter().enumerate().map(|(i, w)| NoteVerifier::new(&format!("w{i}.example"), w.public(), VerifierKind::Cosignature).unwrap()).collect(),
         2,
         600,
     )
     .unwrap();
-    let cp = Checkpoint {
-        origin: "example.com/log".into(),
-        size: 1,
-        root: [1; 32],
-    };
+    let cp = Checkpoint { origin: "example.com/log".into(), size: 1, root: [1; 32] };
     let mut n = note::sign_checkpoint(&cp, "example.com/log", &log).unwrap();
-    n.sigs
-        .push(note::cosign(&n.text, "w0.example", &ws[0], 10_000).unwrap());
-    n.sigs
-        .push(note::cosign(&n.text, "w1.example", &ws[1], 10_000).unwrap());
+    n.sigs.push(note::cosign(&n.text, "w0.example", &ws[0], 10_000).unwrap());
+    n.sigs.push(note::cosign(&n.text, "w1.example", &ws[1], 10_000).unwrap());
     assert!(p.verify(&n.to_string(), 10_500).is_ok());
     assert!(p.verify(&n.to_string(), 10_601).is_err());
 }
@@ -221,19 +151,13 @@ fn checkpoint_signed_under_wrong_kind_is_not_counted() {
     // The log key signing a cosignature line, or a witness signing as the
     // log, must not satisfy the policy.
     let (log, ws, p) = policy(1);
-    let cp = Checkpoint {
-        origin: "example.com/log".into(),
-        size: 3,
-        root: [2; 32],
-    };
+    let cp = Checkpoint { origin: "example.com/log".into(), size: 3, root: [2; 32] };
     let n = note::sign_checkpoint(&cp, "example.com/log", &ws[0]).unwrap(); // witness signs as log
     let mut n2 = n.clone();
-    n2.sigs
-        .push(note::cosign(&n2.text, "w0.example", &ws[0], 1).unwrap());
+    n2.sigs.push(note::cosign(&n2.text, "w0.example", &ws[0], 1).unwrap());
     assert!(p.verify(&n2.to_string(), 1).is_err());
     let mut n3 = note::sign_checkpoint(&cp, "example.com/log", &log).unwrap();
-    n3.sigs
-        .push(note::cosign(&n3.text, "example.com/log", &log, 1).unwrap()); // log as witness
+    n3.sigs.push(note::cosign(&n3.text, "example.com/log", &log, 1).unwrap()); // log as witness
     assert!(p.verify(&n3.to_string(), 1).is_err());
 }
 
@@ -248,8 +172,7 @@ fn checkpoint_text_variants_are_rejected() {
         b.extend_from_slice(&sig);
         let line = format!("\u{2014} {} {}\n", v.name, B64.encode(b));
         let mut n = SignedNote::parse(&format!("{body}\n{line}")).ok()?;
-        n.sigs
-            .push(note::cosign(&n.text, "w0.example", &ws[0], 5).unwrap());
+        n.sigs.push(note::cosign(&n.text, "w0.example", &ws[0], 5).unwrap());
         p.verify(&n.to_string(), 5).ok()
     };
     let root = B64.encode([9u8; 32]);
@@ -274,9 +197,7 @@ fn checkpoint_text_variants_are_rejected() {
 // ---------------------------------------------------------------------------
 
 fn leaves(n: usize, salt: u8) -> Vec<crypto::Hash> {
-    (0..n)
-        .map(|i| merkle::leaf_hash(&[salt, i as u8, (i >> 8) as u8]))
-        .collect()
+    (0..n).map(|i| merkle::leaf_hash(&[salt, i as u8, (i >> 8) as u8])).collect()
 }
 
 proptest::proptest! {
@@ -330,13 +251,7 @@ proptest::proptest! {
 fn proofs_with_extreme_sizes_do_not_panic() {
     let h = [0u8; 32];
     let proof = vec![h; 64];
-    for (a, b) in [
-        (0, u64::MAX),
-        (u64::MAX, u64::MAX),
-        (u64::MAX - 1, u64::MAX),
-        (1, u64::MAX),
-        (1 << 63, u64::MAX),
-    ] {
+    for (a, b) in [(0, u64::MAX), (u64::MAX, u64::MAX), (u64::MAX - 1, u64::MAX), (1, u64::MAX), (1 << 63, u64::MAX)] {
         let _ = merkle::verify_consistency(a, b, &h, &h, &proof);
         let _ = merkle::verify_inclusion(&h, a, b, &proof, &h);
     }
@@ -355,17 +270,8 @@ fn decode_rejects_overlong_varints_and_trailing_bytes() {
         a: u64,
         b: Vec<u8>,
     }
-    let good = fixed::encode(&T {
-        a: 5,
-        b: vec![1, 2],
-    });
-    assert_eq!(
-        fixed::decode::<T>(&good).unwrap(),
-        T {
-            a: 5,
-            b: vec![1, 2]
-        }
-    );
+    let good = fixed::encode(&T { a: 5, b: vec![1, 2] });
+    assert_eq!(fixed::decode::<T>(&good).unwrap(), T { a: 5, b: vec![1, 2] });
     // 5 as an over-long varint (0x85 0x00).
     let mut overlong = vec![0x85, 0x00];
     overlong.extend_from_slice(&good[1..]);
@@ -394,10 +300,7 @@ fn kem_open_rejects_truncation_extension_and_context_swap() {
     for i in [0, 600, 1119, 1120, 1143, c.len() - 1] {
         let mut bad = c.clone();
         bad[i] ^= 0x80;
-        assert!(
-            crypto::kem_open(&r, &bad, b"space=A;recipient=1;epoch=3").is_err(),
-            "flip at {i} accepted"
-        );
+        assert!(crypto::kem_open(&r, &bad, b"space=A;recipient=1;epoch=3").is_err(), "flip at {i} accepted");
     }
     // Garbage of every short length fails without panicking.
     for len in 0..1200 {

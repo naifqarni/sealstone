@@ -14,7 +14,7 @@ Review 2: core at `b31d840` (space logs, content, accounts, API types, Verus bui
 
 | ID | Severity | Owner | Status | Title |
 |---|---|---|---|---|
-| SEAL-01 | High | core | partly fixed (`396f466`: clients check the map); the map itself is unaudited, see SEAL-29 | No proof of a space's latest head or of a username's only identity (global log has no verifiable map) |
+| SEAL-01 | High | core | fixed (`396f466` + `1785ad7`, with an auditing witness) | No proof of a space's latest head or of a username's only identity (global log has no verifiable map) |
 | SEAL-02 | High | core | fixed in `52477c6` (proven `skip`/`apply_or_skip`) | "Skip a rejected entry" is not in the proven policy; decryption-dependent skips let devices disagree |
 | SEAL-03 | Medium | core | fixed in `52477c6`; re-check with mutation pending | Verus `ensures` for SetRole and RemoveMember don't pin the other members |
 | SEAL-04 | Medium | core | fixed in `ceb4bda` | `witnessed_at` takes one witness's timestamp: one colluding witness hides a freeze |
@@ -41,7 +41,7 @@ Review 2: core at `b31d840` (space logs, content, accounts, API types, Verus bui
 | SEAL-26 | Low | witness | fixed (witness PR 2) | A stored timestamp from a clock that ran ahead is carried into every later cosignature |
 | SEAL-27 | Low | web | open | Server-supplied error text is shown verbatim inside the trusted UI |
 | SEAL-28 | Low | web | open | A release build without `SEALSTONE_TRUST` silently bakes in the dev trust file (fails closed at run time, should fail the build) |
-| SEAL-29 | High | core + witness | open | Nothing checks that the map matches the log: no witness audits, and `check_own_identity` is never called, so a server can publish a lying map with a second identity |
+| SEAL-29 | High | core + witness | fixed (core `1785ad7`; needs the auditing witness and `audit_quorum >= 1` in production builds) | Nothing checks that the map matches the log: no witness audits, and `check_own_identity` is never called, so a server can publish a lying map with a second identity |
 | SEAL-15 | Medium | web | fixed (`ed0f2ba`) | `AddMember.log_index` is not checked by the core; the app must check the identity's inclusion (and, with SEAL-01, that it is the only one) |
 
 ---
@@ -480,3 +480,13 @@ Fix, both halves:
    quorum itself).
 2. Client: run `check_own_identity` on every sign-in and resume and with
    `sync_all`, and stop with a clear warning if it fails.
+
+### SEAL-29 re-check (core `1785ad7`)
+`TrustPolicy::with_auditors` plus `audit_quorum`; `sync_all` now runs
+`check_own_identity`. Tests: with an auditing witness (w0 replays with
+`map::Auditor`) the lying map is refused; without one, the victim's own
+device notices at its next sync; an audited honest server works. All pass.
+Still needed before "ready": the witness's auditing mode (witness thread),
+and production builds that refuse `audit_quorum = 0` (web thread's build
+config). `TrustPolicy::new` defaults to no auditors, so this is easy to get
+wrong; I'd rather the core refuse a policy with no auditors outside tests.
