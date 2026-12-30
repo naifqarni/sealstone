@@ -5,8 +5,12 @@ edition.workspace = true
 license.workspace = true
 version.workspace = true
 
+[features]
+# Only for tests of other crates: OPAQUE without Argon2.
+test-fast-ksf = []
+
 [dependencies]
-sealstone-policy.workspace = true
+sealstone-policy = { workspace = true, features = ["serde"] }
 serde.workspace = true
 postcard.workspace = true
 thiserror.workspace = true

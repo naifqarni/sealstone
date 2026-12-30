@@ -23,6 +23,7 @@ verus! {
 
 /// A member's role in a space.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Role {
     /// Manages members and keys, and writes content.
     Owner,
@@ -560,7 +561,7 @@ pub fn apply(s: &SpaceState, step: &Step) -> (r: Result<SpaceState, Reject>)
                 return Err(Reject::BadEpoch);
             }
             let mut members = clone_members(&s.members);
-            let removed = members.remove(m);
+            let _removed = members.remove(m);
             proof {
                 let old = s.members@;
                 let new = members@;
