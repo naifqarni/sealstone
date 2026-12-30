@@ -1,0 +1,7 @@
+# With compose.no-caddy.yaml, for a proxy that runs on the host itself:
+# publishes the server on loopback only (docs/SERVER.md).
+services:
+  server:
+    # Loopback only: anything reaching this port is a local process. Never
+    # publish it on 0.0.0.0, or clients could skip the proxy.
+    ports: ["127.0.0.1:${SEALSTONE_HTTP_PORT:?set in .env}:8080"]
