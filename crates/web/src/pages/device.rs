@@ -201,14 +201,8 @@ pub fn Approve() -> impl IntoView {
             tick.try_update(|n| *n += 1);
         }
     });
-    // With one request waiting, pick it for the person.
-    Effect::new(move |_| {
-        if let Some(Ok(v)) = list.get() {
-            if picked.get_untracked().is_none() && v.len() == 1 {
-                picked.set(Some(v[0].id.clone()));
-            }
-        }
-    });
+    // The person picks the request themselves, even when there is only one:
+    // a link with a code in it could come from someone else (REV-19).
     let approve = {
         let app = StoredValue::new(app.clone());
         move |ev: leptos::ev::SubmitEvent| {

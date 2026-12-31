@@ -358,7 +358,10 @@ async fn save_device(d: &DeviceState) {
 /// reload key for this browser session, and hold the session.
 async fn opened(mut s: Session, fresh_device: bool) -> Result<p::Account, p::ClientError> {
     let user = s.username().to_string();
-    if !fresh_device {
+    // What this browser proved before is loaded even for a device that was
+    // just approved, so its pins are kept, not overwritten (REV-15).
+    let _ = fresh_device;
+    {
         if let Ok(Some(b)) = store::get(&format!("trust/{user}")).await {
             let state = TrustState::decode(&b).map_err(|_| p::ClientError::TrustConflict)?;
             s.import_trust(&state).map_err(|_| p::ClientError::TrustConflict)?;

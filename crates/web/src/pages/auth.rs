@@ -327,6 +327,13 @@ pub fn RecoveryCodePanel(code: String, username: String, group: u8, on_done: Cal
         if let Some(w) = web_sys::window() {
             let _ = w.navigator().clipboard().write_text(&c1);
             copied.set(true);
+            // Don't leave the code on the clipboard (REV-19).
+            leptos::task::spawn_local(async move {
+                gloo_timers::future::TimeoutFuture::new(60_000).await;
+                if let Some(w) = web_sys::window() {
+                    let _ = w.navigator().clipboard().write_text("");
+                }
+            });
         }
     };
     let c2 = code.clone();
