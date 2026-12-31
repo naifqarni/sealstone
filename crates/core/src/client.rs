@@ -6,7 +6,7 @@
 //! log; entries must chain and pass the space rules; files must decrypt and
 //! match their signed hashes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use opaque_ke::{ClientLogin, ClientLoginFinishParameters, ClientRegistration, ClientRegistrationFinishParameters, CredentialResponse, RegistrationResponse};
 
@@ -156,6 +156,7 @@ pub struct Session {
     pinned_log: Option<(u64, Hash)>,
     pinned_heads: BTreeMap<SpaceId, (u64, Hash)>,
     lost_spaces: Vec<LostSpace>,
+    lost_reported: BTreeSet<SpaceId>,
     spaces: BTreeMap<SpaceId, SpaceSync>,
     /// People whose keys this device has seen, by username (pinned).
     contacts: BTreeMap<String, IdentityRecord>,
@@ -229,7 +230,8 @@ pub struct KeyChange {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LostSpace {
     pub id: SpaceId,
-    pub name: String,
+    /// Known if it was opened in this session.
+    pub name: Option<String>,
 }
 
 struct SpaceSync {
@@ -444,6 +446,7 @@ impl Session {
             pinned_log: None,
             pinned_heads: BTreeMap::new(),
             lost_spaces: Vec::new(),
+            lost_reported: BTreeSet::new(),
             spaces: BTreeMap::new(),
             contacts,
             key_changes: Vec::new(),
@@ -1449,7 +1452,9 @@ impl Session {
             if changed && username != self.account.username {
                 // Any version in between may have been the recovery, not
                 // only the newest (REV-17): walk them, checking each step.
-                let by_recovery = self.recovered_between(t, username, &pinned, &l.record).await?;
+                // A walk the server makes fail warns as a recovery, so it
+                // can't stop lookups this way.
+                let by_recovery = self.recovered_between(t, username, &pinned, &l.record).await.unwrap_or(true);
                 self.key_changes.push(KeyChange {
                     username: username.into(),
                     old_safety_number: pinned.safety_number(),
@@ -1531,7 +1536,17 @@ impl Session {
             if s.view.next_seq > 0 {
                 self.pinned_heads.insert(id, (s.view.next_seq, s.view.head));
             }
-            self.lost_spaces.push(LostSpace { id, name: s.view.name.clone() });
+            if self.lost_reported.insert(id) {
+                self.lost_spaces.push(LostSpace { id, name: Some(s.view.name.clone()) });
+            }
+        }
+        // And one pinned at an earlier visit that isn't listed now: a server
+        // could otherwise just wait for the next sign-in.
+        let pinned_gone: Vec<SpaceId> = self.pinned_heads.keys().filter(|id| !ids.contains(*id) && !self.spaces.contains_key(*id)).copied().collect();
+        for id in pinned_gone {
+            if self.lost_reported.insert(id) {
+                self.lost_spaces.push(LostSpace { id, name: None });
+            }
         }
         // Finish moving to new keys (ours, after a rotation elsewhere was
         // interrupted) and, as an owner, swap in members' new keys.

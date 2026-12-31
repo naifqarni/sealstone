@@ -273,6 +273,8 @@ impl DriveClient for FakeClient {
 
     async fn clear_key_changes(&self) {}
 
+    async fn clear_lost_spaces(&self) {}
+
     async fn held(&self) -> Result<Vec<Held>> {
         Ok(vec![])
     }

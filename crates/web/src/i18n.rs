@@ -182,6 +182,9 @@ strings! {
     HeldBanner => "{} people used their recovery code and are suspended until you check them", "استخدم {} أشخاص رمز الاسترداد وهم موقوفون حتى تتحقق منهم";
     NewDeviceBanner => "A new device was added to your account. Check it", "أُضيف جهاز جديد إلى حسابك. تحقق منه";
     NewTag => "New", "جديد";
+    LostSpaceBannerOne => "A space you could open is no longer listed: {}. If nobody removed you, the server may be withholding it. Dismiss", "لم تعد مساحة كنت تفتحها ظاهرة: {}. إذا لم يُزِلك أحد، فقد يكون الخادم يحجبها. تجاهل";
+    LostSpaceBannerUnnamed => "A space you could open on this browser is no longer listed. If nobody removed you, the server may be withholding it. Dismiss", "لم تعد مساحة كنت تفتحها على هذا المتصفح ظاهرة. إذا لم يُزِلك أحد، فقد يكون الخادم يحجبها. تجاهل";
+    LostSpacesBanner => "{} spaces you could open are no longer listed. If nobody removed you, the server may be withholding them. Dismiss", "لم تعد {} مساحات كنت تفتحها ظاهرة. إذا لم يُزِلك أحد، فقد يكون الخادم يحجبها. تجاهل";
     NewDeviceNote => "Added from another of your devices just now. If it isn't yours, remove it.", "أُضيف للتو من جهاز آخر لك. إذا لم يكن لك، أزله.";
     HeldTitle => "Suspended until you check them", "موقوفون حتى تتحقق منهم";
     HeldHelp => "These people used their recovery code, so they have new keys. They're suspended from the space and can't see new files until you compare the safety number with them, in person or on a call, and let them back in.", "استخدم هؤلاء رمز الاسترداد، فلديهم مفاتيح جديدة. أوقفوا من المساحة ولن يروا الملفات الجديدة حتى تقارن رقم الأمان معهم، شخصيًا أو في مكالمة، وتعيدهم.";
