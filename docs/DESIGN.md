@@ -331,6 +331,16 @@ different keys that decrypt one ciphertext to two different things
 * The web app is served by the server; a malicious server could serve
   malicious code. Mitigations planned: reproducible builds with published
   hashes, strict CSP, SRI. A desktop app would remove this gap.
+* Large downloads stream through a service worker (`/dl/sw.js`). A service
+  worker outlives the server's control until the browser's next update
+  check (at most 24 h), so a server serving a bad `sw.js` could keep it
+  that long. Its scope is `/dl/` only: it never sees the app's pages,
+  scripts or API calls, just the bytes the worker has checked. Keep that
+  scope; never widen it or add a service worker for `/`.
+* A streamed download reaches the browser's download before the whole-file
+  check (each chunk is checked first, in order). A failure at the end
+  errors the stream and the browser drops the partial file; files under
+  16 MiB are saved only after the check.
 * A removed member keeps whatever they already downloaded and the keys of
   earlier epochs.
 * Losing every device and the recovery code means losing the account. A

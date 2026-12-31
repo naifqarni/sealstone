@@ -120,6 +120,7 @@ pub fn App(client: Client) -> impl IntoView {
     provide_context(state.clone());
     provide_context(Toasts::new());
     crate::ui::transfers::Transfers::new(state.clone());
+    crate::client::stream::register();
 
     // Keep <html lang dir data-theme> in step with the preferences.
     Effect::new(move |_| {

@@ -119,7 +119,13 @@ pub fn start() {
         let data = e.data();
         let Some(bytes) = Reflect::get(&data, &"m".into()).ok().and_then(|m| m.dyn_into::<Uint8Array>().ok()) else { return };
         let Some(req) = p::decode::<Request>(&bytes.to_vec()) else { return };
-        let file = Reflect::get(&data, &"f".into()).unwrap_or(JsValue::UNDEFINED);
+        let mut file = Reflect::get(&data, &"f".into()).unwrap_or(JsValue::UNDEFINED);
+        // A download's stream port comes as the message's transferred port.
+        if matches!(req.cmd, Cmd::Download { .. }) {
+            if let Some(port) = e.ports().get(0).dyn_into::<web_sys::MessagePort>().ok() {
+                file = port.into();
+            }
+        }
         match req.cmd {
             Cmd::Cancel { ticket } => {
                 cancel(ticket);
@@ -410,9 +416,12 @@ type Out = (p::Result<Reply>, Option<JsValue>);
 async fn handle(id: u32, cmd: Cmd, file: JsValue) -> Out {
     let t = Fetch::new();
     match cmd {
-        Cmd::Download { space, node, ticket } => match download(id, ticket, &space, &node).await {
-            Ok(blob) => (Ok(Reply::Bytes), Some(blob.into())),
-            Err(e) => (Err(e), None),
+        Cmd::Download { space, node, ticket } => match file.dyn_into::<web_sys::MessagePort>() {
+            Ok(port) => (download_stream(id, ticket, &space, &node, port).await.map(|_| Reply::Done), None),
+            Err(_) => match download(id, ticket, &space, &node).await {
+                Ok(blob) => (Ok(Reply::Bytes), Some(blob.into())),
+                Err(e) => (Err(e), None),
+            },
         },
         Cmd::Upload { space, parent, name, mime, modified, ticket } => (upload(id, ticket, &space, parent, &name, &mime, modified, file).await, None),
         other => (run(&t, other).await, None),
@@ -1196,49 +1205,172 @@ fn signer(s: &Session) -> [u8; 32] {
     s.account.signing.public()
 }
 
-async fn download(id: u32, ticket: u32, space: &str, node: &str) -> Result<web_sys::Blob, p::ClientError> {
-    use futures_util::stream::{self, StreamExt, TryStreamExt};
-    let tk = Ticket::new(ticket)?;
-    let t = Fetch::with_signal(tk.signal());
+/// Looks the file's newest version up. The only step of a download that
+/// needs the session.
+async fn version_of(tk: &Ticket, space: &str, node: &str) -> Result<([u8; 32], sealstone_core::space::FileVersion), p::ClientError> {
     let sid = id32(space)?;
     let nid = id16(node)?;
-    // Only looking the file up needs the session; the chunks then move
-    // while other commands run.
-    let version = {
-        let _turn = turn().await;
-        tk.check(Ok(()))?;
-        with_session(async |s| s.file_version(&sid, &nid, None).map_err(map_err)).await?
-    };
-    // Every chunk is checked by the decryptor, in order (hash, AEAD,
-    // size), and the whole file once more at the end, exactly as in
-    // Session::download; only the fetching runs ahead. Checked chunks are
-    // kept as Blob parts, never as one big buffer, so the browser may keep
-    // a large file on disk instead of in memory.
-    let mut dec = sealstone_core::content::Decryptor::new(&version).map_err(|e| map_err(e.into()))?;
-    let parts = Array::new();
+    let _turn = turn().await;
+    tk.check(Ok(()))?;
+    let v = with_session(async |s| s.file_version(&sid, &nid, None).map_err(map_err)).await?;
+    Ok((sid, v))
+}
+
+/// Fetches a version's chunks (IN_FLIGHT ahead) and hands each one to
+/// `sink` once it has passed its checks, in order; then runs the
+/// whole-file check. Every chunk is checked by the decryptor (hash, AEAD,
+/// size) exactly as in Session::download; only the fetching runs ahead.
+async fn fetch_checked(
+    t: &Fetch,
+    id: u32,
+    sid: &[u8; 32],
+    version: &sealstone_core::space::FileVersion,
+    mut sink: impl AsyncFnMut(Vec<u8>) -> Result<(), p::ClientError>,
+) -> Result<(), p::ClientError> {
+    use futures_util::stream::{self, StreamExt, TryStreamExt};
+    let mut dec = sealstone_core::content::Decryptor::new(version).map_err(|e| map_err(e.into()))?;
     let size = version.size.max(1) as f64;
     let mut got = 0f64;
     let blobs: Vec<[u8; 32]> = version.chunks.iter().map(|c| c.blob).collect();
-    let r = async {
-        let mut fetched = stream::iter(blobs.iter().map(|b| {
-            let path = blob_path(&sid, b);
-            let t = &t;
-            async move { t.get(&path).await }
-        }))
-        .buffered(IN_FLIGHT);
-        while let Some(bytes) = fetched.try_next().await.map_err(map_err)? {
-            let chunk = dec.next_chunk(&bytes).map_err(|e| map_err(e.into()))?;
-            got += chunk.len() as f64;
-            parts.push(&Uint8Array::from(chunk.as_slice()));
-            post(&Event::Progress { id, done: got / size }, None);
-        }
-        dec.finish().map_err(|e| map_err(e.into()))
+    let mut fetched = stream::iter(blobs.iter().map(|b| {
+        let path = blob_path(sid, b);
+        async move { t.get(&path).await }
+    }))
+    .buffered(IN_FLIGHT);
+    while let Some(bytes) = fetched.try_next().await.map_err(map_err)? {
+        let chunk = dec.next_chunk(&bytes).map_err(|e| map_err(e.into()))?;
+        got += chunk.len() as f64;
+        sink(chunk).await?;
+        post(&Event::Progress { id, done: got / size }, None);
     }
+    dec.finish().map_err(|e| map_err(e.into()))
+}
+
+async fn download(id: u32, ticket: u32, space: &str, node: &str) -> Result<web_sys::Blob, p::ClientError> {
+    let tk = Ticket::new(ticket)?;
+    let t = Fetch::with_signal(tk.signal());
+    // Only looking the file up needs the session; the chunks then move
+    // while other commands run.
+    let (sid, version) = version_of(&tk, space, node).await?;
+    // Checked chunks are kept as Blob parts, never as one big buffer, so
+    // the browser may keep a large file on disk instead of in memory.
+    let parts = Array::new();
+    let r = fetch_checked(&t, id, &sid, &version, async |chunk| {
+        parts.push(&Uint8Array::from(chunk.as_slice()));
+        Ok(())
+    })
     .await;
     tk.check(r)?;
     let opts = web_sys::BlobPropertyBag::new();
     opts.set_type("application/octet-stream");
     web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &opts).map_err(|_| p::ClientError::Other("blob".into()))
+}
+
+/// The worker's end of a download stream to the service worker: it says
+/// "more" when it wants the next chunk, or "cancel".
+struct Pipe {
+    port: web_sys::MessagePort,
+    state: std::rc::Rc<RefCell<PipeState>>,
+    _onmessage: Closure<dyn FnMut(web_sys::MessageEvent)>,
+}
+
+#[derive(Default)]
+struct PipeState {
+    wanted: u32,
+    cancelled: bool,
+    wake: Option<futures_channel::oneshot::Sender<()>>,
+}
+
+impl Pipe {
+    fn new(port: web_sys::MessagePort) -> Self {
+        let state: std::rc::Rc<RefCell<PipeState>> = Default::default();
+        let st = state.clone();
+        let onmessage = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |e: web_sys::MessageEvent| {
+            let t = Reflect::get(&e.data(), &"t".into()).ok().and_then(|v| v.as_string()).unwrap_or_default();
+            let mut s = st.borrow_mut();
+            match t.as_str() {
+                "more" => s.wanted += 1,
+                _ => s.cancelled = true,
+            }
+            if let Some(w) = s.wake.take() {
+                let _ = w.send(());
+            }
+        });
+        port.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
+        Self { port, state, _onmessage: onmessage }
+    }
+
+    /// Waits until the stream asks for another chunk. Gives up if the
+    /// download was cancelled in the browser, or nobody asked for `ms`.
+    async fn wanted(&self, tk: &Ticket, ms: u32) -> Result<(), p::ClientError> {
+        use futures_util::future::{Either, select};
+        loop {
+            let rx = {
+                let mut s = self.state.borrow_mut();
+                if s.cancelled {
+                    tk.ctl.abort();
+                    return Err(p::ClientError::Cancelled);
+                }
+                if s.wanted > 0 {
+                    s.wanted -= 1;
+                    return Ok(());
+                }
+                let (tx, rx) = futures_channel::oneshot::channel();
+                s.wake = Some(tx);
+                rx
+            };
+            let timeout = gloo_timers::future::TimeoutFuture::new(ms);
+            if let Either::Right(_) = select(rx, timeout).await {
+                return Err(p::ClientError::Other("download not started".into()));
+            }
+        }
+    }
+
+    fn send(&self, msg: &Object, transfer: &Array) {
+        let _ = self.port.post_message_with_transferable(msg, transfer);
+    }
+}
+
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        self.port.set_onmessage(None);
+        self.port.close();
+    }
+}
+
+fn pipe_msg(t: &str) -> Object {
+    let m = Object::new();
+    let _ = Reflect::set(&m, &"t".into(), &t.into());
+    m
+}
+
+/// A download saved as it arrives: each checked chunk goes to the download
+/// service worker when it asks for one, so at most a few chunks are in
+/// memory however big the file is. The end is signalled only after the
+/// whole-file check; on any failure the service worker fails the download.
+async fn download_stream(id: u32, ticket: u32, space: &str, node: &str, port: web_sys::MessagePort) -> p::Result<()> {
+    let pipe = Pipe::new(port);
+    let r = async {
+        let tk = Ticket::new(ticket)?;
+        let t = Fetch::with_signal(tk.signal());
+        let (sid, version) = version_of(&tk, space, node).await?;
+        // The browser may first ask where to save: wait for it a while.
+        let mut first = true;
+        let r = fetch_checked(&t, id, &sid, &version, async |chunk| {
+            pipe.wanted(&tk, if first { 300_000 } else { 120_000 }).await?;
+            first = false;
+            let buf = Uint8Array::from(chunk.as_slice()).buffer();
+            let m = pipe_msg("chunk");
+            let _ = Reflect::set(&m, &"b".into(), &buf);
+            pipe.send(&m, &Array::of1(&buf));
+            Ok(())
+        })
+        .await;
+        tk.check(r)
+    }
+    .await;
+    pipe.send(&pipe_msg(if r.is_ok() { "end" } else { "error" }), &Array::new());
+    r
 }
 
 #[allow(clippy::too_many_arguments)]

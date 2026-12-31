@@ -904,6 +904,13 @@ fn download(app: AppState, i: I18n, toasts: Toasts, item: Item) {
     let run: Run = Rc::new(move |progress, ticket| {
         let (app, item) = (app.clone(), item.clone());
         Box::pin(async move {
+            // Large files go to disk as they arrive, where the browser can.
+            if size >= crate::client::stream::STREAM_MIN && crate::client::stream::supported() {
+                if let Some((id, port)) = crate::client::stream::open(&item.name, size).await {
+                    crate::client::stream::start(&id);
+                    return app.client().download_stream(&item, port, progress, ticket).await;
+                }
+            }
             let blob = app.client().download_blob(&item, progress, ticket).await?;
             // Always saved as a download with a neutral type, never opened
             // in this page.

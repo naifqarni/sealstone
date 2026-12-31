@@ -30,6 +30,7 @@ async function pickDownload(p, name) {
   await p.click(`button[aria-label="More · ${name}"]`);
   return p.click('[role=menuitem]:has-text("Download")');
 }
+const walk2 = (d, out) => fs.readdirSync(d, { withFileTypes: true }).forEach(e => e.isDirectory() ? walk2(path.join(d, e.name), out) : out.push(path.join(d, e.name)));
 const listed = async (p, name) => (await p.locator(`button[aria-label="More · ${name}"]`).count()) > 0;
 
 async function throttle(p, kbps) {
@@ -94,6 +95,7 @@ async function unthrottle(cdp) {
   const [dl] = await Promise.all([p.waitForEvent('download', { timeout: 60000 }), pickDownload(p, 'big.bin')]);
   const saved = await dl.path();
   ok(sha(saved) === sha(big), 'the downloaded file has the same bytes (24 MiB)');
+  ok(/\/dl\/[0-9a-f]{32}$/.test(dl.url()), 'a large file is streamed to disk as it arrives (' + dl.url().slice(0, 40) + ')');
   await p.waitForSelector('.transfer.done:has-text("Checked and downloaded")', { timeout: 10000 });
   ok(true, 'a finished download says "Checked and downloaded"');
 
@@ -105,6 +107,68 @@ async function unthrottle(cdp) {
   await p.context().setOffline(false);
   const [dl2] = await Promise.all([p.waitForEvent('download', { timeout: 60000 }), p.click('button[aria-label="Try again · c.bin"]')]);
   ok(sha(await dl2.path()) === sha(small[2]), 'Try again downloads it with the same bytes');
+  ok(dl2.url().startsWith('blob:'), 'a small file is saved after the whole-file check, from a Blob');
+
+  // 5b. Cancelling a streamed download in the panel fails the browser's download.
+  cdp = await throttle(p, 16 * 1024);
+  await p.click('.transfers-head button[aria-label="Hide transfers"]'); // fold it out of the way
+  const [dl3] = await Promise.all([p.waitForEvent('download', { timeout: 60000 }), pickDownload(p, 'big.bin')]);
+  await p.waitForFunction(() => /MB of/.test(document.querySelector('.transfers')?.innerText || ''), null, { timeout: 30000 });
+  await p.click('button[aria-label="Cancel · big.bin"]');
+  const why = await dl3.failure();
+  ok(why !== null, 'cancelling a streamed download fails it in the browser too (' + why + ')');
+  await p.waitForSelector('.transfer.cancelled:has-text("big.bin")', { timeout: 15000 });
+  await unthrottle(cdp);
+
+  // 5c. A chunk the server changed: the streamed download fails in the
+  // browser (the partial file is dropped) and the row says why. Needs the
+  // stack's blob folder (SEALSTONE_BLOBS, e.g. <workdir>/blobs); skipped
+  // without it.
+  if (process.env.SEALSTONE_BLOBS) {
+    const t = file('changed.bin', 20 * 1024 * 1024);
+    const n0 = await doneCount(p);
+    await p.setInputFiles('input[type=file]:not([webkitdirectory])', t);
+    await waitDone(p, n0 + 1);
+    await p.waitForTimeout(1500);
+    // The newest stored chunk belongs to this file; flip one byte in it.
+    const all = [];
+    const walk = d => fs.readdirSync(d, { withFileTypes: true }).forEach(e => e.isDirectory() ? walk(path.join(d, e.name)) : all.push(path.join(d, e.name)));
+    walk(process.env.SEALSTONE_BLOBS);
+    const newest = all.map(f => [fs.statSync(f).mtimeMs, f]).sort((a, b) => b[0] - a[0])[0][1];
+    const buf = fs.readFileSync(newest); buf[Math.floor(buf.length / 2)] ^= 1; fs.writeFileSync(newest, buf);
+    await p.click('.transfers-head button[aria-label="Hide transfers"]');
+    const [dl4] = await Promise.all([p.waitForEvent('download', { timeout: 60000 }), pickDownload(p, 'changed.bin')]);
+    const why4 = await dl4.failure();
+    ok(why4 !== null, 'a changed chunk fails the streamed download in the browser (' + why4 + ')');
+    await p.waitForSelector('.transfer.failed:has-text("changed.bin")', { timeout: 30000 });
+    const said = await p.locator('.transfer.failed:has-text("changed.bin") .transfer-meta').innerText();
+    ok(said.includes("didn't pass its checks"), 'and the row says the file failed its checks: ' + said);
+
+    // The server cuts a chunk short, or leaves the last one out: the
+    // browser must end up with no finished file either way.
+    for (const [label, harm] of [
+      ['cut short', f => { const b = fs.readFileSync(f); fs.writeFileSync(f, b.subarray(0, b.length - 1000)); }],
+      ['left out', f => fs.unlinkSync(f)],
+    ]) {
+      const name = 'harm-' + label.replace(' ', '-') + '.bin';
+      const src = file(name, 20 * 1024 * 1024);
+      const n1 = await doneCount(p);
+      await p.setInputFiles('input[type=file]:not([webkitdirectory])', src);
+      await waitDone(p, n1 + 1);
+      await p.waitForTimeout(1500);
+      const blobs = []; walk2(process.env.SEALSTONE_BLOBS, blobs);
+      // The newest stored chunk of this file: written last, so the last or
+      // one of the last chunks.
+      harm(blobs.map(f => [fs.statSync(f).mtimeMs, f]).sort((a, b) => b[0] - a[0])[0][1]);
+      await p.click('.transfers-head button[aria-label="Hide transfers"]');
+      const [d] = await Promise.all([p.waitForEvent('download', { timeout: 60000 }), pickDownload(p, name)]);
+      const why = await d.failure();
+      ok(why !== null, `a chunk ${label} by the server fails the streamed download (${why})`);
+      const left = await d.path().catch(() => null);
+      ok(!left || !fs.existsSync(left), `and no finished file is left (${label})`);
+      await p.waitForSelector(`.transfer.failed:has-text("${name}")`, { timeout: 30000 });
+    }
+  } else console.log('skip changed-chunk check (set SEALSTONE_BLOBS)');
 
   // 6. Clear finished rows; the panel goes away.
   await p.click('.transfers-head button[aria-label="Close"]');
@@ -115,6 +179,7 @@ async function unthrottle(cdp) {
   await p.setInputFiles('input[type=file]:not([webkitdirectory])', big);
   await p.waitForSelector('.transfers', { timeout: 10000 });
   await p.waitForTimeout(500);
+  await p.click('.transfers-summary'); // a fresh user gesture, as before a real close
   let asked = false;
   p.once('dialog', async d => { asked = d.type() === 'beforeunload'; await d.dismiss(); });
   await p.close({ runBeforeUnload: true });

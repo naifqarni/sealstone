@@ -105,7 +105,7 @@ impl Transfers {
         // Closing or reloading the page would stop running transfers: the
         // browser asks first (it shows its own words).
         let warn = Closure::<dyn Fn(web_sys::BeforeUnloadEvent)>::new(move |e: web_sys::BeforeUnloadEvent| {
-            if me.rows.try_with_untracked(|v| v.iter().any(|r| r.state.active())).unwrap_or(false) {
+            if !crate::client::stream::skip_unload() && me.rows.try_with_untracked(|v| v.iter().any(|r| r.state.active())).unwrap_or(false) {
                 e.prevent_default();
                 e.set_return_value("x");
             }
@@ -331,6 +331,8 @@ fn meta(i: I18n, r: &Row) -> String {
             s
         }
         State::Done => format!("{} · {}", i.t(if r.dir == Dir::Up { K::TrUploaded } else { K::TrDownloaded }), size),
+        // A chunk or the whole file failed its checks: nothing was kept.
+        State::Failed(ClientError::IntegrityFailure) if r.dir == Dir::Down => i.t(K::TrBadFile).to_string(),
         State::Failed(e) => err_text(i, e),
         State::Cancelled => i.t(K::TrCancelled).to_string(),
     }
