@@ -214,22 +214,46 @@ impl DriveClient for WorkerClient {
         // The page hands the worker the File itself (see upload_file).
         unexpected()
     }
-    async fn upload_file(&self, space: &str, parent: Option<&str>, file: web_sys::File, progress: Rc<dyn Fn(f64)>) -> Result<Item> {
+    async fn upload_file(&self, space: &str, parent: Option<&str>, file: web_sys::File, progress: Rc<dyn Fn(f64)>, ticket: u32) -> Result<Item> {
         let cmd = Cmd::Upload {
             space: space.into(),
             parent: parent.map(Into::into),
             name: file.name(),
             mime: crate::pages::guess_mime(&file.name(), &file.type_()),
             modified: (file.last_modified() / 1000.0) as u64,
+            ticket,
         };
         let (r, _) = self.send_with(cmd, Some(&file), Some(progress)).await;
         expect!(r, Reply::Item(i) => i)
     }
     async fn download(&self, item: &Item) -> Result<Vec<u8>> {
-        let (r, extra) = self.send_with(Cmd::Download { space: item.space.clone(), node: item.id.clone() }, None, None).await;
-        r?;
-        let buf = extra.ok_or(ClientError::Other("no data".into()))?;
+        let blob = self.download_blob(item, Rc::new(|_| {}), 0).await?;
+        let buf = wasm_bindgen_futures::JsFuture::from(blob.array_buffer()).await.map_err(|_| ClientError::Other("no data".into()))?;
         Ok(Uint8Array::new(&buf).to_vec())
+    }
+    async fn download_blob(&self, item: &Item, progress: Rc<dyn Fn(f64)>, ticket: u32) -> Result<web_sys::Blob> {
+        let cmd = Cmd::Download { space: item.space.clone(), node: item.id.clone(), ticket };
+        let (r, extra) = self.send_with(cmd, None, Some(progress)).await;
+        r?;
+        extra.and_then(|b| b.dyn_into::<web_sys::Blob>().ok()).ok_or(ClientError::Other("no data".into()))
+    }
+    fn cancel(&self, ticket: u32) {
+        if ticket == 0 {
+            return;
+        }
+        // Fire and forget: the transfer itself answers Cancelled. Not held
+        // behind other messages, so it reaches the worker straight away.
+        let id = self.next.get();
+        self.next.set(id.wrapping_add(1));
+        let msg = Object::new();
+        let bytes = Uint8Array::from(encode(&Request { id, cmd: Cmd::Cancel { ticket } }).as_slice());
+        let _ = Reflect::set(&msg, &"m".into(), &bytes);
+        let transfer = Array::of1(&bytes.buffer());
+        if self.ready.get() {
+            let _ = self.worker.post_message_with_transfer(&msg, &transfer);
+        } else {
+            self.held.borrow_mut().push((msg, transfer));
+        }
     }
     async fn rename(&self, item: &Item, name: &str) -> Result<()> {
         expect!(self.send(Cmd::Rename { space: item.space.clone(), node: item.id.clone(), name: name.into() }).await, Reply::Done => ())

@@ -28,6 +28,25 @@ pub fn save_bytes(bytes: &[u8], name: &str, mime: &str) {
     });
 }
 
+/// Saves a Blob as a download. The Blob's parts may live on disk, so a large
+/// file is never copied into one buffer here.
+pub fn save_blob(blob: &web_sys::Blob, name: &str) {
+    let Ok(url) = web_sys::Url::create_object_url_with_blob(blob) else { return };
+    let doc = leptos::prelude::document();
+    if let Ok(a) = doc.create_element("a") {
+        let a: web_sys::HtmlAnchorElement = a.unchecked_into();
+        a.set_href(&url);
+        a.set_download(name);
+        a.set_rel("noopener");
+        a.click();
+    }
+    // The browser holds its own reference once the download has started.
+    leptos::task::spawn_local(async move {
+        gloo_timers::future::TimeoutFuture::new(60_000).await;
+        let _ = web_sys::Url::revoke_object_url(&url);
+    });
+}
+
 pub fn blob_url(bytes: &[u8], mime: &str) -> Option<String> {
     let arr = js_sys::Uint8Array::from(bytes);
     let parts = js_sys::Array::new();

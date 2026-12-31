@@ -1,4 +1,5 @@
 pub mod icons;
+pub mod transfers;
 
 use crate::i18n::{K, tr, use_i18n};
 use icons::{I, Icon};

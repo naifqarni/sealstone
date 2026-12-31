@@ -114,15 +114,32 @@ pub trait DriveClient {
     async fn create_folder(&self, space: &str, parent: Option<&str>, name: &str) -> Result<Item>;
     async fn upload(&self, space: &str, parent: Option<&str>, name: &str, mime: &str, bytes: Vec<u8>, progress: Rc<dyn Fn(f64)>) -> Result<Item>;
     /// Uploads a browser File. The real client passes the File to the
-    /// worker, which reads and encrypts it chunk by chunk.
-    async fn upload_file(&self, space: &str, parent: Option<&str>, file: web_sys::File, progress: Rc<dyn Fn(f64)>) -> Result<Item> {
+    /// worker, which reads and encrypts it chunk by chunk. `ticket` (not 0)
+    /// names the transfer for [`DriveClient::cancel`].
+    async fn upload_file(&self, space: &str, parent: Option<&str>, file: web_sys::File, progress: Rc<dyn Fn(f64)>, ticket: u32) -> Result<Item> {
+        let _ = ticket;
         let name = file.name();
         let mime = crate::pages::guess_mime(&name, &file.type_());
         let buf = wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await.map_err(|_| ClientError::Other("could not read the file".into()))?;
         let bytes = js_sys::Uint8Array::new(&buf).to_vec();
         self.upload(space, parent, &name, &mime, bytes, progress).await
     }
+    /// The whole file, checked, for previews.
     async fn download(&self, item: &Item) -> Result<Vec<u8>>;
+    /// The checked file as a Blob, for saving. Only checked bytes are in
+    /// it, and it is returned only after the whole-file check.
+    async fn download_blob(&self, item: &Item, progress: Rc<dyn Fn(f64)>, ticket: u32) -> Result<web_sys::Blob> {
+        let _ = ticket;
+        let bytes = self.download(item).await?;
+        progress(1.0);
+        let parts = js_sys::Array::of1(&js_sys::Uint8Array::from(bytes.as_slice()));
+        web_sys::Blob::new_with_u8_array_sequence(&parts).map_err(|_| ClientError::Other("blob".into()))
+    }
+    /// Stops the transfer with this ticket; it then fails with Cancelled.
+    /// Past the point where an upload is being recorded it finishes anyway.
+    fn cancel(&self, ticket: u32) {
+        let _ = ticket;
+    }
     async fn rename(&self, item: &Item, name: &str) -> Result<()>;
     async fn move_to(&self, item: &Item, folder: Option<&str>) -> Result<()>;
     async fn delete(&self, item: &Item) -> Result<()>;

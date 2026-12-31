@@ -90,13 +90,26 @@ thread_local! {
 }
 
 /// One command at a time: the core's session is not shared across awaits.
+/// A transfer waits here only for its short start and end steps (a `Turn`),
+/// never while its chunks move.
 struct Queue {
     busy: bool,
-    waiting: Vec<(Request, JsValue)>,
+    waiting: std::collections::VecDeque<Job>,
+}
+
+enum Job {
+    Request(Request, JsValue),
+    Turn(futures_channel::oneshot::Sender<Turn>),
 }
 
 thread_local! {
-    static QUEUE: RefCell<Queue> = const { RefCell::new(Queue { busy: false, waiting: Vec::new() }) };
+    static QUEUE: RefCell<Queue> = const { RefCell::new(Queue { busy: false, waiting: std::collections::VecDeque::new() }) };
+}
+
+// Running transfers by ticket, so `Cancel` can abort their requests.
+// A ticket cancelled before its transfer started is kept as `None`.
+thread_local! {
+    static TRANSFERS: RefCell<std::collections::HashMap<u32, Option<web_sys::AbortController>>> = RefCell::new(Default::default());
 }
 
 pub fn start() {
@@ -107,8 +120,27 @@ pub fn start() {
         let Some(bytes) = Reflect::get(&data, &"m".into()).ok().and_then(|m| m.dyn_into::<Uint8Array>().ok()) else { return };
         let Some(req) = p::decode::<Request>(&bytes.to_vec()) else { return };
         let file = Reflect::get(&data, &"f".into()).unwrap_or(JsValue::UNDEFINED);
-        QUEUE.with(|q| q.borrow_mut().waiting.push((req, file)));
-        pump();
+        match req.cmd {
+            Cmd::Cancel { ticket } => {
+                cancel(ticket);
+                post(&Event::Answer { id: req.id, result: Ok(Reply::Done) }, None);
+            }
+            Cmd::Upload { .. } | Cmd::Download { .. } => {
+                wasm_bindgen_futures::spawn_local(async move {
+                    let id = req.id;
+                    let (result, extra) = handle(id, req.cmd, file).await;
+                    post(&Event::Answer { id, result }, extra);
+                });
+            }
+            _ => {
+                // Signing out stops every transfer of that account.
+                if matches!(req.cmd, Cmd::Logout { .. }) {
+                    cancel_all();
+                }
+                QUEUE.with(|q| q.borrow_mut().waiting.push_back(Job::Request(req, file)));
+                pump();
+            }
+        }
     });
     scope.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
     onmessage.forget();
@@ -117,25 +149,154 @@ pub fn start() {
 }
 
 fn pump() {
-    let next = QUEUE.with(|q| {
-        let mut q = q.borrow_mut();
-        if q.busy || q.waiting.is_empty() {
-            return None;
+    loop {
+        let next = QUEUE.with(|q| {
+            let mut q = q.borrow_mut();
+            if q.busy {
+                return None;
+            }
+            let job = q.waiting.pop_front()?;
+            q.busy = true;
+            Some(job)
+        });
+        match next {
+            None => return,
+            Some(Job::Request(req, file)) => {
+                wasm_bindgen_futures::spawn_local(async move {
+                    let id = req.id;
+                    let (result, extra) = handle(id, req.cmd, file).await;
+                    post(&Event::Answer { id, result }, extra);
+                    release();
+                });
+                return;
+            }
+            Some(Job::Turn(tx)) => match tx.send(Turn(())) {
+                Ok(()) => return,
+                // Its transfer is gone: the turn passes straight on. The
+                // Turn that came back must not run its Drop (a deferred
+                // release would free the queue for whichever job is next).
+                Err(t) => {
+                    std::mem::forget(t);
+                    QUEUE.with(|q| q.borrow_mut().busy = false);
+                    continue;
+                }
+            },
         }
-        q.busy = true;
-        Some(q.waiting.remove(0))
-    });
-    let Some((req, file)) = next else { return };
-    wasm_bindgen_futures::spawn_local(async move {
-        let id = req.id;
-        let (result, extra) = handle(id, req.cmd, file).await;
-        post(&Event::Answer { id, result }, extra);
-        QUEUE.with(|q| q.borrow_mut().busy = false);
-        pump();
+    }
+}
+
+fn release() {
+    QUEUE.with(|q| q.borrow_mut().busy = false);
+    pump();
+}
+
+/// Holds the queue for a transfer's short session step; dropping it lets
+/// the next command run.
+struct Turn(());
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        // Deferred, so a drop inside pump (unwanted turn) can't re-enter it.
+        wasm_bindgen_futures::spawn_local(async { release() });
+    }
+}
+
+async fn turn() -> Turn {
+    let (tx, rx) = futures_channel::oneshot::channel();
+    QUEUE.with(|q| q.borrow_mut().waiting.push_back(Job::Turn(tx)));
+    pump();
+    // The sender is only ever consumed by a send in pump, so this resolves.
+    // (Never make a spare Turn here: dropping it would free the queue
+    // while another job holds it.)
+    match rx.await {
+        Ok(t) => t,
+        Err(_) => unreachable!("turn sender dropped without a send"),
+    }
+}
+
+/// Tickets the page hands out are below this; the worker numbers transfers
+/// the page gave no ticket (previews) from here, so logout reaches them too.
+const OWN_TICKETS: u32 = 0x8000_0000;
+
+thread_local! {
+    static OWN_NEXT: std::cell::Cell<u32> = const { std::cell::Cell::new(OWN_TICKETS) };
+}
+
+fn cancel(ticket: u32) {
+    if ticket == 0 || ticket >= OWN_TICKETS {
+        return;
+    }
+    TRANSFERS.with(|t| match t.borrow_mut().entry(ticket) {
+        std::collections::hash_map::Entry::Occupied(e) => {
+            if let Some(c) = e.get() {
+                c.abort();
+            }
+        }
+        std::collections::hash_map::Entry::Vacant(e) => {
+            e.insert(None);
+        }
     });
 }
 
-pub(crate) fn post(ev: &Event, extra: Option<js_sys::ArrayBuffer>) {
+fn cancel_all() {
+    TRANSFERS.with(|t| {
+        let mut t = t.borrow_mut();
+        for c in t.values().flatten() {
+            c.abort();
+        }
+        // Early cancels for tickets that never started (or had finished).
+        t.retain(|_, c| c.is_some());
+    });
+}
+
+/// A transfer's abort switch, removed from the registry when dropped.
+struct Ticket {
+    ticket: u32,
+    ctl: web_sys::AbortController,
+}
+
+impl Ticket {
+    fn new(ticket: u32) -> Result<Self, p::ClientError> {
+        let ctl = web_sys::AbortController::new().map_err(|_| p::ClientError::Other("abort".into()))?;
+        let ticket = if ticket == 0 || ticket >= OWN_TICKETS {
+            OWN_NEXT.with(|n| {
+                let v = n.get();
+                n.set(v.wrapping_add(1).max(OWN_TICKETS));
+                v
+            })
+        } else {
+            ticket
+        };
+        let early = TRANSFERS.with(|t| {
+            let mut t = t.borrow_mut();
+            let early = matches!(t.get(&ticket), Some(None));
+            t.insert(ticket, Some(ctl.clone()));
+            early
+        });
+        if early {
+            ctl.abort();
+        }
+        Ok(Self { ticket, ctl })
+    }
+    fn signal(&self) -> web_sys::AbortSignal {
+        self.ctl.signal()
+    }
+    fn cancelled(&self) -> bool {
+        self.ctl.signal().aborted()
+    }
+    /// Cancelled wins over whatever error the aborted request gave.
+    fn check<T>(&self, r: Result<T, p::ClientError>) -> Result<T, p::ClientError> {
+        if self.cancelled() { Err(p::ClientError::Cancelled) } else { r }
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        TRANSFERS.with(|t| t.borrow_mut().remove(&self.ticket));
+    }
+}
+
+pub(crate) fn post(ev: &Event, extra: Option<JsValue>) {
     let scope: web_sys::DedicatedWorkerGlobalScope = js_sys::global().unchecked_into();
     let msg = Object::new();
     let bytes = Uint8Array::from(p::encode(ev).as_slice());
@@ -143,7 +304,10 @@ pub(crate) fn post(ev: &Event, extra: Option<js_sys::ArrayBuffer>) {
     let transfer = Array::of1(&bytes.buffer());
     if let Some(b) = extra {
         let _ = Reflect::set(&msg, &"b".into(), &b);
-        transfer.push(&b);
+        // Buffers move; a Blob is passed by reference (no copy either way).
+        if b.is_instance_of::<js_sys::ArrayBuffer>() {
+            transfer.push(&b);
+        }
     }
     let _ = scope.post_message_with_transfer(&msg, &transfer);
 }
@@ -240,16 +404,16 @@ fn item(s: &Session, v: &SpaceView, n: &sealstone_core::space::Node) -> p::Item 
 
 // ----- commands ---------------------------------------------------------------
 
-type Out = (p::Result<Reply>, Option<js_sys::ArrayBuffer>);
+type Out = (p::Result<Reply>, Option<JsValue>);
 
 async fn handle(id: u32, cmd: Cmd, file: JsValue) -> Out {
     let t = Fetch::new();
     match cmd {
-        Cmd::Download { space, node } => match download(&t, &space, &node).await {
-            Ok(buf) => (Ok(Reply::Bytes), Some(buf)),
+        Cmd::Download { space, node, ticket } => match download(id, ticket, &space, &node).await {
+            Ok(blob) => (Ok(Reply::Bytes), Some(blob.into())),
             Err(e) => (Err(e), None),
         },
-        Cmd::Upload { space, parent, name, mime, modified } => (upload(&t, id, &space, parent, &name, &mime, modified, file).await, None),
+        Cmd::Upload { space, parent, name, mime, modified, ticket } => (upload(id, ticket, &space, parent, &name, &mime, modified, file).await, None),
         other => (run(&t, other).await, None),
     }
 }
@@ -999,7 +1163,7 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
             })
             .await
         }
-        Cmd::Download { .. } | Cmd::Upload { .. } => Err(p::ClientError::Other("routed elsewhere".into())),
+        Cmd::Download { .. } | Cmd::Upload { .. } | Cmd::Cancel { .. } => Err(p::ClientError::Other("routed elsewhere".into())),
     }
 }
 
@@ -1013,61 +1177,98 @@ fn blob_path(space: &[u8; 32], blob: &[u8; 32]) -> String {
     format!("/spaces/{}/blobs/{}", hex::encode(space), hex::encode(blob))
 }
 
-async fn download(t: &Fetch, space: &str, node: &str) -> Result<js_sys::ArrayBuffer, p::ClientError> {
+/// The signed-in account, to make sure a transfer ends in the account it
+/// started in (someone may sign out and in as another person meanwhile).
+fn signer(s: &Session) -> [u8; 32] {
+    s.account.signing.public()
+}
+
+async fn download(id: u32, ticket: u32, space: &str, node: &str) -> Result<web_sys::Blob, p::ClientError> {
     use futures_util::stream::{self, StreamExt, TryStreamExt};
-    with_session(async |s| {
-        let sid = id32(space)?;
-        let version = s.file_version(&sid, &id16(node)?, None).map_err(map_err)?;
-        // Every chunk is checked by the decryptor, in order (hash, AEAD,
-        // size), and the whole file once more at the end, exactly as in
-        // Session::download; only the fetching runs ahead.
-        let mut dec = sealstone_core::content::Decryptor::new(&version).map_err(|e| map_err(e.into()))?;
-        let out = Uint8Array::new_with_length(version.size as u32);
-        let mut at = 0u32;
-        let blobs: Vec<[u8; 32]> = version.chunks.iter().map(|c| c.blob).collect();
+    let tk = Ticket::new(ticket)?;
+    let t = Fetch::with_signal(tk.signal());
+    let sid = id32(space)?;
+    let nid = id16(node)?;
+    // Only looking the file up needs the session; the chunks then move
+    // while other commands run.
+    let version = {
+        let _turn = turn().await;
+        tk.check(Ok(()))?;
+        with_session(async |s| s.file_version(&sid, &nid, None).map_err(map_err)).await?
+    };
+    // Every chunk is checked by the decryptor, in order (hash, AEAD,
+    // size), and the whole file once more at the end, exactly as in
+    // Session::download; only the fetching runs ahead. Checked chunks are
+    // kept as Blob parts, never as one big buffer, so the browser may keep
+    // a large file on disk instead of in memory.
+    let mut dec = sealstone_core::content::Decryptor::new(&version).map_err(|e| map_err(e.into()))?;
+    let parts = Array::new();
+    let size = version.size.max(1) as f64;
+    let mut got = 0f64;
+    let blobs: Vec<[u8; 32]> = version.chunks.iter().map(|c| c.blob).collect();
+    let r = async {
         let mut fetched = stream::iter(blobs.iter().map(|b| {
             let path = blob_path(&sid, b);
+            let t = &t;
             async move { t.get(&path).await }
         }))
         .buffered(IN_FLIGHT);
         while let Some(bytes) = fetched.try_next().await.map_err(map_err)? {
             let chunk = dec.next_chunk(&bytes).map_err(|e| map_err(e.into()))?;
-            out.subarray(at, at + chunk.len() as u32).copy_from(&chunk);
-            at += chunk.len() as u32;
+            got += chunk.len() as f64;
+            parts.push(&Uint8Array::from(chunk.as_slice()));
+            post(&Event::Progress { id, done: got / size }, None);
         }
-        dec.finish().map_err(|e| map_err(e.into()))?;
-        Ok(out.buffer())
-    })
-    .await
+        dec.finish().map_err(|e| map_err(e.into()))
+    }
+    .await;
+    tk.check(r)?;
+    let opts = web_sys::BlobPropertyBag::new();
+    opts.set_type("application/octet-stream");
+    web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &opts).map_err(|_| p::ClientError::Other("blob".into()))
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn upload(t: &Fetch, id: u32, space: &str, parent: Option<String>, name: &str, mime: &str, modified: u64, file: JsValue) -> p::Result<Reply> {
+async fn upload(id: u32, ticket: u32, space: &str, parent: Option<String>, name: &str, mime: &str, modified: u64, file: JsValue) -> p::Result<Reply> {
+    use futures_util::stream::{FuturesOrdered, StreamExt};
     let file: web_sys::Blob = file.dyn_into().map_err(|_| p::ClientError::Other("no file".into()))?;
+    let tk = Ticket::new(ticket)?;
+    let t = Fetch::with_signal(tk.signal());
     let name = nfc(name);
-    with_session(async |s| {
-        let sid = id32(space)?;
-        let parent = opt16(&parent)?;
-        sync(t, s, &sid).await?;
-        // Same name in the same folder: a new version of that file.
-        let existing =
-            s.space(&sid).and_then(|v| v.children(parent).find(|n| !v.is_hidden(&n.id) && n.name == name && matches!(n.kind, NodeKind::File(_))).map(|n| n.id));
-        if s.space(&sid).is_some_and(|v| v.children(parent).any(|n| !v.is_hidden(&n.id) && n.name == name && !matches!(n.kind, NodeKind::File(_)))) {
-            return Err(p::ClientError::NameTaken);
-        }
-        use futures_util::stream::{FuturesOrdered, StreamExt};
-        let size = file.size() as u64;
-        let mut enc = s.begin_upload(size).map_err(map_err)?;
-        let chunk = sealstone_core::content::CHUNK_SIZE as u64;
-        let mut at = 0u64;
-        let mut sent = 0u64;
-        // Up to IN_FLIGHT chunks are uploading while the next one is read
-        // and encrypted. Blobs are named by their hash, so their order on
-        // the wire does not matter; the log entry (finish_upload) lists them
-        // in order and is written only after every one has been stored.
+    let sid = id32(space)?;
+    let parent = opt16(&parent)?;
+    let size = file.size() as u64;
+    // Session steps never use the abortable transport: an abort halfway
+    // through a sync or a log write must not leave the session half-done.
+    // Cancel is checked before each of them instead.
+    let plain = Fetch::new();
+    // Start: check the name against a fresh view. Takes one turn.
+    let (who, mut enc) = {
+        let _turn = turn().await;
+        tk.check(Ok(()))?;
+        with_session(async |s| {
+            sync(&plain, s, &sid).await?;
+            if s.space(&sid).is_some_and(|v| v.children(parent).any(|n| !v.is_hidden(&n.id) && n.name == name && !matches!(n.kind, NodeKind::File(_)))) {
+                return Err(p::ClientError::NameTaken);
+            }
+            Ok((signer(s), s.begin_upload(size).map_err(map_err)?))
+        })
+        .await?
+    };
+    let chunk = sealstone_core::content::CHUNK_SIZE as u64;
+    let mut at = 0u64;
+    let mut sent = 0u64;
+    // Up to IN_FLIGHT chunks are uploading while the next one is read and
+    // encrypted, outside the queue. Blobs are named by their hash, so their
+    // order on the wire does not matter; the log entry (finish_upload) lists
+    // them in order and is written only after every one has been stored.
+    let r: p::Result<()> = async {
         let mut puts = FuturesOrdered::new();
         loop {
             if at < size {
+                if tk.cancelled() {
+                    return Err(p::ClientError::Cancelled);
+                }
                 let end = (at + chunk).min(size);
                 let part = file.slice_with_f64_and_f64(at as f64, end as f64).map_err(|_| p::ClientError::Other("read".into()))?;
                 let buf = wasm_bindgen_futures::JsFuture::from(part.array_buffer()).await.map_err(|_| p::ClientError::Other("read".into()))?;
@@ -1075,6 +1276,7 @@ async fn upload(t: &Fetch, id: u32, space: &str, parent: Option<String>, name: &
                 let (blob, ct) = enc.next_chunk(&bytes).map_err(|e| map_err(e.into()))?;
                 let path = blob_path(&sid, &blob);
                 let len = end - at;
+                let t = &t;
                 puts.push_back(async move { t.put(&path, ct).await.map(|_| len) });
                 at = end;
                 if puts.len() < IN_FLIGHT && at < size {
@@ -1086,10 +1288,29 @@ async fn upload(t: &Fetch, id: u32, space: &str, parent: Option<String>, name: &
                     sent += r.map_err(map_err)?;
                     post(&Event::Progress { id, done: if size == 0 { 1.0 } else { sent as f64 / size as f64 } }, None);
                 }
-                None => break,
+                None => return Ok(()),
             }
         }
-        let nid = s.finish_upload(t, &sid, parent, &name, existing, enc, mime, modified).await.map_err(map_err)?;
+    }
+    .await;
+    tk.check(r)?;
+    // End: record the file in the space's log. Takes one more turn. The
+    // name is looked up again: the folder may have changed meanwhile. Past
+    // this check the upload can no longer be cancelled.
+    let _turn = turn().await;
+    tk.check(Ok(()))?;
+    with_session(async |s| {
+        if signer(s) != who {
+            return Err(p::ClientError::SignedOut);
+        }
+        sync(&plain, s, &sid).await?;
+        let v = s.space(&sid).ok_or(p::ClientError::NotAllowed)?;
+        if v.children(parent).any(|n| !v.is_hidden(&n.id) && n.name == name && !matches!(n.kind, NodeKind::File(_))) {
+            return Err(p::ClientError::NameTaken);
+        }
+        // Same name in the same folder: a new version of that file.
+        let existing = v.children(parent).find(|n| !v.is_hidden(&n.id) && n.name == name && matches!(n.kind, NodeKind::File(_))).map(|n| n.id);
+        let nid = s.finish_upload(&plain, &sid, parent, &name, existing, enc, mime, modified).await.map_err(map_err)?;
         let v = s.space(&sid).ok_or(p::ClientError::NotAllowed)?;
         let n = v.nodes.get(&nid).ok_or(p::ClientError::Other("file".into()))?;
         Ok(Reply::Item(item(s, v, n)))

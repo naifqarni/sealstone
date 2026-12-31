@@ -41,7 +41,7 @@ web-sys = { version = "0.3", features = [
   "MediaQueryList", "Worker", "MessageEvent", "DedicatedWorkerGlobalScope", "WorkerGlobalScope",
   "WorkerLocation", "Request", "RequestInit", "RequestCredentials", "Response", "Headers",
   "IdbFactory", "IdbDatabase", "IdbOpenDbRequest", "IdbRequest", "IdbObjectStore", "IdbTransaction",
-  "IdbTransactionMode", "IdbVersionChangeEvent", "Crypto", "SubtleCrypto", "CryptoKey", "AesGcmParams",
+  "IdbTransactionMode", "AbortController", "AbortSignal", "BeforeUnloadEvent", "Event", "CssStyleDeclaration", "DomTokenList", "IdbVersionChangeEvent", "Crypto", "SubtleCrypto", "CryptoKey", "AesGcmParams",
   "AesKeyGenParams", "WorkerNavigator", "History", "Location", "RequestRedirect", "RequestCache", "IdbRequestReadyState",
 ] }
 
