@@ -257,5 +257,7 @@ async fn memory_between_sign_ins() {
     }
     let mut s3 = ready(Session::login(&d, cfg.clone(), "sara", PW, Some(&laptop)).await);
     s3.import_trust(&forked).unwrap();
-    assert!(s3.sync_all(&d).await.is_err());
+    // Only those spaces are marked; sync and sign-in carry on.
+    s3.sync_all(&d).await.unwrap();
+    assert!(forked.heads.iter().all(|h| s3.space_error(&h.0.0).is_some()));
 }
