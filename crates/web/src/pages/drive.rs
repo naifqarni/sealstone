@@ -396,7 +396,7 @@ pub fn Drive() -> impl IntoView {
                             </label>
                         </Show>
                         <IntegrityChip integrity=integrity/>
-                        {move || this_space.get().filter(|s| !s.personal).map(|s| view! { <MembersButton space=s/> })}
+                        {move || this_space.get().filter(|s| !s.personal && !s.broken).map(|s| view! { <MembersButton space=s/> })}
                         <Show when=move || can_write.get()>
                             <button class="secondary" on:click=move |_| dialog.set(Dialog::NewFolder)>
                                 <I icon=Icon::FolderPlus/><span class="btn-label">{tr(K::NewFolder)}</span>

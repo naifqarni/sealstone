@@ -53,6 +53,9 @@ pub struct Space {
     pub personal: bool,
     pub your_role: Role,
     pub member_count: usize,
+    /// The space failed its security checks: shown, but marked, and never opened as if fine.
+    #[serde(default)]
+    pub broken: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
