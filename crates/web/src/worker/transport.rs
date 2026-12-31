@@ -28,9 +28,17 @@ impl Fetch {
     /// asks (Retry-After, 1 to 20 s) and tries again, up to 3 times. A
     /// refused request had no effect, so trying again is safe for writes too.
     async fn send(&self, method: &str, path: &str, body: Option<Vec<u8>>) -> Result<Vec<u8>> {
+        // The body goes as a Blob: Chromium sends a typed-array body through
+        // a slow copy path (about 170 ms per 4 MiB, and parallel requests
+        // queue behind each other), while a Blob is handed to the network
+        // stack whole (about 12 ms). Made once, it also serves every retry.
+        let body = match body {
+            Some(b) => Some(to_blob(&b)?),
+            None => None,
+        };
         let mut tries = 0;
         loop {
-            match self.send_inner(method, path, body.clone()).await {
+            match self.send_inner(method, path, body.as_ref()).await {
                 Err((_, Some(secs))) if tries < 3 => {
                     tries += 1;
                     let ms = (secs.clamp(1, 20) * 1000) as u32 + (js_sys::Math::random() * 500.0) as u32;
@@ -43,7 +51,7 @@ impl Fetch {
     }
 
     /// One try. On 429 the error carries the wait the server asked for.
-    async fn send_inner(&self, method: &str, path: &str, body: Option<Vec<u8>>) -> std::result::Result<Vec<u8>, (ClientError, Option<u64>)> {
+    async fn send_inner(&self, method: &str, path: &str, body: Option<&web_sys::Blob>) -> std::result::Result<Vec<u8>, (ClientError, Option<u64>)> {
         // Paths come from the core and never carry another origin.
         if !path.starts_with('/') || path.starts_with("//") {
             return Err((ClientError::Network("bad path".into()), None));
@@ -66,8 +74,7 @@ impl Fetch {
         }
         init.set_headers(&headers);
         if let Some(b) = body {
-            let arr = Uint8Array::from(b.as_slice());
-            init.set_body(&arr);
+            init.set_body(b);
         }
         let url = format!("{}{}", self.base, path);
         let scope: web_sys::WorkerGlobalScope = js_sys::global().unchecked_into();
@@ -88,6 +95,11 @@ impl Fetch {
         let wait = (status == 429).then(|| resp.headers().get("Retry-After").ok().flatten().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(2));
         Err((ClientError::Server { status, code, message }, wait))
     }
+}
+
+fn to_blob(bytes: &[u8]) -> Result<web_sys::Blob> {
+    let parts = js_sys::Array::of1(&Uint8Array::from(bytes));
+    web_sys::Blob::new_with_u8_array_sequence(&parts).map_err(|_| ClientError::Network("body".into()))
 }
 
 impl Transport for Fetch {

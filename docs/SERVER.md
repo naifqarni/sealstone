@@ -91,10 +91,15 @@ location / {
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection $connection_upgrade; # map $http_upgrade, see nginx docs
     client_max_body_size 16m;
+    client_body_buffer_size 2m;  # uploads: see below
     proxy_read_timeout 120s;
     proxy_buffering off;
 }
+# In the same server block (not valid inside location):
+http2_body_preread_size 1m;
 ```
+
+Keep `client_body_buffer_size 2m` and `http2_body_preread_size 1m` when nginx serves HTTP/2. Files go up in 4 MiB pieces, and over HTTP/2 nginx lets the browser send only as much of each piece as these buffers hold before waiting a round trip for more. With nginx's defaults (16 KB and 64 KB) a single upload stream crawls at about 64 KB per round trip, under 1 MB/s at 70 ms. With these values a 180 MB file goes at the line's speed. Caddy's defaults are fine.
 
 nginx takes `client_header_timeout` from the default server of the address and port, before it knows which site is asked for. So set it at `http` level or in that default server (`client_header_timeout 15s;`); inside the Sealstone `server` block it has no effect. Caddy's `servers { timeouts { read_header 15s } }` in the global options does the same.
 
