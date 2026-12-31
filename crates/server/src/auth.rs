@@ -626,7 +626,6 @@ pub async fn recovery_start(State(state): State<AppState>, ip: ClientIp, Pc(req)
     identity::check_username(&req.username).map_err(|_| ApiError::BadRequest("username"))?;
     check(&state.limits.auth_per_user, &(req.username.clone(), rate_key(ip.0)))?;
     let c = crypto::random::<32>();
-    sqlx::query("DELETE FROM recovery_challenges WHERE expires_at <= now()").execute(&state.db).await?;
     sqlx::query("INSERT INTO recovery_challenges (challenge, username, expires_at) VALUES ($1,$2,$3)")
         .bind(&c[..])
         .bind(&req.username)

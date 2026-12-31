@@ -186,8 +186,8 @@ pub struct DeviceClaimChallenge {
 }
 
 /// `POST /devices/claim`: the opened nonce and the device's login key,
-/// which signs `device_login_message(username, nonce[..16], device_id,
-/// server_id)`. Works once per device, only while it has no login key.
+/// which signs [`device_claim_message`]. Works once per device, only while
+/// it has no login key.
 /// Answered with the session's [`SessionInfo`], now bound to the device.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct DeviceClaim {
@@ -199,6 +199,30 @@ pub struct DeviceClaim {
     pub login_pk: [u8; 32],
     #[serde(with = "fixed")]
     pub proof: [u8; 64],
+}
+
+pub const DEVICE_CLAIM_LABEL: &str = "sealstone/v1/device-claim-proof";
+
+/// What a device signs to claim its login key: its own label, so a claim
+/// signature never passes as a sign-in proof or the reverse, and it binds
+/// the key being registered.
+pub fn device_claim_message(username: &str, nonce: &[u8; 32], device_id: &DeviceId, login_pk: &[u8; 32], server_id: &str) -> Vec<u8> {
+    crate::fixed::encode(&(username, nonce, device_id, login_pk, server_id))
+}
+
+pub fn device_claim_proof(key: &crypto::SigningKey, username: &str, nonce: &[u8; 32], device_id: &DeviceId, server_id: &str) -> [u8; 64] {
+    key.sign(DEVICE_CLAIM_LABEL, &device_claim_message(username, nonce, device_id, &key.public(), server_id))
+}
+
+pub fn verify_device_claim(
+    login_pk: &[u8; 32],
+    username: &str,
+    nonce: &[u8; 32],
+    device_id: &DeviceId,
+    server_id: &str,
+    sig: &[u8; 64],
+) -> Result<(), crate::Error> {
+    crypto::verify(login_pk, DEVICE_CLAIM_LABEL, &device_claim_message(username, nonce, device_id, login_pk, server_id), sig)
 }
 
 pub fn claim_context(username: &str, device_id: &DeviceId) -> Vec<u8> {
@@ -451,6 +475,8 @@ pub struct PendingDevice {
     pub name: String,
     #[serde(with = "fixed::vec")]
     pub kem_pk: Vec<u8>,
+    #[serde(with = "fixed")]
+    pub login_pk: [u8; 32],
     pub created_at: u64,
     pub expires_at: u64,
 }

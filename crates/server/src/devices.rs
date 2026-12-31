@@ -99,21 +99,22 @@ pub async fn request(State(state): State<AppState>, s: Session, ip: ClientIp, Pc
 /// GET /devices/requests: pending requests, for approved devices.
 pub async fn pending(State(state): State<AppState>, s: Session) -> ApiResult<Pc<api::PendingDeviceList>> {
     need_device(&s)?;
-    type Row = (Vec<u8>, Vec<u8>, String, Vec<u8>, OffsetDateTime, OffsetDateTime);
+    type Row = (Vec<u8>, Vec<u8>, String, Vec<u8>, Vec<u8>, OffsetDateTime, OffsetDateTime);
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT id, device_id, name, kem_pk, created_at, expires_at FROM device_requests
-          WHERE account_id = $1 AND NOT approved AND expires_at > now() ORDER BY created_at",
+        "SELECT id, device_id, name, kem_pk, login_pk, created_at, expires_at FROM device_requests
+          WHERE account_id = $1 AND NOT approved AND login_pk IS NOT NULL AND expires_at > now() ORDER BY created_at",
     )
     .bind(s.account_id)
     .fetch_all(&state.db)
     .await?;
     let mut requests = Vec::with_capacity(rows.len());
-    for (id, dev, name, kem_pk, c, e) in rows {
+    for (id, dev, name, kem_pk, login_pk, c, e) in rows {
         requests.push(api::PendingDevice {
             request_id: id.try_into().map_err(|_| ApiError::Internal(anyhow::anyhow!("request id")))?,
             device_id: dev.try_into().map_err(|_| ApiError::Internal(anyhow::anyhow!("device id")))?,
             name,
             kem_pk,
+            login_pk: login_pk.try_into().map_err(|_| ApiError::Internal(anyhow::anyhow!("login_pk")))?,
             created_at: unix(c),
             expires_at: unix(e),
         });
@@ -150,6 +151,9 @@ pub async fn approve(
     // The new version is the current one plus this device at the end, with
     // the same account keys: nothing else may change on an approval.
     let (p, n) = (&prev.identity, &req.record.identity);
+    if prev.device(&device_id).is_some() {
+        return Err(ApiError::Conflict("device_exists"));
+    }
     let mut want = p.devices.clone();
     want.push(identity::DeviceKey { device_id, kem_pk });
     if n.devices != want || n.sign_pk != p.sign_pk || n.kem_pk != p.kem_pk || n.recovery_sign_pk != p.recovery_sign_pk || n.recovery_kem_pk != p.recovery_kem_pk
@@ -262,11 +266,13 @@ pub async fn claim(State(state): State<AppState>, s: Session, ip: ClientIp, Pc(r
         .fetch_optional(&mut *tx)
         .await?;
     let ok = row.is_some_and(|(d, n)| crypto::ct_eq(&d, &req.device_id) & crypto::ct_eq(&n, &req.nonce));
-    let id16: [u8; 16] = req.nonce[..16].try_into().expect("16 bytes");
-    if !ok || api::verify_device_login(&req.login_pk, &s.username, &id16, &req.device_id, &state.cfg.log_origin, &req.proof).is_err() {
+    if !ok || api::verify_device_claim(&req.login_pk, &s.username, &req.nonce, &req.device_id, &state.cfg.log_origin, &req.proof).is_err() {
         tx.commit().await?;
         return Err(ApiError::Denied("claim_failed"));
     }
+    // Still in the current logged identity (not removed since the start).
+    let current = crate::identities::current_for_update(&mut tx, s.account_id).await?;
+    let listed = current.device(&req.device_id).is_some();
     let set = sqlx::query("UPDATE devices SET login_pk = $3, last_seen_at = now() WHERE account_id = $1 AND device_id = $2 AND login_pk IS NULL")
         .bind(s.account_id)
         .bind(&req.device_id[..])
@@ -280,7 +286,7 @@ pub async fn claim(State(state): State<AppState>, s: Session, ip: ClientIp, Pc(r
         .execute(&mut *tx)
         .await?
         .rows_affected();
-    if set != 1 || bound != 1 {
+    if !listed || set != 1 || bound != 1 {
         // Keep the claim used up, but change nothing else.
         drop(tx);
         sqlx::query("DELETE FROM device_claims WHERE session_id = $1").bind(s.id).execute(&state.db).await?;

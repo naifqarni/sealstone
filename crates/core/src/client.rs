@@ -391,8 +391,7 @@ impl Session {
             && let Ok(c) = call::<_, _, api::DeviceClaimChallenge>(t, "/devices/claim/start", &api::DeviceClaimStart { device_id: d.device_id }).await
         {
             let nonce = d.open_claim(&c.sealed)?;
-            let id16: [u8; 16] = nonce[..16].try_into().expect("16 bytes");
-            let proof = api::device_login_proof(&d.login_key(), username, &id16, &d.device_id, config.server_id());
+            let proof = api::device_claim_proof(&d.login_key(), username, &nonce, &d.device_id, config.server_id());
             info = call(t, "/devices/claim", &api::DeviceClaim { device_id: d.device_id, nonce, login_pk: d.login_pk(), proof }).await?;
         }
         if info.identity.identity.username != username {
@@ -818,7 +817,7 @@ impl Session {
     pub async fn approve_device<T: Transport>(&mut self, t: &T, req: &api::PendingDevice, typed_code: &str) -> Result<()> {
         let typed = account::parse_approval_code(typed_code)?;
         let user = self.account.username.clone();
-        let want = account::approval_code(&user, &req.request_id, &req.device_id, &req.kem_pk, &req.name);
+        let want = account::approval_code(&user, &req.request_id, &req.device_id, &req.kem_pk, &req.login_pk, &req.name);
         if !crypto::ct_eq(&typed, &want) {
             return Err(ClientError::NotAllowed { code: "device_code_mismatch", message: "That code doesn't match this request. Don't approve it." });
         }
@@ -964,7 +963,8 @@ impl Pending {
             &api::DeviceRequest { device_id: device.device_id, name: name.clone(), kem_pk: kem_pk.clone(), login_pk: device.login_pk() },
         )
         .await?;
-        let code = account::display_approval_code(&account::approval_code(&self.username, &r.request_id, &device.device_id, &kem_pk, &name));
+        let code =
+            account::display_approval_code(&account::approval_code(&self.username, &r.request_id, &device.device_id, &kem_pk, &device.login_pk(), &name));
         self.request = Some(PendingRequest { id: r.request_id, device, code: code.clone(), expires_at: r.expires_at });
         Ok(code)
     }

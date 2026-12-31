@@ -44,6 +44,7 @@ struct DevRequest {
     device_id: api::DeviceId,
     name: String,
     kem_pk: Vec<u8>,
+    login_pk: [u8; 32],
     approved: bool,
 }
 
@@ -417,11 +418,20 @@ impl Device {
             }
             ("POST", ["recovery", "start"]) => {
                 let r: api::RecoveryStart = dec(&body)?;
-                let u = s.users.get(&r.username).ok_or(err(404, "not_found"))?;
-                let (identity, recovery_bundle) = (u.identity.clone(), u.rec.clone());
                 let c: [u8; 32] = crypto::random();
                 s.challenges.insert(c, r.username);
-                ok(&api::RecoveryChallenge { challenge: c, identity, recovery_bundle })
+                ok(&api::Challenge { challenge: c })
+            }
+            ("POST", ["recovery", "open"]) => {
+                let r: api::RecoveryOpen = dec(&body)?;
+                let wrong = || err(403, "recovery_code_wrong");
+                if s.challenges.get(&r.challenge) != Some(&r.username) {
+                    return Err(wrong());
+                }
+                let u = s.users.get(&r.username).ok_or_else(wrong)?;
+                api::verify_account_proof(&u.identity.identity.recovery_sign_pk, &r.username, &r.challenge, "recovery-open", &[], &r.signature)
+                    .map_err(|_| wrong())?;
+                ok(&api::RecoveryChallenge { challenge: r.challenge, identity: u.identity.clone(), recovery_bundle: u.rec.clone() })
             }
             ("POST", ["recovery", "register-start"]) => {
                 let r: api::RecoveryRegisterStart = dec(&body)?;
@@ -604,7 +614,10 @@ impl Device {
                     return Err(err(429, "too_many_requests"));
                 }
                 let id: [u8; 16] = crypto::random();
-                s.requests.insert(id, DevRequest { user: u, token: tok, device_id: r.device_id, name: r.name, kem_pk: r.kem_pk, approved: false });
+                s.requests.insert(
+                    id,
+                    DevRequest { user: u, token: tok, device_id: r.device_id, name: r.name, kem_pk: r.kem_pk, login_pk: r.login_pk, approved: false },
+                );
                 ok(&api::DeviceRequestCreated { request_id: id, expires_at: now() + 600 })
             }
             ("GET", ["devices", "requests"]) => {
@@ -622,6 +635,7 @@ impl Device {
                         device_id: q.device_id,
                         name: q.name.clone(),
                         kem_pk: q.kem_pk.clone(),
+                        login_pk: q.login_pk,
                         created_at: now(),
                         expires_at: now() + 600,
                     })

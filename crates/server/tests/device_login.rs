@@ -196,3 +196,51 @@ async fn reload_secret_lives_with_the_session() {
     assert_eq!(status(d.get("/session/reload-secret").await), 401);
     assert_eq!(status(srv.device().get("/session/reload-secret").await), 401);
 }
+
+async fn start(t: &common::TestDevice, id: api::DeviceId) -> sealstone_core::client::Result<Vec<u8>> {
+    t.post("/devices/claim/start", fixed::encode(&api::DeviceClaimStart { device_id: id })).await
+}
+
+/// A claim works once, only with the nonce it was given, and only for a
+/// device without a login key that is still in the logged identity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn device_claim_rules() {
+    let srv = TestServer::start().await;
+    let (_d, _s, dev) = signup(&srv).await;
+    let finish = |nonce: [u8; 32]| {
+        let proof = api::device_claim_proof(&dev.login_key(), "sara", &nonce, &dev.device_id, common::ORIGIN_LOG);
+        fixed::encode(&api::DeviceClaim { device_id: dev.device_id, nonce, login_pk: dev.login_pk(), proof })
+    };
+    // A device that already has a login key: nothing to claim.
+    let anon = srv.device();
+    let Login::NeedsApproval(_) = Session::login(&anon, srv.cfg.clone(), "sara", PW, None).await.unwrap() else { panic!() };
+    assert_eq!(status(start(&anon, dev.device_id).await), 404);
+    // A device id that isn't in the identity.
+    sqlx::query("UPDATE devices SET login_pk = NULL").execute(&srv.state.db).await.unwrap();
+    assert_eq!(status(start(&anon, [9; 16]).await), 404);
+
+    // The right nonce once; a second use or a stale nonce is refused.
+    let c: api::DeviceClaimChallenge = fixed::decode(&start(&anon, dev.device_id).await.unwrap()).unwrap();
+    let nonce = dev.open_claim(&c.sealed).unwrap();
+    assert_eq!(status(anon.post("/devices/claim", finish([1; 32])).await), 403);
+    assert_eq!(status(anon.post("/devices/claim", finish(nonce)).await), 403, "the failed try used the claim up");
+    let c: api::DeviceClaimChallenge = fixed::decode(&start(&anon, dev.device_id).await.unwrap()).unwrap();
+    let nonce = dev.open_claim(&c.sealed).unwrap();
+    sqlx::query("UPDATE device_claims SET expires_at = now() - interval '1 second'").execute(&srv.state.db).await.unwrap();
+    assert_eq!(status(anon.post("/devices/claim", finish(nonce)).await), 403, "expired");
+    // A sign-in proof can't stand in for a claim proof.
+    let c: api::DeviceClaimChallenge = fixed::decode(&start(&anon, dev.device_id).await.unwrap()).unwrap();
+    let nonce = dev.open_claim(&c.sealed).unwrap();
+    let login_proof = api::device_login_proof(&dev.login_key(), "sara", nonce[..16].try_into().unwrap(), &dev.device_id, common::ORIGIN_LOG);
+    let body = fixed::encode(&api::DeviceClaim { device_id: dev.device_id, nonce, login_pk: dev.login_pk(), proof: login_proof });
+    assert_eq!(status(anon.post("/devices/claim", body).await), 403);
+    // And the real thing.
+    let c: api::DeviceClaimChallenge = fixed::decode(&start(&anon, dev.device_id).await.unwrap()).unwrap();
+    let nonce = dev.open_claim(&c.sealed).unwrap();
+    let info: api::SessionInfo = fixed::decode(&anon.post("/devices/claim", finish(nonce)).await.unwrap()).unwrap();
+    assert!(info.device.is_some());
+    // Now claimed: another browser can't claim it again.
+    let other = srv.device();
+    let Login::NeedsApproval(_) = Session::login(&other, srv.cfg.clone(), "sara", PW, None).await.unwrap() else { panic!() };
+    assert_eq!(status(start(&other, dev.device_id).await), 404);
+}
