@@ -164,6 +164,25 @@ impl DeviceState {
         KemSecret::from_seed(*k.as_bytes())
     }
 
+    /// The device's sign-in key (REV-04): proves at sign-in that this
+    /// browser holds the device, not only its id. Its own label, so it
+    /// shares nothing with the bundle key.
+    pub fn login_key(&self) -> crypto::SigningKey {
+        let k = crypto::hkdf(&self.secret, &self.device_id, "sealstone/v1/device-login-key", &[]);
+        crypto::SigningKey::from_seed(*k.as_bytes())
+    }
+
+    pub fn login_pk(&self) -> [u8; 32] {
+        self.login_key().public()
+    }
+
+    /// Opens a device-claim challenge (`/devices/claim/start`), for a device
+    /// approved before devices had login keys.
+    pub fn open_claim(&self, sealed: &[u8]) -> Result<[u8; 32], Error> {
+        let n = crypto::kem_open(&self.kem(), sealed, &crate::api::claim_context(&self.username, &self.device_id))?;
+        n.as_slice().try_into().map_err(|_| Error::Malformed("claim nonce"))
+    }
+
     /// The public half, as listed in the account's identity.
     pub fn public(&self) -> DeviceKey {
         DeviceKey { device_id: self.device_id, kem_pk: self.kem().public().to_vec() }

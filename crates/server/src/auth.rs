@@ -64,14 +64,17 @@ pub async fn put_device(tx: &mut sqlx::PgConnection, account_id: i64, d: &api::D
     if n >= limits::MAX_DEVICES_PER_ACCOUNT {
         return Err(ApiError::Conflict("too_many_devices"));
     }
+    crypto::check_sign_pk(&d.login_pk).map_err(|_| ApiError::BadRequest("login_pk"))?;
     sqlx::query(
-        "INSERT INTO devices (account_id, device_id, name, bundle_sealed) VALUES ($1,$2,$3,$4)
-         ON CONFLICT (account_id, device_id) DO UPDATE SET name = EXCLUDED.name, bundle_sealed = EXCLUDED.bundle_sealed, last_seen_at = now()",
+        "INSERT INTO devices (account_id, device_id, name, bundle_sealed, login_pk) VALUES ($1,$2,$3,$4,$5)
+         ON CONFLICT (account_id, device_id) DO UPDATE SET name = EXCLUDED.name, bundle_sealed = EXCLUDED.bundle_sealed,
+           login_pk = EXCLUDED.login_pk, last_seen_at = now()",
     )
     .bind(account_id)
     .bind(&d.device_id[..])
     .bind(&d.name)
     .bind(&d.bundle.0)
+    .bind(&d.login_pk[..])
     .execute(&mut *tx)
     .await?;
     Ok(())
@@ -237,13 +240,15 @@ pub async fn signup_finish(State(state): State<AppState>, ip: ClientIp, headers:
         .bind(account_id)
         .execute(&mut *tx)
         .await?;
+    // The new account's own row: nobody else can hold its lock yet.
+    crate::spaces::charge_entry(&mut tx, &genesis.space, req.personal_space.len()).await?;
     let entry_index = crate::spaces::store_entry(&mut tx, &mut log, &genesis.space, 0, genesis.epoch, &req.personal_space, &genesis.hash, account_id).await?;
     put_device(&mut tx, account_id, &req.device).await?;
 
     let ua = user_agent(&headers);
     let ns = session::create(&state, &mut tx, account_id, Some(req.device.device_id), &ua, &ip.0.to_string()).await?;
     audit(&mut *tx, Some(account_id), "signup", &ip, "").await;
-    let known = session::known_device_cookie(&state, &req.username);
+    let known = session::known_device_cookie(&state, &req.username, &session::password_tag(&mut *tx, &req.username).await?);
     let info = session_info(&mut tx, account_id, ns.id).await?;
     tx.commit().await?;
     log.committed();
@@ -297,7 +302,14 @@ async fn opaque_login_start(
     purpose: &str,
     session: Option<Uuid>,
 ) -> ApiResult<api::LoginStartResponse> {
-    check(&state.limits.auth_per_user, &req.username)?;
+    // Only well-formed requests count against the account (REV-09).
+    let msg = CredentialRequest::<Suite>::deserialize(&req.credential_request).map_err(opaque_err)?;
+    // Per username and source, so strangers elsewhere can't use up the
+    // owner's sign-ins; known devices and signed-in re-checks are exempt
+    // (the failure counter below still caps guessing).
+    if !known_device {
+        check(&state.limits.auth_per_user, &(req.username.clone(), rate_key(ip.0)))?;
+    }
     // With OPAQUE a wrong password is detected on the device, which then never
     // finishes; so every start counts as a failure until a finish succeeds.
     state.limits.failures.check(&req.username, ip.0, known_device)?;
@@ -311,7 +323,6 @@ async fn opaque_login_start(
         // Unknown name: opaque-ke answers with a fake record, indistinguishable from a real one.
         None => (None, None),
     };
-    let msg = CredentialRequest::<Suite>::deserialize(&req.credential_request).map_err(opaque_err)?;
     let params = ServerLoginParameters { context: Some(cauth::CONTEXT), identifiers: cauth::identifiers(&req.username, server_id(state)) };
     let r = ServerLogin::start(&mut cauth::rng(), &state.keys.opaque, file, msg, req.username.as_bytes(), params).map_err(opaque_err)?;
     let login_id = crypto::random::<16>();
@@ -331,7 +342,7 @@ async fn opaque_login_start(
 
 /// Finishes an OPAQUE login. Returns the account id if the password was right.
 /// The attempt is deleted whatever happens (single use).
-async fn opaque_login_finish(state: &AppState, ip: &ClientIp, req: &api::LoginFinish, purpose: &str, session: Option<Uuid>) -> ApiResult<i64> {
+async fn opaque_login_finish(state: &AppState, ip: &ClientIp, req: &api::LoginFinish, purpose: &str, session: Option<Uuid>) -> ApiResult<(i64, String)> {
     type AttemptRow = (String, Option<i64>, Vec<u8>, String, Option<Uuid>);
     let row: Option<AttemptRow> =
         sqlx::query_as("DELETE FROM login_attempts WHERE id = $1 AND expires_at > now() RETURNING username, account_id, state, purpose, session_id")
@@ -351,7 +362,7 @@ async fn opaque_login_finish(state: &AppState, ip: &ClientIp, req: &api::LoginFi
         return Err(ApiError::Unauthorized);
     };
     state.limits.failures.succeeded(&username, ip.0);
-    Ok(account_id)
+    Ok((account_id, username))
 }
 
 pub async fn login_start(
@@ -363,36 +374,41 @@ pub async fn login_start(
     check(&state.limits.auth_per_ip, &rate_key(ip.0))?;
     // Reject malformed names without touching the per-user bucket table.
     identity::check_username(&req.username).map_err(|_| ApiError::BadRequest("username"))?;
-    let known = session::is_known_device(&state, &headers, &req.username);
+    let known = session::is_known_device(&state, &headers, &req.username, &session::password_tag(&state.db, &req.username).await?);
     Ok(Pc(opaque_login_start(&state, &ip, known, &req, "login", None).await?))
 }
 
 pub async fn login_finish(State(state): State<AppState>, ip: ClientIp, headers: HeaderMap, Pc(req): Pc<api::LoginFinish>) -> ApiResult<Response> {
     check(&state.limits.auth_per_ip, &rate_key(ip.0))?;
-    let account_id = opaque_login_finish(&state, &ip, &req, "login", None).await?;
+    let (account_id, username) = opaque_login_finish(&state, &ip, &req, "login", None).await?;
     let mut tx = state.db.begin().await?;
-    // Bind the session to the device only if it is one of this account's.
-    let device = match req.device_id {
-        Some(d) => sqlx::query_as::<_, (i32,)>("SELECT 1 FROM devices WHERE account_id = $1 AND device_id = $2")
-            .bind(account_id)
-            .bind(&d[..])
-            .fetch_optional(&mut *tx)
-            .await?
-            .map(|_| d),
-        None => None,
+    // Bind the session to the device only if it is one of this account's
+    // and the browser proves it holds the device's login key (REV-04). A
+    // device id is public, so the password alone gets a session without a
+    // device, like a new browser. Devices without a stored key (approved
+    // before keys existed) prove themselves once at /devices/claim.
+    let device = match (req.device_id, req.device_proof) {
+        (Some(d), Some(proof)) => {
+            let pk: Option<(Option<Vec<u8>>,)> = sqlx::query_as("SELECT login_pk FROM devices WHERE account_id = $1 AND device_id = $2")
+                .bind(account_id)
+                .bind(&d[..])
+                .fetch_optional(&mut *tx)
+                .await?;
+            pk.and_then(|(pk,)| pk)
+                .and_then(|pk| <[u8; 32]>::try_from(pk.as_slice()).ok())
+                .filter(|pk| api::verify_device_login(pk, &username, &req.login_id, &d, server_id(&state), &proof).is_ok())
+                .map(|_| d)
+        }
+        _ => None,
     };
     let ns = session::create(&state, &mut tx, account_id, device, &user_agent(&headers), &ip.0.to_string()).await?;
     audit(&mut *tx, Some(account_id), "login", &ip, if device.is_some() { "" } else { "new device" }).await;
     let info = session_info(&mut tx, account_id, ns.id).await?;
     tx.commit().await?;
     let mut resp = with_cookie(&state, &ns.token, info);
-    resp.headers_mut().append(header::SET_COOKIE, session::known_device_cookie(&state, &info_username(&state, account_id).await?));
+    let tag = session::password_tag(&state.db, &username).await?;
+    resp.headers_mut().append(header::SET_COOKIE, session::known_device_cookie(&state, &username, &tag));
     Ok(resp)
-}
-
-async fn info_username(state: &AppState, account_id: i64) -> ApiResult<String> {
-    let (u,): (String,) = sqlx::query_as("SELECT username FROM accounts WHERE id = $1").bind(account_id).fetch_one(&state.db).await?;
-    Ok(u)
 }
 
 /// POST /reauth/start: the signed-in person types their password again
@@ -410,7 +426,7 @@ pub async fn reauth_start(State(state): State<AppState>, s: Session, ip: ClientI
 /// /password/start and /password/finish, bound to this session.
 pub async fn reauth_finish(State(state): State<AppState>, s: Session, ip: ClientIp, Pc(req): Pc<api::LoginFinish>) -> ApiResult<Pc<api::Challenge>> {
     check(&state.limits.auth_per_ip, &rate_key(ip.0))?;
-    let account_id = opaque_login_finish(&state, &ip, &req, "reauth", Some(s.id)).await?;
+    let (account_id, _) = opaque_login_finish(&state, &ip, &req, "reauth", Some(s.id)).await?;
     if account_id != s.account_id {
         return Err(ApiError::Forbidden);
     }
@@ -450,6 +466,13 @@ pub async fn session_info(db: &mut sqlx::PgConnection, account_id: i64, session_
 }
 
 /// GET /session: the same answer as sign-in, for a page reload.
+/// GET /session/reload-secret. Derived from the server secret and the
+/// session id, so nothing is stored: once the session is gone (sign-out,
+/// expiry, revocation) no request can get it again.
+pub async fn reload_secret(State(state): State<AppState>, s: Session) -> Pc<api::ReloadSecret> {
+    Pc(api::ReloadSecret { secret: state.keys.prf("sealstone/v1/session-reload-secret", &[s.id.as_bytes()]) })
+}
+
 pub async fn session_info_handler(State(state): State<AppState>, s: Session) -> ApiResult<Pc<api::SessionInfo>> {
     let mut conn = state.db.acquire().await?;
     Ok(Pc(session_info(&mut conn, s.account_id, s.id).await?))
@@ -503,8 +526,13 @@ pub async fn revoke_session(State(state): State<AppState>, Device(s): Device, ip
 
 async fn new_challenge(state: &AppState, purpose: &str, account_id: i64, session: Option<Uuid>) -> ApiResult<[u8; 32]> {
     let c = crypto::random::<32>();
-    // At most a handful outstanding per account and purpose, so recovery
-    // requests by strangers can't evict the owner's password change.
+    put_challenge(state, &c, purpose, account_id, session).await?;
+    Ok(c)
+}
+
+async fn put_challenge(state: &AppState, c: &[u8; 32], purpose: &str, account_id: i64, session: Option<Uuid>) -> ApiResult<()> {
+    // At most a handful outstanding per account and purpose. Only the
+    // account's own sessions, or whoever holds the recovery code, make them.
     sqlx::query(
         "DELETE FROM pending_registrations WHERE account_id = $1 AND purpose = $2 AND challenge NOT IN
            (SELECT challenge FROM pending_registrations WHERE account_id = $1 AND purpose = $2 ORDER BY expires_at DESC LIMIT 3)",
@@ -521,7 +549,7 @@ async fn new_challenge(state: &AppState, purpose: &str, account_id: i64, session
         .bind(OffsetDateTime::now_utc() + time::Duration::seconds(CHALLENGE_TTL_SECS))
         .execute(&state.db)
         .await?;
-    Ok(c)
+    Ok(())
 }
 
 async fn find_challenge(db: impl sqlx::PgExecutor<'_>, c: &[u8; 32], purpose: &str, account_id: i64, consume: bool) -> ApiResult<Option<Uuid>> {
@@ -589,70 +617,61 @@ async fn account_by_name(state: &AppState, username: &str) -> ApiResult<(i64, [u
     Ok((id, pk.try_into().map_err(|_| ApiError::Internal(anyhow::anyhow!("sign_pk")))?, rec, bundle))
 }
 
-pub async fn recovery_start(State(state): State<AppState>, ip: ClientIp, Pc(req): Pc<api::RecoveryStart>) -> ApiResult<Pc<api::RecoveryChallenge>> {
+/// POST /recovery/start: a challenge for any username, known or not. Nothing
+/// about the account comes back until the recovery code is proven at
+/// /recovery/open (REV-11), so there is nothing to tell real and unknown
+/// names apart, and no decoy to get wrong.
+pub async fn recovery_start(State(state): State<AppState>, ip: ClientIp, Pc(req): Pc<api::RecoveryStart>) -> ApiResult<Pc<api::Challenge>> {
     check(&state.limits.auth_per_ip, &rate_key(ip.0))?;
-    identity::check_username(&req.username).map_err(|_| ApiError::NotFound)?;
-    check(&state.limits.auth_per_user, &req.username)?;
-    let (id, _, rec, bundle) = match account_by_name(&state, &req.username).await {
-        Ok(a) => a,
-        // Unknown names get a decoy of the same shape, stable per name, so
-        // this route can't be used to list accounts.
-        Err(ApiError::NotFound) => return Ok(Pc(decoy_recovery(&state, &req.username)?)),
-        Err(e) => return Err(e),
-    };
-    let challenge = new_challenge(&state, "recovery", id, None).await?;
-    audit(&state.db, Some(id), "recovery_started", &ip, "").await;
-    Ok(Pc(api::RecoveryChallenge {
-        challenge,
-        identity: fixed::decode(&rec).map_err(|_| ApiError::Internal(anyhow::anyhow!("stored identity")))?,
-        recovery_bundle: SealedBundle(bundle),
-    }))
+    identity::check_username(&req.username).map_err(|_| ApiError::BadRequest("username"))?;
+    check(&state.limits.auth_per_user, &(req.username.clone(), rate_key(ip.0)))?;
+    let c = crypto::random::<32>();
+    sqlx::query("DELETE FROM recovery_challenges WHERE expires_at <= now()").execute(&state.db).await?;
+    sqlx::query("INSERT INTO recovery_challenges (challenge, username, expires_at) VALUES ($1,$2,$3)")
+        .bind(&c[..])
+        .bind(&req.username)
+        .bind(OffsetDateTime::now_utc() + time::Duration::seconds(CHALLENGE_TTL_SECS))
+        .execute(&state.db)
+        .await?;
+    Ok(Pc(api::Challenge { challenge: c }))
 }
 
-fn decoy_recovery(state: &AppState, username: &str) -> ApiResult<api::RecoveryChallenge> {
-    let u = username.as_bytes();
-    let secrets =
-        sealstone_core::identity::AccountSecrets::from_seeds(state.keys.prf("sealstone/v1/decoy-sign", &[u]), state.keys.prf("sealstone/v1/decoy-kem", &[u]));
-    let created = u64::from_le_bytes(state.keys.prf("sealstone/v1/decoy-time", &[u])[..8].try_into().expect("8 bytes"));
-    // Anchored to when this install's keys were made, never to the clock, so
-    // the decoy is as unchanging as a real record (SEAL-39).
-    let created_at = state.keys.created_at.saturating_sub(created % (365 * 24 * 3600));
-    let sign_pk = sealstone_core::crypto::SigningKey::from_seed(state.keys.prf("sealstone/v1/decoy-sign", &[u])).public();
-    let kem_pk = sealstone_core::crypto::KemSecret::from_seed(state.keys.prf("sealstone/v1/decoy-kem", &[u])).public().to_vec();
-    // A version 0 record, as a real account has until it changes keys.
-    let rseed = |label: &str| state.keys.prf(label, &[u]);
-    let recovery_sign_pk = sealstone_core::crypto::SigningKey::from_seed(rseed("sealstone/v1/decoy-recovery-sign")).public();
-    let recovery_kem_pk = sealstone_core::crypto::KemSecret::from_seed(rseed("sealstone/v1/decoy-recovery-kem")).public().to_vec();
-    let device = identity::DeviceKey {
-        device_id: rseed("sealstone/v1/decoy-device")[..16].try_into().expect("16 bytes"),
-        kem_pk: sealstone_core::crypto::KemSecret::from_seed(rseed("sealstone/v1/decoy-device-kem")).public().to_vec(),
+/// POST /recovery/open: the recovery code's signature over the challenge.
+/// A wrong code and an unknown name get the same answer, after the same
+/// work: one stored-row lookup and one signature check.
+pub async fn recovery_open(State(state): State<AppState>, ip: ClientIp, Pc(req): Pc<api::RecoveryOpen>) -> ApiResult<Pc<api::RecoveryChallenge>> {
+    const WRONG: ApiError = ApiError::Denied("recovery_code_wrong");
+    check(&state.limits.auth_per_ip, &rate_key(ip.0))?;
+    identity::check_username(&req.username).map_err(|_| ApiError::BadRequest("username"))?;
+    check(&state.limits.auth_per_user, &(req.username.clone(), rate_key(ip.0)))?;
+    // Single use, whatever happens next.
+    let taken = sqlx::query("DELETE FROM recovery_challenges WHERE challenge = $1 AND username = $2 AND expires_at > now()")
+        .bind(&req.challenge[..])
+        .bind(&req.username)
+        .execute(&state.db)
+        .await?
+        .rows_affected();
+    let account = match account_by_name(&state, &req.username).await {
+        Ok((id, _, rec, bundle)) => {
+            let record: IdentityRecord = fixed::decode(&rec).map_err(|_| ApiError::Internal(anyhow::anyhow!("stored identity")))?;
+            Some((id, record, bundle))
+        }
+        Err(ApiError::NotFound) => None,
+        Err(e) => return Err(e),
     };
-    let id = identity::PublicIdentity {
-        username: username.to_string(),
-        version: 0,
-        prev: [0; 32],
-        sign_pk,
-        kem_pk,
-        recovery_sign_pk,
-        recovery_kem_pk: recovery_kem_pk.clone(),
-        devices: vec![device],
-        created_at,
+    // Unknown names are checked against a key nobody holds, so both paths
+    // cost the same.
+    let pk = match &account {
+        Some((_, r, _)) => r.identity.recovery_sign_pk,
+        None => state.keys.decoy_recovery_pk,
     };
-    let record = identity::sign_version(id, &secrets, |_| identity::Authority::Genesis).map_err(|e| ApiError::Internal(anyhow::anyhow!("decoy: {e}")))?;
-    // A real account answers with the same stored bundle every time, so the
-    // decoy must be stable too: pseudo-random bytes of a real bundle's length.
-    let len = sealstone_core::account::seal_for_recovery(&sealstone_core::account::KeyHistory::new(secrets), &recovery_kem_pk, username)
-        .map_err(|e| ApiError::Internal(anyhow::anyhow!("decoy: {e}")))?
-        .0
-        .len();
-    let mut bytes = Vec::with_capacity(len);
-    let mut block = 0u32;
-    while bytes.len() < len {
-        bytes.extend_from_slice(&state.keys.prf("sealstone/v1/decoy-bundle", &[u, &block.to_le_bytes()]));
-        block += 1;
-    }
-    bytes.truncate(len);
-    Ok(api::RecoveryChallenge { challenge: crypto::random(), identity: record, recovery_bundle: SealedBundle(bytes) })
+    let sig_ok = api::verify_account_proof(&pk, &req.username, &req.challenge, "recovery-open", &[], &req.signature).is_ok();
+    let Some((id, record, bundle)) = account.filter(|_| sig_ok && taken == 1) else {
+        return Err(WRONG);
+    };
+    put_challenge(&state, &req.challenge, "recovery", id, None).await?;
+    audit(&state.db, Some(id), "recovery_started", &ip, "").await;
+    Ok(Pc(api::RecoveryChallenge { challenge: req.challenge, identity: record, recovery_bundle: SealedBundle(bundle) }))
 }
 
 pub async fn recovery_register(State(state): State<AppState>, ip: ClientIp, Pc(req): Pc<api::RecoveryRegisterStart>) -> ApiResult<Pc<api::OpaqueResponse>> {
@@ -798,6 +817,10 @@ pub async fn rotate(State(state): State<AppState>, Device(s): Device, ip: Client
         .execute(&mut *tx)
         .await?;
     sqlx::query("DELETE FROM pending_registrations WHERE account_id = $1").bind(s.account_id).execute(&mut *tx).await?;
+    // New keys end every browser that isn't a kept device: sessions without
+    // a device and their pending requests go too.
+    sqlx::query("DELETE FROM sessions WHERE account_id = $1 AND device_id IS NULL AND id <> $2").bind(s.account_id).bind(s.id).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM device_requests WHERE account_id = $1").bind(s.account_id).execute(&mut *tx).await?;
     let removed = prev.identity.devices.len().saturating_sub(req.bundles.len());
     audit(&mut *tx, Some(s.account_id), "keys_rotated", &ip, &format!("{removed} devices removed")).await;
     tx.commit().await?;

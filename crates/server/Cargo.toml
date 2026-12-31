@@ -22,7 +22,7 @@ axum = { version = "0.8", features = ["macros", "ws"] }
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 futures-util = "0.3"
-tower = { version = "0.5", features = ["limit", "timeout", "util"] }
+tower = { version = "0.5", features = ["limit", "load-shed", "timeout", "util"] }
 tower-http = { version = "0.6", features = ["trace", "limit", "set-header", "fs", "timeout", "catch-panic", "request-id", "sensitive-headers"] }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "macros", "migrate", "time", "uuid"] }
 object_store = { version = "0.14", features = ["aws"] }

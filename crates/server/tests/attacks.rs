@@ -243,8 +243,9 @@ async fn blob_checks_and_quota() {
     // Deleting frees the quota.
     assert_eq!(status(sd.delete(&format!("/spaces/{sp}/blobs/{}", hex(&sealstone_core::crypto::sha256(&a)))).await), 200);
     assert_eq!(status(sd.put(&format!("/spaces/{sp}/blobs/{}", hex(&sealstone_core::crypto::sha256(&b))), b).await), 200);
+    // Log entries count too (REV-10): the blob plus a few small entries.
     let (used,): (i64,) = sqlx::query_as("SELECT storage_used FROM accounts WHERE username = 'sara'").fetch_one(&srv.state.db).await.unwrap();
-    assert_eq!(used, 700 * 1024);
+    assert!((700 * 1024..700 * 1024 + 64 * 1024).contains(&used), "{used}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -282,16 +283,17 @@ async fn login_attempts_are_single_use_and_throttled() {
     let anon = srv.device();
     let a = anon.post("/login/start", start("sara")).await;
     let b = anon.post("/login/start", start("nobody")).await;
-    // A garbage request is refused the same way for both.
+    // A garbage request is refused the same way for both, and isn't
+    // counted against the account (REV-09).
     assert_eq!(status(a), status(b));
 
     // Finishing an unknown or reused attempt fails.
-    let fin = fixed::encode(&api::LoginFinish { login_id: [0; 16], credential_finalization: vec![0; 64], device_id: None });
+    let fin = fixed::encode(&api::LoginFinish { login_id: [0; 16], credential_finalization: vec![0; 64], device_id: None, device_proof: None });
     assert_eq!(status(anon.post("/login/finish", fin).await), 401);
 
     // Unfinished or failed sign-ins count (OPAQUE detects a wrong password on
     // the device). After ten, even the right password waits; other users don't.
-    for _ in 0..9 {
+    for _ in 0..10 {
         assert!(matches!(Session::login(&srv.device(), srv.cfg.clone(), "sara", "wrong password here 1", None).await, Err(ClientError::WrongPassword)));
     }
     let (_d2, _ali) = user(&srv, "ali").await;
@@ -309,24 +311,25 @@ async fn recovery_does_not_reveal_accounts() {
     let (_d, _s) = user(&srv, "sara").await;
     let anon = srv.device();
     let ask = |u: &str| fixed::encode(&api::RecoveryStart { username: u.into() });
-    let real1: api::RecoveryChallenge = fixed::decode(&anon.post("/recovery/start", ask("sara")).await.unwrap()).unwrap();
-    let real2: api::RecoveryChallenge = fixed::decode(&anon.post("/recovery/start", ask("sara")).await.unwrap()).unwrap();
-    let fake1: api::RecoveryChallenge = fixed::decode(&anon.post("/recovery/start", ask("nobody")).await.unwrap()).unwrap();
-    // Across a second boundary: a decoy must not follow the clock (SEAL-39).
-    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-    let fake2: api::RecoveryChallenge = fixed::decode(&anon.post("/recovery/start", ask("nobody")).await.unwrap()).unwrap();
-    assert_eq!(real1.recovery_bundle.0, real2.recovery_bundle.0);
-    assert_eq!(fake1.recovery_bundle.0, fake2.recovery_bundle.0, "decoys are stable");
-    assert_eq!(fake1.identity, fake2.identity);
-    assert_eq!(real1.recovery_bundle.0.len(), fake1.recovery_bundle.0.len());
-    fake1.identity.verify().unwrap();
-    assert_ne!(real1.challenge, real2.challenge);
-    // Many recovery requests don't evict a password-change challenge.
+    // /recovery/start shows nothing about the account (REV-11): only a challenge.
+    let real = anon.post("/recovery/start", ask("sara")).await.unwrap();
+    let fake = anon.post("/recovery/start", ask("nobody")).await.unwrap();
+    assert_eq!(real.len(), fake.len());
+    let real: api::Challenge = fixed::decode(&real).unwrap();
+    let fake: api::Challenge = fixed::decode(&fake).unwrap();
+    assert_ne!(real.challenge, fake.challenge);
+    // A wrong code and an unknown name get the same answer.
+    let open = |u: &str, c: [u8; 32]| fixed::encode(&api::RecoveryOpen { username: u.into(), challenge: c, signature: [7; 64] });
+    let r = anon.post("/recovery/open", open("sara", real.challenge)).await;
+    let f = anon.post("/recovery/open", open("nobody", fake.challenge)).await;
+    assert!(matches!(&r, Err(ClientError::Server { status: 403, code, .. }) if code == "recovery_code_wrong"), "{r:?}");
+    assert!(matches!(&f, Err(ClientError::Server { status: 403, code, .. }) if code == "recovery_code_wrong"), "{f:?}");
+    // Many recovery requests by strangers don't touch the account's challenges.
     for _ in 0..10 {
         anon.post("/recovery/start", ask("sara")).await.unwrap();
     }
     let (n,): (i64,) = sqlx::query_as("SELECT count(*) FROM pending_registrations WHERE purpose = 'recovery'").fetch_one(&srv.state.db).await.unwrap();
-    assert!(n <= 4);
+    assert_eq!(n, 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -403,7 +406,7 @@ async fn live_updates_socket() {
     use futures_util::StreamExt;
     use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue};
     let srv = TestServer::start().await;
-    let (d, mut s) = user(&srv, "sara").await;
+    let (d, mut s, dev) = user_dev(&srv, "sara").await;
     // Wrong origin is refused before the upgrade.
     let ws_url = format!("{}/api/v1/events", srv.base.replace("http://", "ws://"));
     let mut req = ws_url.clone().into_client_request().unwrap();
@@ -411,7 +414,7 @@ async fn live_updates_socket() {
     assert!(tokio_tungstenite::connect_async(req).await.is_err());
 
     // Signed-in socket with the right origin gets a notice when a space changes.
-    let (token, _) = mint_session(&srv, "sara", Some(*s.device_id())).await;
+    let (token, _) = mint_session(&srv, "sara", Some(&dev)).await;
     let mut req = ws_url.into_client_request().unwrap();
     req.headers_mut().insert("origin", HeaderValue::from_str(&srv.base).unwrap());
     req.headers_mut().insert("cookie", HeaderValue::from_str(&format!("sealstone_dev={token}")).unwrap());
@@ -436,7 +439,7 @@ async fn live_updates_socket() {
 }
 
 /// Signs in over raw HTTP and returns the cookie token (hex) and session info.
-async fn mint_session(srv: &TestServer, username: &str, device_id: Option<api::DeviceId>) -> (String, api::SessionInfo) {
+async fn mint_session(srv: &TestServer, username: &str, device: Option<&sealstone_core::account::DeviceState>) -> (String, api::SessionInfo) {
     use opaque_ke::{ClientLogin, ClientLoginFinishParameters, CredentialResponse};
     use sealstone_core::auth::{self, ActiveSuite as S};
     let http = reqwest::Client::new();
@@ -455,7 +458,9 @@ async fn mint_session(srv: &TestServer, username: &str, device_id: Option<api::D
             ClientLoginFinishParameters::new(Some(auth::CONTEXT), auth::identifiers(username, common::ORIGIN_LOG), None),
         )
         .unwrap();
-    let body = fixed::encode(&api::LoginFinish { login_id: st.login_id, credential_finalization: fin.message.serialize().to_vec(), device_id });
+    let device_id = device.map(|d| d.device_id);
+    let device_proof = device.map(|d| api::device_login_proof(&d.login_key(), username, &st.login_id, &d.device_id, common::ORIGIN_LOG));
+    let body = fixed::encode(&api::LoginFinish { login_id: st.login_id, credential_finalization: fin.message.serialize().to_vec(), device_id, device_proof });
     let r = http.post(url("/login/finish")).header(api::CSRF_HEADER, "1").header("content-type", api::CONTENT_TYPE).body(body).send().await.unwrap();
     assert_eq!(r.status(), 200);
     let cookie = r.headers()["set-cookie"].to_str().unwrap().to_string();

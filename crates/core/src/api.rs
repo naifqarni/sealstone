@@ -128,9 +128,81 @@ pub struct LoginFinish {
     #[serde(with = "fixed::vec")]
     pub credential_finalization: Vec<u8>,
     /// The device signing in, if it has been approved before. The server
-    /// ties the session to it and returns its bundle. Ignored by
-    /// `/reauth/finish`.
+    /// ties the session to it and returns its bundle only with a valid
+    /// `device_proof`. Ignored by `/reauth/finish`.
     pub device_id: Option<DeviceId>,
+    /// [`device_login_proof`] by the device's login key: proves the browser
+    /// holds the device, not just its (public) id (REV-04).
+    #[serde(with = "fixed::option")]
+    pub device_proof: Option<[u8; 64]>,
+}
+
+pub const DEVICE_LOGIN_LABEL: &str = "sealstone/v1/device-login";
+
+/// What a device signs at sign-in: the server's one-time `login_id`, the
+/// account, the device and the server.
+pub fn device_login_message(username: &str, login_id: &[u8; 16], device_id: &DeviceId, server_id: &str) -> Vec<u8> {
+    crate::fixed::encode(&(username, login_id, device_id, server_id))
+}
+
+pub fn device_login_proof(key: &crypto::SigningKey, username: &str, login_id: &[u8; 16], device_id: &DeviceId, server_id: &str) -> [u8; 64] {
+    key.sign(DEVICE_LOGIN_LABEL, &device_login_message(username, login_id, device_id, server_id))
+}
+
+pub fn verify_device_login(
+    login_pk: &[u8; 32],
+    username: &str,
+    login_id: &[u8; 16],
+    device_id: &DeviceId,
+    server_id: &str,
+    sig: &[u8; 64],
+) -> Result<(), crate::Error> {
+    crypto::verify(login_pk, DEVICE_LOGIN_LABEL, &device_login_message(username, login_id, device_id, server_id), sig)
+}
+
+/// `GET /session/reload-secret`: a value that exists only while this
+/// session does. The web app seals its reload key under it, so a copied
+/// browser profile opens nothing once the session ends (REV-05).
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ReloadSecret {
+    #[serde(with = "fixed")]
+    pub secret: [u8; 32],
+}
+
+/// `POST /devices/claim/start`, by a password-only session: for a device
+/// approved before devices had login keys. The server seals a nonce to the
+/// device's key in the logged identity; only that device can open it.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct DeviceClaimStart {
+    #[serde(with = "fixed")]
+    pub device_id: DeviceId,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct DeviceClaimChallenge {
+    /// `kem_seal(device kem_pk, nonce, claim_context(username, device_id))`.
+    #[serde(with = "fixed::vec")]
+    pub sealed: Vec<u8>,
+}
+
+/// `POST /devices/claim`: the opened nonce and the device's login key,
+/// which signs `device_login_message(username, nonce[..16], device_id,
+/// server_id)`. Works once per device, only while it has no login key.
+/// Answered with the session's [`SessionInfo`], now bound to the device.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct DeviceClaim {
+    #[serde(with = "fixed")]
+    pub device_id: DeviceId,
+    #[serde(with = "fixed")]
+    pub nonce: [u8; 32],
+    #[serde(with = "fixed")]
+    pub login_pk: [u8; 32],
+    #[serde(with = "fixed")]
+    pub proof: [u8; 64],
+}
+
+pub fn claim_context(username: &str, device_id: &DeviceId) -> Vec<u8> {
+    crypto::sha256_parts("sealstone/v1/device-claim", &[username.as_bytes(), device_id]).to_vec()
 }
 
 pub type DeviceId = [u8; 16];
@@ -212,11 +284,29 @@ pub struct PasswordFinish {
 // Recovery: prove you hold the account key, then set a new password.
 // ---------------------------------------------------------------------------
 
+/// `POST /recovery/start`, answered with a [`Challenge`] for any username,
+/// known or not: nothing about the account is shown before the recovery
+/// code is proven (REV-11).
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct RecoveryStart {
     pub username: String,
 }
 
+/// `POST /recovery/open`: proves the recovery code. Answered with a
+/// [`RecoveryChallenge`]; a wrong code and an unknown username both get
+/// 403 `recovery_code_wrong`.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct RecoveryOpen {
+    pub username: String,
+    #[serde(with = "fixed")]
+    pub challenge: [u8; 32],
+    /// `account_proof(username, challenge, "recovery-open", &[])` by the
+    /// recovery code's signing key (`RecoveryCode::signing_key`).
+    #[serde(with = "fixed")]
+    pub signature: [u8; 64],
+}
+
+/// The account's current identity and recovery bundle, after `/recovery/open`.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct RecoveryChallenge {
     /// Single use, expires after 10 minutes.
@@ -323,6 +413,9 @@ pub struct DeviceRegistration {
     /// Shown in the device list, at most 64 characters (check_name rules).
     pub name: String,
     pub bundle: SealedBundle,
+    /// The device's login key (`DeviceState::login_pk`), checked at sign-in.
+    #[serde(with = "fixed")]
+    pub login_pk: [u8; 32],
 }
 
 /// `POST /devices/request`, from a signed-in session with no device: asks
@@ -336,6 +429,9 @@ pub struct DeviceRequest {
     /// The new device's own X-Wing public key.
     #[serde(with = "fixed::vec")]
     pub kem_pk: Vec<u8>,
+    /// Its login key, stored when the request is approved.
+    #[serde(with = "fixed")]
+    pub login_pk: [u8; 32],
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

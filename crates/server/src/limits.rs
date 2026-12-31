@@ -24,8 +24,9 @@ pub struct Limiters {
     pub per_account: DefaultKeyedRateLimiter<i64>,
     /// Sign-up, sign-in and recovery starts, by client address.
     pub auth_per_ip: DefaultKeyedRateLimiter<IpAddr>,
-    /// Sign-in and recovery starts, by username (stops floods at one account).
-    pub auth_per_user: DefaultKeyedRateLimiter<String>,
+    /// Sign-in and recovery starts, by username and source (stops floods at
+    /// one account without letting strangers elsewhere lock its owner out).
+    pub auth_per_user: DefaultKeyedRateLimiter<(String, IpAddr)>,
     /// Failed sign-ins by username: slows guessing one account from many
     /// addresses without letting strangers lock its owner out for long.
     pub failures: FailureCounter,
@@ -233,8 +234,10 @@ pub async fn per_ip_layer(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     let lim = &state.limits;
-    let xff = req.headers().get("x-forwarded-for").and_then(|v| v.to_str().ok());
-    let ip = lim.client_ip(peer.ip(), xff);
+    // Several X-Forwarded-For lines are one list, in order (RFC 9110 5.3).
+    let xff: Vec<&str> = req.headers().get_all("x-forwarded-for").iter().filter_map(|v| v.to_str().ok()).collect();
+    let xff = (!xff.is_empty()).then(|| xff.join(","));
+    let ip = lim.client_ip(peer.ip(), xff.as_deref());
     let key = rate_key(ip);
     req.extensions_mut().insert(ClientIp(ip));
     let charged = if !lim.has_session_cookie(req.headers()) {
@@ -290,7 +293,7 @@ mod tests {
     #[test]
     fn auth_limit_trips() {
         let l = Limiters::new(vec![], 60);
-        let k = "alice".to_string();
+        let k = ("alice".to_string(), rate_key("192.0.2.1".parse().unwrap()));
         for _ in 0..20 {
             check(&l.auth_per_user, &k).unwrap();
         }
