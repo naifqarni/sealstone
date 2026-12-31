@@ -74,7 +74,7 @@ pub fn use_app() -> AppState {
 }
 
 /// Display preferences only; nothing secret is kept in localStorage.
-fn pref(key: &str) -> Option<String> {
+pub fn pref(key: &str) -> Option<String> {
     web_sys::window()?.local_storage().ok()??.get_item(key).ok()?
 }
 

@@ -95,12 +95,21 @@ pub async fn entries(
     acl::role(&state.db, &space, s.account_id).await?;
     let from = i64::try_from(q.from).map_err(|_| ApiError::BadRequest("from"))?;
     let limit = q.limit.unwrap_or(limits::MAX_ENTRIES_PAGE as u64).clamp(1, limits::MAX_ENTRIES_PAGE as u64) as i64;
-    let rows: Vec<(Vec<u8>, i64)> = sqlx::query_as("SELECT entry, log_index FROM entries WHERE space_id = $1 AND seq >= $2 ORDER BY seq LIMIT $3")
-        .bind(&space[..])
-        .bind(from)
-        .bind(limit)
-        .fetch_all(&state.db)
-        .await?;
+    // Pages are capped by bytes too, so one page can't hold 1,000 × 4 MiB
+    // (REV-10). The first entry is always returned; the client asks again
+    // from where the page ended.
+    let rows: Vec<(Vec<u8>, i64)> = sqlx::query_as(
+        "SELECT entry, log_index FROM (
+            SELECT seq, entry, log_index, sum(octet_length(entry)) OVER (ORDER BY seq) - octet_length(entry) AS before
+              FROM entries WHERE space_id = $1 AND seq >= $2 ORDER BY seq LIMIT $3) page
+          WHERE before < $4 ORDER BY seq",
+    )
+    .bind(&space[..])
+    .bind(from)
+    .bind(limit)
+    .bind(limits::MAX_ENTRIES_PAGE_BYTES)
+    .fetch_all(&state.db)
+    .await?;
     let (next,): (i64,) = sqlx::query_as("SELECT next_seq FROM spaces WHERE id = $1").bind(&space[..]).fetch_one(&state.db).await?;
     Ok(Pc(api::EntryBatch { entries: rows.into_iter().map(|(bytes, idx)| api::StoredEntry { bytes, log_index: idx as u64 }).collect(), next_seq: next as u64 }))
 }
@@ -145,6 +154,8 @@ pub async fn append(
         membership_change = Some(apply_acl(&mut tx, &space, s.account_id, change).await?);
     }
 
+    // Before the log lock: identity changes lock the account row first.
+    charge_entry(&mut tx, &space, req.entry.len()).await?;
     let mut log = state.log.lock(&mut tx).await?;
     let index = store_entry(&mut tx, &mut log, &space, head.next_seq, entry.header.epoch, &req.entry, &hash, s.account_id).await?;
     if let Some(who) = membership_change {
@@ -180,6 +191,7 @@ async fn create(state: &AppState, s: &Session, space: [u8; 32], req: &api::Appen
     }
     sqlx::query("INSERT INTO space_members (space_id, account_id, role) VALUES ($1,$2,'owner')").bind(&space[..]).bind(s.account_id).execute(&mut *tx).await?;
     let epoch = SignedEntry::decode(&req.entry)?.header.epoch;
+    charge_entry(&mut tx, &space, req.entry.len()).await?;
     let mut log = state.log.lock(&mut tx).await?;
     let index = store_entry(&mut tx, &mut log, &space, 0, epoch, &req.entry, &hash, s.account_id).await?;
     events::notify(&mut tx, &Event::Membership { space, account: s.account_id }).await?;
@@ -187,6 +199,25 @@ async fn create(state: &AppState, s: &Session, space: [u8; 32], req: &api::Appen
     log.committed();
     confirmed(state, index).await?;
     Ok(Pc(api::AppendResult { seq: 0, log_index: index }))
+}
+
+/// Counts an entry against the quota of the account that pays for the
+/// space, like a blob (REV-10). Entries are never deleted (they are in the
+/// log), so the charge stays.
+pub async fn charge_entry(tx: &mut sqlx::PgConnection, space: &[u8; 32], len: usize) -> ApiResult<()> {
+    let n = sqlx::query(
+        "UPDATE accounts SET storage_used = storage_used + $2
+          WHERE id = (SELECT billing_account FROM spaces WHERE id = $1) AND storage_used + $2 <= storage_quota",
+    )
+    .bind(&space[..])
+    .bind(len as i64)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if n == 0 {
+        return Err(ApiError::QuotaExceeded);
+    }
+    Ok(())
 }
 
 /// How long a write waits for witnesses before answering 503. The entry

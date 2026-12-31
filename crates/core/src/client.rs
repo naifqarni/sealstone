@@ -376,7 +376,12 @@ impl Session {
             identity: acct.record.clone(),
             password_wrap: account::wrap_password_key(&password_key, &fin.export_key, username),
             recovery_bundle: account::seal_for_recovery(&keys, &rp.kem_pk, username)?,
-            device: api::DeviceRegistration { device_id: device.device_id, name, bundle: account::seal_for_device(&keys, &device.public(), username)? },
+            device: api::DeviceRegistration {
+                device_id: device.device_id,
+                name,
+                bundle: account::seal_for_device(&keys, &device.public(), username)?,
+                login_pk: device.login_pk(),
+            },
             personal_space: personal.encode(),
         };
         let info: api::SessionInfo = call(t, "/signup/finish", &req).await?;
@@ -392,8 +397,19 @@ impl Session {
     pub async fn login<T: Transport>(t: &T, config: ClientConfig, username: &str, password: &str, device: Option<&DeviceState>) -> Result<Login> {
         crate::identity::check_username(username).map_err(|_| ClientError::WrongPassword)?;
         let device = device.filter(|d| d.username == username);
-        let (info, export) = opaque_login(t, &config, username, password, "/login", device.map(|d| d.device_id)).await?;
-        let info: api::SessionInfo = fixed::decode(&info).map_err(|_| Error::Malformed("session"))?;
+        let (info, export) = opaque_login(t, &config, username, password, "/login", device).await?;
+        let mut info: api::SessionInfo = fixed::decode(&info).map_err(|_| Error::Malformed("session"))?;
+        // A device approved before devices had login keys proves itself
+        // once with its device key from the logged identity (REV-04).
+        if let Some(d) = device
+            && info.device.is_none()
+            && info.identity.device(&d.device_id) == Some(&d.public())
+            && let Ok(c) = call::<_, _, api::DeviceClaimChallenge>(t, "/devices/claim/start", &api::DeviceClaimStart { device_id: d.device_id }).await
+        {
+            let nonce = d.open_claim(&c.sealed)?;
+            let proof = api::device_claim_proof(&d.login_key(), username, &nonce, &d.device_id, config.server_id());
+            info = call(t, "/devices/claim", &api::DeviceClaim { device_id: d.device_id, nonce, login_pk: d.login_pk(), proof }).await?;
+        }
         if info.identity.identity.username != username {
             return Err(Error::Invalid("the server returned someone else's account").into());
         }
@@ -596,7 +612,19 @@ impl Session {
         check_password(new_password, username)?;
         let name = device_name(device_name_)?;
         let code = RecoveryCode::parse(code)?;
-        let ch: api::RecoveryChallenge = call(t, "/recovery/start", &api::RecoveryStart { username: username.into() }).await?;
+        // Nothing about the account is shown until the code is proven (REV-11).
+        let start: api::Challenge = call(t, "/recovery/start", &api::RecoveryStart { username: username.into() }).await?;
+        let signature = api::account_proof(&code.signing_key(username)?, username, &start.challenge, "recovery-open", &[]);
+        let ch: api::RecoveryChallenge =
+            match call(t, "/recovery/open", &api::RecoveryOpen { username: username.into(), challenge: start.challenge, signature }).await {
+                Err(ClientError::Server { status: 403, .. }) => {
+                    return Err(ClientError::NotAllowed { code: "recovery_code_wrong", message: "That recovery code doesn't open this account." });
+                }
+                r => r?,
+            };
+        if ch.challenge != start.challenge {
+            return Err(Error::Invalid("the server changed the recovery challenge").into());
+        }
         if ch.identity.identity.username != username || ch.identity.identity.recovery_sign_pk != code.public(username)?.sign_pk {
             return Err(ClientError::NotAllowed { code: "recovery_code_wrong", message: "That recovery code doesn't open this account." });
         }
@@ -635,7 +663,12 @@ impl Session {
         let password_key = keys.current.password_key();
         let password_wrap = account::wrap_password_key(&password_key, &export, username);
         let recovery_bundle = account::seal_for_recovery(&keys, &rp.kem_pk, username)?;
-        let reg = api::DeviceRegistration { device_id: device.device_id, name, bundle: account::seal_for_device(&keys, &device.public(), username)? };
+        let reg = api::DeviceRegistration {
+            device_id: device.device_id,
+            name,
+            bundle: account::seal_for_device(&keys, &device.public(), username)?,
+            login_pk: device.login_pk(),
+        };
         let bundles = bundles_for(&keys, &record, Some(&device.device_id))?;
         let payload = fixed::encode(&(&upload, &record, &password_wrap, &recovery_bundle, &reg, &bundles));
         let signature = api::account_proof(&new_acct.signing, username, &ch.challenge, "recovery-finish", &payload);
@@ -816,7 +849,7 @@ impl Session {
     pub async fn approve_device<T: Transport>(&mut self, t: &T, req: &api::PendingDevice, typed_code: &str) -> Result<()> {
         let typed = account::parse_approval_code(typed_code)?;
         let user = self.account.username.clone();
-        let want = account::approval_code(&user, &req.request_id, &req.device_id, &req.kem_pk, &req.name);
+        let want = account::approval_code(&user, &req.request_id, &req.device_id, &req.kem_pk, &req.login_pk, &req.name);
         if !crypto::ct_eq(&typed, &want) {
             return Err(ClientError::NotAllowed { code: "device_code_mismatch", message: "That code doesn't match this request. Don't approve it." });
         }
@@ -956,9 +989,14 @@ impl Pending {
         let name = device_name(name)?;
         let device = DeviceState::generate(&self.username);
         let kem_pk = device.public().kem_pk;
-        let r: api::DeviceRequestCreated =
-            call(t, "/devices/request", &api::DeviceRequest { device_id: device.device_id, name: name.clone(), kem_pk: kem_pk.clone() }).await?;
-        let code = account::display_approval_code(&account::approval_code(&self.username, &r.request_id, &device.device_id, &kem_pk, &name));
+        let r: api::DeviceRequestCreated = call(
+            t,
+            "/devices/request",
+            &api::DeviceRequest { device_id: device.device_id, name: name.clone(), kem_pk: kem_pk.clone(), login_pk: device.login_pk() },
+        )
+        .await?;
+        let code =
+            account::display_approval_code(&account::approval_code(&self.username, &r.request_id, &device.device_id, &kem_pk, &device.login_pk(), &name));
         self.request = Some(PendingRequest { id: r.request_id, device, code: code.clone(), expires_at: r.expires_at });
         Ok(code)
     }
@@ -999,7 +1037,7 @@ async fn opaque_login<T: Transport>(
     username: &str,
     password: &str,
     prefix: &str,
-    device_id: Option<api::DeviceId>,
+    device: Option<&DeviceState>,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     let mut rng = auth::rng();
     let start = ClientLogin::<Suite>::start(&mut rng, password.as_bytes()).map_err(|_| Error::Invalid("password could not be processed"))?;
@@ -1010,7 +1048,9 @@ async fn opaque_login<T: Transport>(
         .state
         .finish(&mut rng, password.as_bytes(), cr, ClientLoginFinishParameters::new(Some(auth::CONTEXT), auth::identifiers(username, config.server_id()), None))
         .map_err(|_| ClientError::WrongPassword)?;
-    let body = fixed::encode(&api::LoginFinish { login_id: resp.login_id, credential_finalization: fin.message.serialize().to_vec(), device_id });
+    let device_id = device.map(|d| d.device_id);
+    let device_proof = device.map(|d| api::device_login_proof(&d.login_key(), username, &resp.login_id, &d.device_id, config.server_id()));
+    let body = fixed::encode(&api::LoginFinish { login_id: resp.login_id, credential_finalization: fin.message.serialize().to_vec(), device_id, device_proof });
     let out = t.post(&format!("{prefix}/finish"), body).await?;
     Ok((out, fin.export_key.to_vec()))
 }

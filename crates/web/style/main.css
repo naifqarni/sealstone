@@ -279,9 +279,9 @@ input.mono { font-family: var(--mono); letter-spacing: 0.04em; }
 .list-head, .row-main { display: grid; grid-template-columns: minmax(0, 1fr) 13rem 6rem; align-items: center; gap: 1rem; }
 .list-head { position: relative; grid-template-columns: minmax(0, 1fr) 13rem 6rem; padding: 0.9rem calc(2.4rem + 0.75rem) 0.5rem 0.75rem; font-size: 0.78rem; font-weight: 500; color: var(--ink-3); border-block-end: 1px solid var(--line); }
 .list-head .col-name { padding-inline-start: 2.6rem; }
-.filter { position: absolute; inset-inline-end: 0; inset-block-start: 0.3rem; display: flex; align-items: center; gap: 0.4rem; color: var(--ink-3); }
-.filter input { min-block-size: 2rem !important; inline-size: 12rem !important; font-size: 0.85rem; padding-inline-start: 2rem !important; }
-.filter .icon { position: absolute; inset-inline-start: 0.6rem; }
+.filter { position: relative; display: flex; align-items: center; color: var(--ink-3); }
+.filter input { min-block-size: 2.4rem !important; inline-size: 13rem !important; font-size: 0.88rem; padding-inline-start: 2.1rem !important; }
+.filter .icon { position: absolute; inset-inline-start: 0.7rem; pointer-events: none; }
 .items { list-style: none; margin: 0; padding: 0; }
 .row { display: grid; grid-template-columns: minmax(0, 1fr) 2.4rem; align-items: center; border-block-end: 1px solid var(--line); border-radius: 0; position: relative; }
 .row:hover { background: var(--surface); }
@@ -484,7 +484,9 @@ details summary:hover { color: var(--ink); }
   .row-main { grid-template-rows: auto; }
   .codebox { grid-template-columns: repeat(2, 1fr); }
   .safety { grid-template-columns: repeat(3, max-content); }
-  .filter input { inline-size: 9rem !important; }
+  .toolbar-actions { flex-wrap: wrap; }
+  .toolbar-actions .filter { order: 9; flex: 1 0 100%; }
+  .toolbar-actions .filter input { inline-size: 100% !important; }
   .toasts { inset-inline: 1rem; inline-size: auto; }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -651,4 +653,78 @@ details[open] > summary::before { transform: rotate(45deg); }
   .recovery .print-only { display: block; margin-block: 0.6rem; }
   .codebox { border: 1px solid #000; }
   .codebox span { background: none; border: 1px solid #999; }
+}
+
+/* Ticking rows: the box sits where the type icon is and shows on hover,
+   on focus, and for every row once anything is ticked */
+.list { position: relative; }
+.row > .row-check, .head-check { position: absolute; inset-inline-start: 0.75rem; inline-size: 1.9rem; block-size: 1.9rem; display: grid; place-items: center; z-index: 2; cursor: pointer; border-radius: 7px; }
+.row > .row-check { inset-block-start: calc(50% - 0.95rem); opacity: 0; }
+.row-check input, .head-check input { inline-size: 1.05rem; block-size: 1.05rem; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.row > .row-check:hover, .row > .row-check:focus-within, .row.checked > .row-check, .selecting .row > .row-check { opacity: 1; background: var(--surface); }
+.row:has(> .row-check:hover) .row-icon, .row:has(> .row-check:focus-within) .row-icon, .row.checked .row-icon, .selecting .row .row-icon { opacity: 0; }
+.row.checked { background: var(--accent-soft); }
+.row.checked:hover { background: color-mix(in srgb, var(--accent-soft) 70%, var(--surface)); }
+.head-check { inset-block-start: calc(50% - 0.95rem + 0.2rem); opacity: 0.6; }
+.head-check:hover, .head-check:focus-within, .selecting .head-check { opacity: 1; }
+
+/* Sortable column heads */
+.list-head .sort { min-block-size: 1.6rem; padding: 0 0.35rem; margin-inline: -0.35rem; font-size: 0.78rem; font-weight: 500; color: var(--ink-3); gap: 0.2rem; border-radius: 6px; }
+.list-head .sort:hover { color: var(--ink); background: var(--surface-2); }
+.list-head .sort.on { color: var(--ink); }
+.list-head .sort .icon { inline-size: 0.85rem; block-size: 0.85rem; }
+.list-head .col-name { padding-inline-start: 2.6rem; }
+.list-head .col-size { justify-self: end; }
+
+/* The bar that replaces the heads while items are ticked */
+.bulk { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; padding-inline-start: 2.6rem; min-block-size: 1.6rem; }
+.list-head:has(.bulk) { padding-block: 0.45rem 0.35rem; background: var(--accent-soft); border-radius: var(--radius-s) var(--radius-s) 0 0; padding-inline-end: 0.5rem; }
+.bulk-count { font-size: 0.88rem; font-weight: 600; color: var(--ink); }
+.bulk-actions { display: flex; align-items: center; gap: 0.15rem; }
+.bulk-actions button.small { min-block-size: 1.9rem; font-size: 0.85rem; }
+
+/* Menus: a divider, and the right-click kind that opens at the pointer */
+.menu-sep { block-size: 1px; background: var(--line); margin: 0.25rem 0.4rem; }
+.menu.at-pointer { position: fixed; inset: auto; }
+
+/* Full-size viewer */
+.content.with-preview { grid-template-columns: 1fr; }
+body.viewer-open { overflow: hidden; }
+.preview.viewer { position: fixed; inset: 0; z-index: 41; block-size: auto; max-block-size: none; padding: 0; gap: 0; border: 0; border-radius: 0; box-shadow: none; background: var(--bg); display: flex; flex-direction: column; overflow: hidden; animation: fade 120ms ease; }
+.viewer header { display: flex; align-items: center; gap: 0.6rem; padding: 0.65rem 1rem; border-block-end: 1px solid var(--line); background: var(--surface); min-block-size: 3.75rem; }
+.viewer header .row-icon { position: static; flex: none; }
+.viewer header h2 { flex: 1; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0; font-size: 1rem; }
+.viewer-actions { display: flex; align-items: center; gap: 0.2rem; }
+.viewer-actions .counter { padding-inline: 0.5rem; white-space: nowrap; }
+.viewer-actions .primary { margin-inline-start: 0.4rem; }
+.icon.rev { transform: scaleX(-1); }
+[dir="rtl"] .icon.flip.rev { transform: none; }
+.viewer-main { flex: 1; min-block-size: 0; display: grid; grid-template-columns: minmax(0, 1fr); }
+.viewer.with-details .viewer-main { grid-template-columns: minmax(0, 1fr) 18rem; }
+.viewer .preview-body { border-radius: 0; background: var(--surface-2); min-block-size: 0; overflow: auto; display: grid; place-items: center; padding: 1.5rem; }
+.viewer .preview-body img { max-inline-size: 100%; max-block-size: calc(100vh - 7.5rem); border-radius: 4px; box-shadow: var(--shadow-2); background: var(--surface); }
+.viewer .preview-body pre { inline-size: min(100%, 54rem); max-block-size: none; align-self: start; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 1.25rem 1.5rem; font-size: 0.86rem; line-height: 1.6; }
+.viewer .facts { margin: 0; padding: 1.25rem 1.25rem; border-inline-start: 1px solid var(--line); background: var(--surface); align-content: start; gap: 1rem; overflow-y: auto; }
+.viewer .facts div { flex-direction: column; gap: 0.1rem; }
+.viewer .facts dd { text-align: start; }
+.facts-note { display: flex; align-items: center; gap: 0.4rem; padding-block-start: 0.9rem; border-block-start: 1px solid var(--line); }
+.facts-note .icon { color: var(--ok); }
+.no-preview { gap: 0.5rem; max-inline-size: 22rem; }
+.no-preview .row-icon.big { position: static; inline-size: 3.75rem; block-size: 3.75rem; border-radius: 16px; margin-block-end: 0.4rem; }
+.no-preview .row-icon.big .icon { inline-size: 1.7rem; block-size: 1.7rem; }
+.no-preview .secondary { margin-block-start: 0.6rem; }
+.viewer .row-icon:not([class*="k-"]), .viewer .row-icon.k-file { background: var(--surface-2); color: var(--ink-2); }
+@media (max-width: 900px) {
+  .viewer.with-details .viewer-main { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; }
+  .viewer .facts { border-inline-start: 0; border-block-start: 1px solid var(--line); grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.75rem 1rem; max-block-size: 40vh; }
+  .facts-note { grid-column: 1 / -1; }
+}
+@media (max-width: 640px) {
+  .viewer header { padding: 0.5rem 0.5rem; gap: 0.35rem; }
+  .viewer header > .row-icon, .viewer-actions .counter { display: none; }
+  .viewer-actions .primary { padding: 0 0.7rem; }
+  .viewer-actions .btn-label { display: none; }
+  .viewer .preview-body { padding: 0.75rem; }
+  .bulk .btn-label { display: none; }
+  .bulk { padding-inline-start: 2.4rem; }
 }

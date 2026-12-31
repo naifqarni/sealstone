@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::error::ApiError;
+use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 
 pub const COOKIE_SECURE: &str = "__Host-sealstone";
@@ -194,6 +194,7 @@ pub async fn sweep(state: &AppState) -> anyhow::Result<()> {
     sqlx::query("DELETE FROM login_attempts WHERE expires_at <= now()").execute(&state.db).await?;
     sqlx::query("DELETE FROM pending_registrations WHERE expires_at <= now()").execute(&state.db).await?;
     sqlx::query("DELETE FROM device_requests WHERE expires_at <= now()").execute(&state.db).await?;
+    sqlx::query("DELETE FROM recovery_challenges WHERE expires_at <= now()").execute(&state.db).await?;
     Ok(())
 }
 
@@ -212,9 +213,16 @@ fn known_cookie_name(state: &AppState, username: &str) -> String {
 /// A cookie proving this browser signed in to `username` before. It holds no
 /// session and opens nothing; it only exempts the browser from the
 /// account-wide sign-in throttle.
-pub fn known_device_cookie(state: &AppState, username: &str) -> HeaderValue {
+/// What a known-device cookie is bound to besides the name: the stored
+/// password file, so a password change or recovery ends every cookie.
+pub async fn password_tag(db: impl sqlx::PgExecutor<'_>, username: &str) -> ApiResult<[u8; 32]> {
+    let f: Option<(Vec<u8>,)> = sqlx::query_as("SELECT opaque_file FROM accounts WHERE username = $1").bind(username).fetch_optional(db).await?;
+    Ok(f.map(|(f,)| crypto::sha256(&f)).unwrap_or([0; 32]))
+}
+
+pub fn known_device_cookie(state: &AppState, username: &str, password_tag: &[u8; 32]) -> HeaderValue {
     let nonce = crypto::random::<16>();
-    let tag = state.keys.prf("sealstone/v1/known-device", &[username.as_bytes(), &nonce]);
+    let tag = state.keys.prf("sealstone/v1/known-device", &[username.as_bytes(), &nonce, password_tag]);
     let mut v = nonce.to_vec();
     v.extend_from_slice(&tag);
     let secure = if state.cfg.secure_cookies() { "; Secure" } else { "" };
@@ -226,7 +234,7 @@ pub fn known_device_cookie(state: &AppState, username: &str) -> HeaderValue {
     .expect("cookie is ASCII")
 }
 
-pub fn is_known_device(state: &AppState, headers: &HeaderMap, username: &str) -> bool {
+pub fn is_known_device(state: &AppState, headers: &HeaderMap, username: &str, password_tag: &[u8; 32]) -> bool {
     let name = known_cookie_name(state, username);
     for v in headers.get_all(header::COOKIE) {
         let Ok(s) = v.to_str() else { continue };
@@ -236,7 +244,7 @@ pub fn is_known_device(state: &AppState, headers: &HeaderMap, username: &str) ->
             if val.len() != 96 || hex::decode_to_slice(val, &mut b).is_err() {
                 continue;
             }
-            let want = state.keys.prf("sealstone/v1/known-device", &[username.as_bytes(), &b[..16]]);
+            let want = state.keys.prf("sealstone/v1/known-device", &[username.as_bytes(), &b[..16], password_tag]);
             if crypto::ct_eq(&want, &b[16..]) {
                 return true;
             }

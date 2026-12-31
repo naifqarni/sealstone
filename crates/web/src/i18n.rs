@@ -156,6 +156,18 @@ strings! {
     LoadFailed => "This couldn't be loaded", "تعذّر تحميل هذا";
     EmptyViewOnly => "You can view this space but not add to it.", "يمكنك عرض هذه المساحة دون الإضافة إليها.";
     NotFoundBody => "The link may be old, or the folder was moved or deleted.", "ربما الرابط قديم، أو نُقل المجلد أو حُذف.";
+    Select => "Select", "تحديد";
+    SelectAll => "Select all", "تحديد الكل";
+    SelectItem => "Select {}", "تحديد {}";
+    SelectedCount => "{} selected", "المحدد: {}";
+    ClearSelection => "Clear selection", "إلغاء التحديد";
+    MovedManyToTrash => "Moved {} items to the trash", "نُقل {} عناصر إلى المحذوفات";
+    MoveManyTitle => "Move {} items", "نقل {} عناصر";
+    Open => "Open", "فتح";
+    NOfM => "{} of {}", "{} من {}";
+    NoPreviewBody => "Files of this type stay closed in the browser, so nothing inside them can run in this page.", "تبقى ملفات هذا النوع مغلقة في المتصفح، فلا يعمل شيء بداخلها في هذه الصفحة.";
+    ModifiedBy => "By", "بواسطة";
+    DecryptedHere => "Decrypted in this browser only", "فُكّ تشفيره في هذا المتصفح فقط";
     TryAgain => "Try again", "حاول مجددًا";
     Opening => "Opening Sealstone…", "جارٍ فتح Sealstone…";
     Offline => "You're offline. Changes will fail until the connection is back.", "أنت غير متصل. ستفشل التغييرات حتى يعود الاتصال.";
@@ -550,10 +562,9 @@ pub fn err_text(i: I18n, e: &crate::client::ClientError) -> String {
     if let crate::client::ClientError::Refused { code, message } = e {
         let k = code_key(code);
         if k == K::ErrMessage {
-            if i.lang.get_untracked() == Lang::En && !message.is_empty() {
-                return message.clone();
-            }
             // Unknown code: our own generic words, plus the code for support.
+            // The server's own text is never shown (SEAL-27).
+            let _ = message;
             let safe: String = code.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(40).collect();
             return format!("{} ({safe})", i.t(k));
         }
