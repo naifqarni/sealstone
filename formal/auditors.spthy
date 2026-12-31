@@ -1,0 +1,97 @@
+theory SealstoneAuditors
+begin
+
+/*
+  Plain witnesses and auditing witnesses (DESIGN.md section 1; note.rs
+  TrustPolicy::verify, with_auditors; crates/witness audit mode).
+
+  Every checkpoint ends with the verifiable map's root. A plain witness
+  checks only that the log grows append-only: it cosigns a checkpoint
+  whatever map root it carries. An auditing witness replays the log's
+  leaves with map::Auditor and cosigns only if the map root is the one the
+  rules give. A device accepts a checkpoint with `quorum` cosignatures of
+  which at least `audit_quorum` come from auditors.
+
+  Here the server never forks the log: it publishes one tree, with either
+  the true map root or a false one (say, without a member's removal).
+  Witnesses w1, w2, w3, quorum 2.
+    -D=A1: auditor w3, audit quorum 1 (what a release build allows).
+    -D=A2: auditors w2 and w3, audit quorum 2.
+  Any witness can be corrupted. A corrupted witness signs anything.
+
+  This is the rule behind TrustPolicy::colluders_tolerated() since PR 31
+  (SEAL-59): min(2q - n - 1, audit_quorum - 1). A false map needs no fork,
+  only audit_quorum auditors on the server's side; plain witnesses don't
+  count.
+*/
+
+builtins: signing
+
+functions: sk/1 [private]
+
+#ifdef A2
+macros: AUDIT2() = 'auditor'
+#else
+macros: AUDIT2() = 'plain'
+#endif
+
+restriction Eq: "All x y #i. Eq(x, y) @ i ==> x = y"
+restriction Neq: "All x y #i. Neq(x, y) @ i ==> not (x = y)"
+restriction Once: "All x #i #j. Once(x) @ i & Once(x) @ j ==> #i = #j"
+
+rule Witnesses:
+  [ ] --[ Once('w') ]->
+  [ !W('w1', 'plain'), !W('w2', AUDIT2()), !W('w3', 'auditor'),
+    Out(pk(sk('w1'))), Out(pk(sk('w2'))), Out(pk(sk('w3'))) ]
+
+
+
+rule Corrupt:
+  [ !W(w, kind) ] --[ Corrupt(w), CorruptKind(w, kind) ]-> [ Out(sk(w)) ]
+
+// The server's tree with a map root, true or false.
+rule Tree:
+  [ Fr(~t) ] --[ Once('tree') ]-> [ !Tree(~t), Out(~t) ]
+
+rule Cosign_plain:
+  [ !W(w, 'plain'), !Tree(t), In(root) ]
+  --[ Cosigned(w, t, root) ]->
+  [ Out(sign(<'cosig', t, root>, sk(w))) ]
+
+rule Cosign_auditor:
+  [ !W(w, 'auditor'), !Tree(t) ]
+  --[ Cosigned(w, t, 'true_root') ]->
+  [ Out(sign(<'cosig', t, 'true_root'>, sk(w))) ]
+
+// A device accepts with two cosignatures (distinct witnesses) and enough
+// auditors among them.
+#ifdef A2
+rule Accept:
+  [ !Tree(t), !W(a, 'auditor'), !W(b, 'auditor'),
+    In(sign(<'cosig', t, root>, sk(a))), In(sign(<'cosig', t, root>, sk(b))) ]
+  --[ Neq(a, b), Accepted(t, root) ]-> [ ]
+#else
+rule Accept:
+  [ !Tree(t), !W(a, 'auditor'), !W(b, kb),
+    In(sign(<'cosig', t, root>, sk(a))), In(sign(<'cosig', t, root>, sk(b))) ]
+  --[ Neq(a, b), Accepted(t, root) ]-> [ ]
+#endif
+
+lemma true_map_accepted: exists-trace
+  "Ex t #i. Accepted(t, 'true_root') @ i & not (Ex w #c. Corrupt(w) @ c)"
+
+#ifdef A2
+// With two auditors required, a false map needs both auditors corrupted.
+lemma false_map_needs_audit_quorum:
+  "All t root #i. Accepted(t, root) @ i & not (root = 'true_root') ==>
+     Ex #c #d. Corrupt('w2') @ c & Corrupt('w3') @ d"
+#else
+// With one auditor required, the policy tolerates no colluding auditor:
+// that one auditor and the server are enough, with both plain witnesses
+// honest and no fork.
+lemma one_auditor_lies_map: exists-trace
+  "Ex t root #i #c. Accepted(t, root) @ i & not (root = 'true_root') & Corrupt('w3') @ c
+     & not (Ex #d. Corrupt('w1') @ d) & not (Ex #d. Corrupt('w2') @ d)"
+#endif
+
+end

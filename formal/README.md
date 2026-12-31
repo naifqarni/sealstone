@@ -8,14 +8,14 @@ witnessed log. `docs/PROOFS.md` covers the rules inside one component
 Tool: Tamarin prover 1.10.0 with Maude 3.5. ProVerif was not used (it
 could not be downloaded in the environment where this was done). Run
 everything with `formal/run.sh [seconds per lemma]`; one lemma at a time
-needs up to about 6 GB of memory. All 25 checks finish in about 4 minutes
-on 4 cores. For an `exists-trace` lemma, Tamarin's "verified" means it found
+needs up to about 9 GB of memory. All 49 checks finish in about 10 minutes on 4 cores;
+`results.txt` is the last full run. For an `exists-trace` lemma, Tamarin's "verified" means it found
 the trace: for the two lemmas marked "attack found", that trace is the attack.
 
-Analysed: `main` at 3c0a7ee, plus core PR 12 (suspending recovered
-members). PR 15 (v2 entries: only the new epoch key wrapped to existing
-members, membership changes public and signed) changes nothing modelled
-here; see "Not covered".
+Analysed: parts 1 to 4 on `main` at 3c0a7ee plus PR 12; parts 5 to 7 on
+`main` at dd70045 and 25490fb (PR 15's version 2 entries, PR 23's write
+freshness, PR 31's auditor rule and
+quorum rule).
 
 ## Results
 
@@ -42,10 +42,12 @@ can be split only if the colluders number at least `2 * quorum - n`, where
 n is the number of witnesses. So safety needs fewer than `2q - n`
 colluders: q = n tolerates n - 1, q = 2 of 3 tolerates none, and a quorum
 of half the witnesses or fewer can be split with no colluder at all
-(TrustPolicy accepts such a policy today). The same holds
-for `audit_quorum`. Fix: state the rule in DESIGN.md, and have
-`TrustPolicy::check` (or the build) warn when `2q - n < 2`. Gossip between
-devices (comparing checkpoints) is the other standard defence.
+(TrustPolicy accepted such a policy at the time). Gossip between devices
+(comparing checkpoints) is the other standard defence.
+
+*Fixed in PR 23 (SEAL-51):* TrustPolicy refuses a quorum of half the
+witnesses or fewer, DESIGN.md states the `2q - n` rule, and
+`colluders_tolerated()` reports it. Part 5 checks the fix.
 
 ### 2. Account keys (`account_keys.spthy`)
 
@@ -115,6 +117,73 @@ for reading. That shrinks the window from an hour to minutes without new
 round trips. A concurrent write that genuinely races a removal remains
 readable by the removed member, as in every group protocol (MLS too).
 
+*Fixed in PR 23 (SEAL-50):* writes need a checkpoint whose quorum
+cosigned within `WRITE_MAX_AGE_SECS` (90 s). Part 5 checks the fix.
+
+### 5. Write freshness and the quorum rule together (`write_freshness.spthy`)
+
+PR 23's two fixes, with time cut into 90 s periods (Tick) as in part 4.
+`-D=N3Q2`: three witnesses, quorum 2. `-D=N2Q1`: two witnesses, quorum 1,
+the kind of policy PR 23 now refuses.
+
+| Lemma | Result |
+|---|---|
+| removal_can_be_confirmed, stale_write_within_window | traces found (expected): a write racing the removal inside the 90 s window still uses the old key, as in every group protocol |
+| no_stale_write_after_window (3 of 3, quorum 2) | proven: once the removal is witnessed and 90 s have passed, no device writes on the old view |
+| one_colluder_reopens_it (quorum 2 of 3) | trace found (expected): one colluding witness reopens the window; 2q - n = 1, so this policy tolerates no colluder (part 1) |
+| stale_write_forever_with_small_quorum (quorum 1 of 2) | trace found: with quorum at half or less, honest witnesses that never saw the removal keep cosigning the old tree, so the window never closes |
+
+So the two fixes depend on each other: the 90 s rule closes the window
+only because a quorum above half can't be met without a witness that saw
+the removal.
+
+### 6. Plain and auditing witnesses (`auditors.spthy`)
+
+A plain witness checks only that the log grows append-only, so it cosigns
+whatever map root a checkpoint carries; an auditor replays the leaves and
+cosigns only the true map. Three witnesses, quorum 2, no fork.
+
+| Lemma | Result |
+|---|---|
+| true_map_accepted | trace found (expected) |
+| one_auditor_lies_map (audit quorum 1) | trace found: audit quorum 1 tolerates no colluding auditor, whatever the plain witnesses do |
+| false_map_needs_audit_quorum (audit quorum 2) | proven: a false map needs both auditors on the server's side |
+
+This matches `colluders_tolerated()` since PR 31 (SEAL-59):
+min(2q - n - 1, audit_quorum - 1). So parts 2, 3 and 7's "one map all
+devices see" holds while fewer than that many witnesses collude.
+
+### 7. Spaces over any number of key changes (`spaces_epochs.spthy`)
+
+Unbounded: any number of epochs, members added, removed, suspended and
+added back, version 2 wrapping (only the new key to existing members, the
+whole keyring to newcomers), and any member except the owner taken over
+at any time. A recovery code used by someone else is a takeover: the
+recovery bundle holds the current account keys. The owners' suspension
+(PR 12) is a removal of those keys; let_back_in is an add of the new keys.
+The attacker (the server and every compromised member) can send any wrap,
+the junk keys of SEAL-48 included. The owner is honest (a dishonest owner
+can hand keys to anyone) and all devices see the owner's entries.
+
+| Lemma | Result |
+|---|---|
+| knows_only_members | proven (induction): only members of an epoch, or of a later one, ever hold its key |
+| epoch_key_secret | proven: an epoch key reaches the attacker only through someone compromised who was a member of that epoch or a later one |
+| held_keys_are_epoch_keys, files_use_epoch_keys | proven: a device takes a key only if it matches the owner's signed `key_commit`, so every file is under a real epoch key |
+| files_use_epoch_keys with `-D=NOCOMMIT` | **falsified, as intended**: without the commitment check, any member or the server can plant a key it chose and read new files. The check is load-bearing |
+| file_secret | proven: the same as epoch_key_secret, for every file |
+| removed_reads_nothing_new | proven: someone removed (or suspended after a recovery) reads nothing written from the removal on, unless an owner adds them back or another compromised person is a member then |
+| readded_reads_history | trace found (by design): someone added back gets the keys of the epochs while they were out, so they read what was written meanwhile |
+
+The last row is a design choice worth knowing: let_back_in, and any re-add
+of an earlier member, hands over everything written while they were
+away, because newcomers get the whole keyring.
+
+What these proofs cover about wraps: the owner wraps each new key to
+exactly the members after the change (the Verus policy checks the declared
+recipient list). Wraps are anonymous KEM ciphertexts, so readers can't
+check who can open each one; the models trust the honest owner on that.
+
 ## What is assumed (not proven here)
 
 * Perfect cryptography: signatures can't be forged, encryption hides
@@ -126,20 +195,31 @@ readable by the removed member, as in every group protocol (MLS too).
 * The web app's code is honest (SEAL-10: the server serves it).
 * The person compares the device approval code honestly, and a recovery
   code is typed only into the person's own browser.
-* Parts 2 and 3 assume one map that all devices see (honest witness
+* Parts 2, 3 and 7 assume one map that all devices see (honest witness
   quorum as in part 1). Part 4 abstracts membership to "before" and
-  "after" one removal.
+  "after" one removal; part 7 drops that.
+* Clocks: the 300 s skew allowance for cosignature times is not modelled;
+  a period in parts 4 and 5 stands for the window including it.
 
 ## Not covered (left for more work or outside experts)
 
-* Unbounded identity histories in part 3 (the bounded model covers three
-  versions; an inductive proof didn't finish in the time available).
-* The space log glue (`space.rs`) beyond one removal: adds, role changes,
-  `ReplaceMember` with recovered members (SEAL-44, PR 12), v1/v2 entry
-  formats (PR 15), skips. The Verus proofs cover the rules; the glue that
-  turns entries into rule steps is still only tested.
-* Agreement of honest members on membership and epoch (PR 15's claim);
-  under one map it follows from the log being one chain, but it isn't
-  stated as a lemma yet.
+* Identity histories longer than three versions (part 3). Four unbounded
+  models (hash-chained bodies, persistent version facts, three search
+  strategies and a custom goal order) all ran out of memory, so this is
+  not practical with Tamarin here. What covers it: `check_successor` is a
+  rule about one step, and every property in part 3 is a step invariant
+  (a recovery key changes only with a recovery-code signature; an account
+  key at step n+1 is signed by the key at step n; after a recovery every
+  next step is signed by secrets made at or after it). The three-version
+  model checks every way two steps combine, and by induction on the
+  number of steps the same holds for any length. That last step is an
+  argument on paper, not a machine proof.
+* The glue in `space.rs` that turns entries into rule steps (decoding,
+  v1/v2 formats, skips, problems, and which records may become members)
+  is tested, not proven. Part 7 models the key handling, the Verus proofs
+  the rules.
+* Agreement of honest members on membership and epoch (PR 15's claim):
+  under one map it follows from the log being one chain and the policy
+  being deterministic (Verus), but it isn't stated as a lemma.
 * Sessions, cookies, rate limits, the HTTP API, and the browser.
 * Metadata the server learns (listed in DESIGN.md section 9).
