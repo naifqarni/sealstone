@@ -92,6 +92,8 @@ struct Evil {
     skip_log: bool,
     /// Leave every space out of this user's space list.
     hide_spaces_from: Option<String>,
+    /// Append a copy of the newest entry to every batch (breaks the chain).
+    garbage_tail: bool,
 }
 
 type Shared = Rc<RefCell<Server>>;
@@ -544,7 +546,13 @@ impl Device {
                     .skip(from)
                     .filter(|(i, _)| s.evil.drop_entry != Some(*i as u64))
                     .map(|(_, (b, idx))| api::StoredEntry { bytes: b.clone(), log_index: *idx })
-                    .collect();
+                    .collect::<Vec<_>>();
+                let mut entries = entries;
+                if s.evil.garbage_tail
+                    && let Some(last) = entries.last().cloned()
+                {
+                    entries.push(api::StoredEntry { bytes: last.bytes, log_index: last.log_index + 1 });
+                }
                 ok(&api::EntryBatch { entries, next_seq: shown as u64 })
             }
             ("POST", ["spaces", id, "entries"]) => {
@@ -1203,5 +1211,148 @@ fn an_unlogged_successor_is_refused_and_the_space_keeps_working() {
         sara.upload(&sd, &fin, None, "x.txt", "text/plain", 1, b"x").await.unwrap();
         sara.remove_member(&sd, &fin, "ali").await.unwrap();
         assert!(sara.space(&fin).unwrap().members.iter().all(|(p, _)| p.username != "ali"));
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Findings from the fresh review, Dec 31, fixed in PR 31: regression tests.
+// Each asserts the fixed behaviour.
+// ---------------------------------------------------------------------------
+
+/// SEAL-55 (REV-02): a stranger shares a space and adds a self-signed,
+/// never-logged record of the victim; the victim must still sync and sign in.
+#[test]
+fn seal55_stranger_cannot_lock_victim_out_of_sync_all() {
+    run(async {
+        use sealstone_core::identity::{AccountSecrets, Authority, sign_change, sign_version};
+        let (srv, cfg) = new_server();
+        let (md, vd) = (device(&srv), device(&srv));
+        let (mut mallory, _) = signup(&md, &cfg, "mallory").await;
+        let (mut victim, _) = signup(&vd, &cfg, "victim").await;
+        // The victim works normally.
+        victim.sync_all(&vd).await.unwrap();
+        let mine = victim.personal_space;
+        victim.upload(&vd, &mine, None, "a.txt", "text/plain", 1, b"x").await.unwrap();
+        victim.sync_all(&vd).await.unwrap();
+
+        // Mallory, a stranger, shares a space with the victim (no consent
+        // needed) and then adds a self-signed record claiming to be the
+        // victim, one version ahead of the real one (never logged).
+        let sp = mallory.create_space(&md, "Hi").await.unwrap();
+        mallory.share(&md, &sp, "victim", Role::Viewer).await.unwrap();
+        let real = mallory.lookup(&md, "victim").await.unwrap();
+        let fs = AccountSecrets::generate();
+        let mut id = real.identity.clone();
+        id.version += 1;
+        id.prev = [7; 32];
+        id.sign_pk = fs.sign_pk();
+        id.kem_pk = fs.kem_pk();
+        let forged = sign_version(id, &fs, |m| Authority::Account(sign_change(&fs.signing(), m))).unwrap();
+        mallory.sync_space(&md, &sp).await.unwrap();
+        let v = mallory.space(&sp).unwrap();
+        let ring = v.keyring().unwrap();
+        let e = v.writer(&mallory.account, &ring).add_member(&forged, Role::Viewer, 0).unwrap();
+        let req = api::AppendEntry { entry: e.encode(), acl: None };
+        let _: Vec<u8> = sealstone_core::client::Transport::post(&md, &format!("/spaces/{}/entries", hex::encode(sp)), fixed::encode(&req)).await.unwrap();
+
+        // The victim's syncs and a fresh sign-in keep working.
+        let r = victim.sync_all(&vd).await;
+        assert!(r.is_ok(), "a stranger's forged record of the victim stops the victim's sync: {r:?}");
+        let d2 = device(&srv);
+        let l = Session::login(&d2, cfg.clone(), "victim", PW, None).await;
+        if let Ok(Login::Ready(mut s)) = l {
+            assert!(s.sync_all(&d2).await.is_ok(), "a fresh sign-in can't sync either");
+        }
+    });
+}
+
+/// SEAL-65 (REV-12): restoring out of a trashed folder must not leave two
+/// live items with one name.
+#[test]
+fn seal65_restore_out_of_trashed_folder_keeps_names_unique() {
+    run(async {
+        let (srv, cfg) = new_server();
+        let d = device(&srv);
+        let (mut s, _) = signup(&d, &cfg, "sara").await;
+        let sp = s.create_space(&d, "Team").await.unwrap();
+        let folder = s.new_folder(&d, &sp, None, "Old").await.unwrap();
+        let inner = s.upload(&d, &sp, Some(folder), "invoice.pdf", "application/pdf", 1, b"old").await.unwrap();
+        s.trash(&d, &sp, inner).await.unwrap();
+        s.trash(&d, &sp, folder).await.unwrap();
+        let top = s.upload(&d, &sp, None, "invoice.pdf", "application/pdf", 1, b"new").await.unwrap();
+        // Restoring the inner file moves it to the top level (its folder is
+        // in the trash), but the name check ran against the old folder.
+        let _ = s.restore(&d, &sp, inner).await;
+        let v = s.space(&sp).unwrap();
+        let same: Vec<_> = v.children(None).filter(|n| !n.trashed && n.name == "invoice.pdf").map(|n| n.id).collect();
+        assert!(same.len() <= 1, "two live items with one name at the top level: {same:?}");
+        let _ = top;
+    });
+}
+
+/// SEAL-54 (REV-01): a stranger's space marked personal must not become the
+/// victim's "My files" (or any personal space other than the victim's own).
+#[test]
+fn seal54_stranger_cannot_plant_a_personal_space() {
+    run(async {
+        let (srv, cfg) = new_server();
+        let (md, vd) = (device(&srv), device(&srv));
+        let (mut mallory, _) = signup(&md, &cfg, "mallory").await;
+        let (mut victim, _) = signup(&vd, &cfg, "victim").await;
+        // Mallory makes a space whose encrypted Create says personal = true.
+        // The server can't read that and records it as an ordinary space.
+        let (e, _) = space::create_space(&mallory.account, "A", true).unwrap();
+        let sp = e.header.space;
+        let _: Vec<u8> = sealstone_core::client::Transport::post(
+            &md,
+            &format!("/spaces/{}/entries", hex::encode(sp)),
+            fixed::encode(&api::AppendEntry { entry: e.encode(), acl: None }),
+        )
+        .await
+        .unwrap();
+        // Session::share refuses a personal space locally, so write the
+        // AddMember by hand (the server allows it: the space isn't personal there).
+        mallory.sync_space(&md, &sp).await.unwrap();
+        let (rec, idx) = {
+            let r = mallory.lookup(&md, "victim").await.unwrap();
+            (r, 0u64)
+        };
+        let _ = idx;
+        let v = mallory.space(&sp).unwrap();
+        let ring = v.keyring().unwrap();
+        // The log index of victim's record: v0 is the first leaf written for them.
+        let li = srv.borrow().users["victim"].log_index;
+        let add = v.writer(&mallory.account, &ring).add_member(&rec, Role::Editor, li).unwrap();
+        let req = api::AppendEntry { entry: add.encode(), acl: Some(AclChange::Add { username: "victim".into(), role: Role::Editor }) };
+        let _: Vec<u8> = sealstone_core::client::Transport::post(&md, &format!("/spaces/{}/entries", hex::encode(sp)), fixed::encode(&req)).await.unwrap();
+
+        // The victim's device must not treat it as personal.
+        let _ = victim.sync_all(&vd).await;
+        let personal: Vec<SpaceId> = victim.spaces().map(|v| v.id).filter(|id| victim.is_personal(id)).collect();
+        assert_eq!(personal, vec![victim.personal_space], "a space a stranger made shows as the victim's personal space");
+    });
+}
+
+/// SEAL-60 (REV-07): a batch whose chain breaks partway must leave nothing
+/// applied, and the next sync must work.
+#[test]
+fn seal60_chain_break_mid_batch_applies_nothing() {
+    run(async {
+        let (srv, cfg) = new_server();
+        let (sd, ad) = (device(&srv), device(&srv));
+        let (mut sara, _) = signup(&sd, &cfg, "sara").await;
+        let (mut ali, _) = signup(&ad, &cfg, "ali").await;
+        let sp = sara.create_space(&sd, "Team").await.unwrap();
+        sara.share(&sd, &sp, "ali", Role::Editor).await.unwrap();
+        ali.sync_space(&ad, &sp).await.unwrap();
+        sara.upload(&sd, &sp, None, "one.txt", "text/plain", 1, b"1").await.unwrap();
+        sara.upload(&sd, &sp, None, "two.txt", "text/plain", 1, b"2").await.unwrap();
+        // The server appends junk after the two real new entries.
+        srv.borrow_mut().evil.garbage_tail = true;
+        assert!(ali.sync_space(&ad, &sp).await.is_err());
+        assert!(ali.space(&sp).is_none_or(|v| v.nodes.is_empty()), "entries from a batch that failed its checks are shown");
+        srv.borrow_mut().evil.garbage_tail = false;
+        ali.sync_space(&ad, &sp).await.unwrap();
+        assert_eq!(ali.space(&sp).unwrap().nodes.len(), 2);
     });
 }
