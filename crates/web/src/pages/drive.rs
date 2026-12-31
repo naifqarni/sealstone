@@ -5,8 +5,8 @@ use super::{Preview, blob_url, previewable, save_bytes};
 use crate::app::{AppState, use_app};
 use crate::client::{Crumb, Integrity, Item, ItemKind, Role, Space};
 use crate::i18n::{I18n, K, err_text, tr, use_i18n, when};
-use crate::ui::icons::{I, Icon, icon_for};
-use crate::ui::{Field, Modal, Spinner, Toasts, human_size};
+use crate::ui::icons::{I, Icon, file_kind, icon_for};
+use crate::ui::{EmptyState, ErrorState, Field, Modal, SkeletonRows, Spinner, Toasts, dismissable, human_size, menu_keys};
 use leptos::ev;
 use leptos::html;
 use leptos::prelude::*;
@@ -38,6 +38,9 @@ struct Ctx {
     dialog: RwSignal<Dialog>,
     open_file: RwSignal<Option<Item>>,
     can_write: Signal<bool>,
+    /// Opens the file picker (or the folder picker).
+    pick_files: Callback<()>,
+    pick_folder: Callback<()>,
 }
 
 fn report(i: I18n, toasts: Toasts, e: &crate::client::ClientError) {
@@ -62,8 +65,6 @@ pub fn Drive() -> impl IntoView {
         spaces.with(|v| v.as_ref().and_then(|v| v.iter().find(|x| x.id == s).cloned()))
     });
     let can_write = Signal::derive(move || this_space.get().is_some_and(|s| s.your_role != Role::Viewer));
-    let ctx = Ctx { space, folder, dialog, open_file, can_write };
-    provide_context(ctx.clone());
 
     let listing = {
         let app = app.clone();
@@ -164,6 +165,29 @@ pub fn Drive() -> impl IntoView {
         }
     });
     let upload_menu = RwSignal::new(false);
+    let upload_wrap = NodeRef::<html::Div>::new();
+    dismissable(upload_menu, upload_wrap);
+    let pick_files = Callback::new(move |_| {
+        if let Some(f) = file_input.get_untracked() {
+            f.click()
+        }
+    });
+    let pick_folder = Callback::new(move |_| {
+        if let Some(f) = folder_input.get_untracked() {
+            f.click()
+        }
+    });
+    let ctx = Ctx { space, folder, dialog, open_file, can_write, pick_files, pick_folder };
+    provide_context(ctx);
+    // Escape closes the preview when no dialog or menu is open.
+    let esc = window_event_listener(ev::keydown, move |e| {
+        if e.key() == "Escape" && ctx.dialog.get_untracked() == Dialog::None && !e.default_prevented() {
+            if open_file.get_untracked().is_some() {
+                open_file.set(None);
+            }
+        }
+    });
+    on_cleanup(move || esc.remove());
     let on_drop = {
         let start = start_uploads.clone();
         move |e: ev::DragEvent| {
@@ -206,11 +230,11 @@ pub fn Drive() -> impl IntoView {
                         {move || this_space.get().filter(|s| !s.personal).map(|s| view! { <MembersButton space=s/> })}
                         <Show when=move || can_write.get()>
                             <button class="secondary" on:click=move |_| dialog.set(Dialog::NewFolder)>
-                                <I icon=Icon::FolderPlus/><span class="label">{tr(K::NewFolder)}</span>
+                                <I icon=Icon::FolderPlus/><span class="btn-label">{tr(K::NewFolder)}</span>
                             </button>
-                            <div class="split menu-wrap">
+                            <div class="split menu-wrap" node_ref=upload_wrap>
                                 <button class="primary" on:click=move |_| { if let Some(f) = file_input.get() { f.click() } }>
-                                    <I icon=Icon::Upload/><span class="label">{tr(K::Upload)}</span>
+                                    <I icon=Icon::Upload/><span class="btn-label">{tr(K::Upload)}</span>
                                 </button>
                                 <button class="primary caret" aria-haspopup="menu" aria-expanded=move || upload_menu.get().to_string()
                                     aria-label=move || i.t(K::UploadFolder)
@@ -218,7 +242,7 @@ pub fn Drive() -> impl IntoView {
                                     <I icon=Icon::ChevronDown/>
                                 </button>
                                 <Show when=move || upload_menu.get()>
-                                    <div class="menu" role="menu" on:click=|e| e.stop_propagation()>
+                                    <div class="menu" role="menu" on:keydown=menu_keys>
                                         <button role="menuitem" on:click=move |_| { upload_menu.set(false); if let Some(f) = file_input.get() { f.click() } }>
                                             <I icon=Icon::File/>{tr(K::UploadFiles)}
                                         </button>
@@ -239,13 +263,19 @@ pub fn Drive() -> impl IntoView {
                 <div class="content" class:with-preview=move || open_file.get().is_some()>
                     <div class="listing">
                             {move || match list_state.get() {
-                                ListState::Loading => view! { <div class="list-loading"><Spinner/></div> }.into_any(),
-                                ListState::Failed(e) => view! { <div class="empty"><I icon=Icon::Alert/><p>{err_text(i, &e)}</p></div> }.into_any(),
+                                ListState::Loading => view! { <SkeletonRows/> }.into_any(),
+                                ListState::Failed(e) => {
+                                    let text = err_text(i, &e);
+                                    view! { <ErrorState text=text retry=Callback::new(move |_| { list_state.set(ListState::Loading); listing.refetch() })/> }.into_any()
+                                }
                                 ListState::Ready => view! { <ItemList items=Signal::from(items_now) filter=filter/> }.into_any(),
                             }}
 
                     </div>
-                    {move || open_file.get().map(|item| view! { <FilePreview item=item/> })}
+                    {move || open_file.get().map(|item| view! {
+                        <div class="sheet-scrim" on:click=move |_| open_file.set(None)></div>
+                        <FilePreview item=item/>
+                    })}
                 </div>
                 <Show when=move || { dragging.get() > 0 }>
                     <div class="dropzone"><div><I icon=Icon::Upload/><p>{tr(K::DropHere)}</p></div></div>
@@ -373,12 +403,8 @@ fn Breadcrumbs(listing: LocalResource<(crate::client::Result<Vec<Item>>, Vec<Cru
 fn IntegrityChip(integrity: LocalResource<Option<Integrity>>) -> impl IntoView {
     let i = use_i18n();
     let open = RwSignal::new(false);
-    let handle = window_event_listener(ev::keydown, move |e| {
-        if e.key() == "Escape" {
-            open.set(false);
-        }
-    });
-    on_cleanup(move || handle.remove());
+    let wrap = NodeRef::<html::Div>::new();
+    dismissable(open, wrap);
     view! {
         <Suspense fallback=|| ()>
             {move || integrity.get().flatten().map(|g| {
@@ -390,8 +416,8 @@ fn IntegrityChip(integrity: LocalResource<Option<Integrity>>) -> impl IntoView {
                                             &crate::i18n::digits(i.lang.get(), &g.witnesses_total.to_string())])
                 } else { i.t(K::TamperedDetail).to_string() };
                 view! {
-                    <div class="chip-wrap">
-                        <button class="chip" class:ok=ok && !warn class:warn=warn class:bad=!ok aria-expanded=move || open.get().to_string()
+                    <div class="chip-wrap" node_ref=wrap>
+                        <button class="chip" aria-haspopup="dialog" class:ok=ok && !warn class:warn=warn class:bad=!ok aria-expanded=move || open.get().to_string()
                             on:click=move |_| open.update(|o| *o = !*o)>
                             {if ok { view! { <I icon=Icon::Seal/> }.into_any() } else { view! { <I icon=Icon::Alert/> }.into_any() }}
                             <span>{if ok { i.t(K::Verified) } else { i.t(K::Tampered) }}</span>
@@ -429,7 +455,7 @@ fn MembersButton(space: Space) -> impl IntoView {
     view! {
         <button class="secondary" on:click=move |_| ctx.dialog.set(Dialog::Share)>
             <I icon=Icon::People/>
-            <span class="label">{move || if n <= 1 { i.t(K::Share).to_string() } else {
+            <span class="btn-label">{move || if n <= 1 { i.t(K::Share).to_string() } else {
                 i.f(K::Members, &[&crate::i18n::digits(i.lang.get(), &n.to_string())]) }}</span>
         </button>
     }
@@ -448,11 +474,13 @@ fn ItemList(items: Signal<Vec<Item>>, filter: RwSignal<String>) -> impl IntoView
     move || {
         if empty.get() {
             view! {
-                <div class="empty">
-                    <div class="empty-art"><I icon=Icon::Folder/></div>
-                    <h2>{tr(K::EmptyTitle)}</h2>
-                    <Show when=move || ctx.can_write.get()><p class="muted">{tr(K::EmptyBody)}</p></Show>
-                </div>
+                <EmptyState icon=Icon::Folder title=K::EmptyTitle
+                    body=Signal::derive(move || if ctx.can_write.get() { i.t(K::EmptyBody).to_string() } else { i.t(K::EmptyViewOnly).to_string() })>
+                    <Show when=move || ctx.can_write.get()>
+                        <button class="primary" on:click=move |_| ctx.pick_files.run(())><I icon=Icon::Upload/>{tr(K::UploadFiles)}</button>
+                        <button class="secondary" on:click=move |_| ctx.pick_folder.run(())><I icon=Icon::Folder/>{tr(K::UploadFolder)}</button>
+                    </Show>
+                </EmptyState>
             }
             .into_any()
         } else {
@@ -489,9 +517,12 @@ fn Row(item: Item) -> impl IntoView {
     let toasts = expect_context::<Toasts>();
     let navigate = use_navigate();
     let menu = RwSignal::new(false);
-    let (icon, size) = match &item.kind {
-        ItemKind::Folder => (Icon::Folder, None),
-        ItemKind::File { size, mime } => (icon_for(&item.name, mime), Some(*size)),
+    let (icon, tint, size) = match &item.kind {
+        ItemKind::Folder => (Icon::Folder, "", None),
+        ItemKind::File { size, mime } => {
+            let (ic, t) = file_kind(&item.name, mime);
+            (ic, t, Some(*size))
+        }
     };
     let folder = item.is_folder();
     let it = item.clone();
@@ -521,24 +552,24 @@ fn Row(item: Item) -> impl IntoView {
     let (r, m, d) = (item.clone(), item.clone(), item.clone());
     let app_row = StoredValue::new(app.clone());
     let menu_close = move || menu.set(false);
-    let handle = window_event_listener(ev::click, move |_| menu.set(false));
-    on_cleanup(move || handle.remove());
+    let menu_wrap = NodeRef::<html::Div>::new();
+    dismissable(menu, menu_wrap);
     view! {
         <li class="row" class:selected=selected class:folder=folder>
             <button class="row-main" on:click=open>
-                <span class="row-icon" class:is-folder=folder><I icon=icon/></span>
-                <span class="col-name name">{item.name.clone()}</span>
+                <span class=format!("row-icon {tint}") class:is-folder=folder><I icon=icon/></span>
+                <span class="col-name name"><span class="name-text" dir="auto">{item.name.clone()}</span></span>
                 <span class="col-mod muted">{move || when(i.lang.get(), item.modified)}<span class="by">" · "<bdi>{item.modified_by.clone()}</bdi></span></span>
                 <span class="col-size muted">{move || size.map(|s| human_size(i.lang.get(), s)).unwrap_or_else(|| "—".into())}</span>
             </button>
-            <div class="col-menu menu-wrap">
+            <div class="col-menu menu-wrap" node_ref=menu_wrap>
                 <button class="ghost icon-only" aria-haspopup="menu" aria-expanded=move || menu.get().to_string()
                     aria-label={let n = item.name.clone(); move || format!("{} · {}", i.t(K::More), n)}
                     on:click=move |e| { e.stop_propagation(); menu.update(|m| *m = !*m) }>
                     <I icon=Icon::More/>
                 </button>
                 {move || { let (r, m, d, dl) = (r.clone(), m.clone(), d.clone(), dl.clone()); menu.get().then(move || view! {
-                    <div class="menu" role="menu" on:click=|e| e.stop_propagation()>
+                    <div class="menu" role="menu" on:keydown=menu_keys>
                         {(!folder).then(|| view! { <button role="menuitem" on:click=dl.clone()><I icon=Icon::Download/>{tr(K::Download)}</button> })}
                         {ctx.can_write.get_untracked().then(|| view! {
                             <button role="menuitem" on:click=move |_| set(Dialog::Rename(r.clone()))><I icon=Icon::Pencil/>{tr(K::Rename)}</button>
@@ -609,7 +640,7 @@ fn FilePreview(item: Item) -> impl IntoView {
     view! {
         <aside class="preview" aria-label=item_name>
             <header>
-                <h2 class="name">{item.name.clone()}</h2>
+                <h2 class="name" dir="auto">{item.name.clone()}</h2>
                 <button class="ghost icon-only" aria-label=move || i.t(K::Close) on:click=move |_| ctx.open_file.set(None)><I icon=Icon::Close/></button>
             </header>
             <div class="preview-body">

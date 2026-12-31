@@ -5,6 +5,7 @@ use icons::{I, Icon};
 use leptos::ev;
 use leptos::html;
 use leptos::prelude::*;
+use wasm_bindgen::JsCast;
 
 /// A labelled text field with an optional hint and error.
 #[component]
@@ -87,26 +88,71 @@ pub fn Spinner() -> impl IntoView {
     view! { <span class="spinner" aria-hidden="true"></span> }
 }
 
-/// A modal dialog. Escape and the backdrop close it; focus moves inside.
+/// A modal dialog. Escape and the backdrop close it; focus moves inside,
+/// Tab stays inside, the page behind doesn't scroll, and focus goes back
+/// to whatever opened it. On phones it rises from the bottom as a sheet.
 #[component]
 pub fn Modal(open: RwSignal<bool>, title: Signal<String>, children: ChildrenFn, #[prop(optional)] wide: bool) -> impl IntoView {
     let panel = NodeRef::<html::Div>::new();
     let i = use_i18n();
     let title_id = "modal-title";
+    // The element that had focus before the dialog opened.
+    let opener = StoredValue::new_local(None::<web_sys::HtmlElement>);
+    let was_open = StoredValue::new(false);
+    Effect::new(move |_| {
+        let now = open.get();
+        let before = was_open.get_value();
+        was_open.set_value(now);
+        let body = document().body();
+        if now && !before {
+            opener.set_value(document().active_element().and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok()));
+            if let Some(b) = &body {
+                let _ = b.class_list().add_1("modal-open");
+            }
+        } else if !now && before {
+            if let Some(b) = &body {
+                let _ = b.class_list().remove_1("modal-open");
+            }
+            if let Some(el) = opener.get_value() {
+                if el.is_connected() {
+                    let _ = el.focus();
+                }
+            }
+        }
+    });
     Effect::new(move |_| {
         if open.get() {
             if let Some(el) = panel.get() {
-                // Focus the first field or button inside.
-                let target = el.query_selector("input, select, textarea, button.primary, button").ok().flatten();
-                if let Some(t) = target.and_then(|t| wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(t).ok()) {
+                // Focus the first field, else the main button, else anything.
+                let target = el
+                    .query_selector(".modal-body input:not([type=hidden]), .modal-body select, .modal-body textarea")
+                    .ok()
+                    .flatten()
+                    .or_else(|| el.query_selector(".modal-body button.primary, .modal-body button.danger-solid").ok().flatten())
+                    .or_else(|| el.query_selector("button").ok().flatten());
+                if let Some(t) = target.and_then(|t| t.dyn_into::<web_sys::HtmlElement>().ok()) {
                     let _ = t.focus();
                 }
             }
         }
     });
+    on_cleanup(move || {
+        if was_open.try_get_value().unwrap_or(false) {
+            if let Some(b) = document().body() {
+                let _ = b.class_list().remove_1("modal-open");
+            }
+        }
+    });
     let handle = window_event_listener(ev::keydown, move |e| {
-        if open.get_untracked() && e.key() == "Escape" {
+        if !open.get_untracked() {
+            return;
+        }
+        if e.key() == "Escape" {
             open.set(false);
+        } else if e.key() == "Tab" {
+            if let Some(el) = panel.get_untracked() {
+                trap_tab(&el, &e);
+            }
         }
     });
     on_cleanup(move || handle.remove());
@@ -124,6 +170,152 @@ pub fn Modal(open: RwSignal<bool>, title: Signal<String>, children: ChildrenFn, 
                 <div class="modal-body">{move || children.with_value(|c| c())}</div>
             </div>
         </Show>
+    }
+}
+
+const FOCUSABLE: &str = "a[href], button:not([disabled]), input:not([disabled]):not([type=hidden]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex='-1'])";
+
+/// Keeps Tab and Shift+Tab inside `root`.
+fn trap_tab(root: &web_sys::HtmlElement, e: &web_sys::KeyboardEvent) {
+    let Ok(list) = root.query_selector_all(FOCUSABLE) else { return };
+    let items: Vec<web_sys::HtmlElement> = (0..list.length())
+        .filter_map(|n| list.item(n))
+        .filter_map(|n| n.dyn_into::<web_sys::HtmlElement>().ok())
+        .filter(|el| el.offset_parent().is_some())
+        .collect();
+    let (Some(first), Some(last)) = (items.first(), items.last()) else { return };
+    let active = document().active_element();
+    let at = |el: &web_sys::HtmlElement| active.as_ref().is_some_and(|a| a == el.unchecked_ref::<web_sys::Element>());
+    let inside = active.as_ref().is_some_and(|a| root.contains(Some(a)));
+    if e.shift_key() && (at(first) || !inside) {
+        e.prevent_default();
+        let _ = last.focus();
+    } else if !e.shift_key() && (at(last) || !inside) {
+        e.prevent_default();
+        let _ = first.focus();
+    }
+}
+
+/// Closes a menu or popover on a press outside `wrap` (which holds both the
+/// button that opens it and the menu itself) and on Escape, which also
+/// puts focus back on the button.
+pub fn dismissable(open: RwSignal<bool>, wrap: NodeRef<html::Div>) {
+    let down = window_event_listener(ev::pointerdown, move |e| {
+        if !open.get_untracked() {
+            return;
+        }
+        let Some(el) = wrap.get_untracked() else { return };
+        let inside = e.target().and_then(|t| t.dyn_into::<web_sys::Node>().ok()).is_some_and(|t| el.contains(Some(&t)));
+        if !inside {
+            open.set(false);
+        }
+    });
+    let key = window_event_listener(ev::keydown, move |e| {
+        if open.get_untracked() && e.key() == "Escape" {
+            open.set(false);
+            if let Some(btn) = wrap.get_untracked().and_then(|w| w.query_selector("[aria-haspopup], [aria-expanded]").ok().flatten()) {
+                if let Ok(b) = btn.dyn_into::<web_sys::HtmlElement>() {
+                    let _ = b.focus();
+                }
+            }
+        }
+    });
+    on_cleanup(move || {
+        down.remove();
+        key.remove();
+    });
+}
+
+/// Arrow keys, Home and End move between a menu's items. Put it on the
+/// element with role="menu".
+pub fn menu_keys(e: web_sys::KeyboardEvent) {
+    let key = e.key();
+    if !matches!(key.as_str(), "ArrowDown" | "ArrowUp" | "Home" | "End") {
+        return;
+    }
+    let Some(menu) = e.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) else { return };
+    let Ok(list) = menu.query_selector_all("[role=menuitem]:not([disabled])") else { return };
+    let items: Vec<web_sys::HtmlElement> = (0..list.length()).filter_map(|n| list.item(n)).filter_map(|n| n.dyn_into().ok()).collect();
+    if items.is_empty() {
+        return;
+    }
+    e.prevent_default();
+    let active = document().active_element();
+    let pos = items.iter().position(|el| active.as_ref().is_some_and(|a| a == el.unchecked_ref::<web_sys::Element>()));
+    let n = items.len();
+    let next = match (key.as_str(), pos) {
+        ("Home", _) => 0,
+        ("End", _) => n - 1,
+        ("ArrowDown", Some(p)) => (p + 1) % n,
+        ("ArrowDown", None) => 0,
+        ("ArrowUp", Some(p)) => (p + n - 1) % n,
+        _ => n - 1,
+    };
+    let _ = items[next].focus();
+}
+
+/// Moves focus to a menu's first item once it is on the page.
+pub fn focus_first_item(menu: NodeRef<html::Div>) {
+    Effect::new(move |_| {
+        if let Some(m) = menu.get() {
+            if let Some(b) = m.query_selector("[role=menuitem]").ok().flatten().and_then(|b| b.dyn_into::<web_sys::HtmlElement>().ok()) {
+                let _ = b.focus();
+            }
+        }
+    });
+}
+
+/// Grey placeholder rows shaped like the list, while it loads.
+#[component]
+pub fn SkeletonRows(#[prop(default = 6)] rows: usize) -> impl IntoView {
+    let i = use_i18n();
+    view! {
+        <div class="skeleton" role="status" aria-label=move || i.t(K::Loading)>
+            {(0..rows).map(|n| view! {
+                <div class="skel-row" aria-hidden="true">
+                    <span class="skel skel-icon"></span>
+                    <span class="skel skel-name" data-w=(n % 3).to_string()></span>
+                    <span class="skel skel-mod"></span>
+                    <span class="skel skel-size"></span>
+                </div>
+            }).collect_view()}
+        </div>
+    }
+}
+
+/// A calm "nothing here" block: picture, title, a line, and any buttons.
+#[component]
+pub fn EmptyState(
+    icon: Icon,
+    title: K,
+    #[prop(optional, into)] body: Option<Signal<String>>,
+    #[prop(optional)] tone: &'static str,
+    #[prop(optional)] children: Option<Children>,
+) -> impl IntoView {
+    view! {
+        <div class="empty">
+            <div class=format!("empty-art {tone}")><I icon=icon/></div>
+            <h2>{tr(title)}</h2>
+            {body.map(|b| view! { <p class="muted">{move || b.get()}</p> })}
+            {children.map(|c| view! { <div class="empty-actions">{c()}</div> })}
+        </div>
+    }
+}
+
+/// Something failed to load: say so in our words, with Try again.
+#[component]
+pub fn ErrorState(#[prop(into)] text: Signal<String>, #[prop(optional)] retry: Option<Callback<()>>) -> impl IntoView {
+    view! {
+        <div class="empty" role="alert">
+            <div class="empty-art bad"><I icon=Icon::Alert/></div>
+            <h2>{tr(K::LoadFailed)}</h2>
+            <p class="muted">{move || text.get()}</p>
+            {retry.map(|f| view! {
+                <div class="empty-actions">
+                    <button class="secondary" on:click=move |_| f.run(())><I icon=Icon::Restore/>{tr(K::TryAgain)}</button>
+                </div>
+            })}
+        </div>
     }
 }
 

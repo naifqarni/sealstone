@@ -5,8 +5,8 @@ use super::shell::Shell;
 use crate::app::use_app;
 use crate::client::{ClientError, Item, ItemKind, Role};
 use crate::i18n::{K, err_text, tr, use_i18n, when};
-use crate::ui::icons::{I, Icon, icon_for};
-use crate::ui::{Modal, Spinner, Toasts, human_size};
+use crate::ui::icons::{I, Icon, file_kind};
+use crate::ui::{EmptyState, ErrorState, Modal, SkeletonRows, Toasts, human_size};
 use leptos::prelude::*;
 use leptos_router::components::A;
 use leptos_router::hooks::use_params_map;
@@ -127,43 +127,44 @@ pub fn Trash() -> impl IntoView {
                         <Show when=move || can_write.get() && items.get().is_some_and(|r| r.as_ref().is_ok_and(|v| !v.is_empty()))>
                             <button class="secondary danger-text" on:click=move |_| {
                                 if let Some(Ok(v)) = items.get_untracked() { ask.set(Ask::Empty(v)) }
-                            }><I icon=Icon::Trash/><span class="label">{tr(K::EmptyTrash)}</span></button>
+                            }><I icon=Icon::Trash/><span class="btn-label">{tr(K::EmptyTrash)}</span></button>
                         </Show>
                     </div>
                 </header>
                 <div class="content">
                     <div class="listing">
-                        <p class="muted small trash-note">{tr(K::TrashNote)}</p>
-                        <Suspense fallback=|| view! { <div class="list-loading"><Spinner/></div> }>
+                        <Suspense fallback=|| view! { <SkeletonRows rows=4/> }>
                             {move || items.get().map(|r| match r {
-                                Err(e) => view! { <div class="empty"><I icon=Icon::Alert/><p>{err_text(i, &e)}</p></div> }.into_any(),
+                                Err(e) => view! { <ErrorState text=err_text(i, &e) retry=Callback::new(move |_| items.refetch())/> }.into_any(),
                                 Ok(v) if v.is_empty() => view! {
-                                    <div class="empty">
-                                        <div class="empty-art"><I icon=Icon::Trash/></div>
-                                        <h2>{tr(K::TrashEmpty)}</h2>
-                                    </div>
+                                    <EmptyState icon=Icon::Trash title=K::TrashEmpty tone="quiet"
+                                        body=Signal::derive(move || i.t(K::TrashEmptyBody).to_string())/>
                                 }.into_any(),
                                 Ok(v) => view! {
+                                    <p class="muted small trash-note">{tr(K::TrashNote)}</p>
                                     <ul class="items" role="list">
                                         {v.into_iter().map(|item| {
-                                            let (icon, size) = match &item.kind {
-                                                ItemKind::Folder => (Icon::Folder, None),
-                                                ItemKind::File { size, mime } => (icon_for(&item.name, mime), Some(*size)),
+                                            let (icon, tint, size) = match &item.kind {
+                                                ItemKind::Folder => (Icon::Folder, "", None),
+                                                ItemKind::File { size, mime } => {
+                                                    let (ic, t) = file_kind(&item.name, mime);
+                                                    (ic, t, Some(*size))
+                                                }
                                             };
                                             let folder = item.is_folder();
                                             let (r, p) = (item.clone(), item.clone());
                                             view! {
                                                 <li class="row trashed">
                                                     <div class="row-main">
-                                                        <span class="row-icon" class:is-folder=folder><I icon=icon/></span>
-                                                        <span class="col-name name">{item.name.clone()}</span>
+                                                        <span class=format!("row-icon {tint}") class:is-folder=folder><I icon=icon/></span>
+                                                        <span class="col-name name"><span class="name-text" dir="auto">{item.name.clone()}</span></span>
                                                         <span class="col-mod muted">{move || when(i.lang.get(), item.modified)}<span class="by">" · "<bdi>{item.modified_by.clone()}</bdi></span></span>
                                                         <span class="col-size muted">{move || size.map(|s| human_size(i.lang.get(), s)).unwrap_or_else(|| "—".into())}</span>
                                                     </div>
                                                     <Show when=move || can_write.get()>
                                                         <div class="row-actions">
                                                             <button class="secondary small" on:click={let r = r.clone(); move |_| restore.with_value(|f| f(r.clone()))}>
-                                                                <I icon=Icon::Restore/><span class="label">{tr(K::Restore)}</span>
+                                                                <I icon=Icon::Restore/><span class="btn-label">{tr(K::Restore)}</span>
                                                             </button>
                                                             <button class="ghost icon-only danger-text" aria-label={let n = p.name.clone(); move || format!("{} · {}", i.t(K::DeleteForever), n)}
                                                                 title=move || i.t(K::DeleteForever)
