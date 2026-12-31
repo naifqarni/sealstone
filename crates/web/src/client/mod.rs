@@ -142,6 +142,23 @@ pub trait DriveClient {
         let _ = (item, port, progress, ticket);
         Err(ClientError::Other("streaming not supported".into()))
     }
+    /// Files in a zip of these items and its exact size.
+    async fn zip_plan(&self, space: &str, nodes: &[String]) -> Result<(u64, u64)> {
+        let _ = (space, nodes);
+        Err(ClientError::Other("zip not supported".into()))
+    }
+    /// The items as one zip: streamed to `port`, or (None) as a Blob.
+    async fn download_zip(
+        &self,
+        space: &str,
+        nodes: &[String],
+        port: Option<web_sys::MessagePort>,
+        progress: Rc<dyn Fn(f64)>,
+        ticket: u32,
+    ) -> Result<Option<web_sys::Blob>> {
+        let _ = (space, nodes, port, progress, ticket);
+        Err(ClientError::Other("zip not supported".into()))
+    }
     /// Stops the transfer with this ticket; it then fails with Cancelled.
     /// Past the point where an upload is being recorded it finishes anyway.
     fn cancel(&self, ticket: u32) {
