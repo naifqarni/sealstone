@@ -124,12 +124,7 @@ pub async fn copy(
     // Not a member of the source: the same answer as for a space that doesn't exist.
     acl::role(&state.db, &req.from, s.account_id).await?;
     let mut copied = 0u64;
-    for (i, api::Blob32(blob)) in req.blobs.into_iter().enumerate() {
-        // Each chunk costs a write, as its own upload would (the request's
-        // own token was the first).
-        if i > 0 {
-            limits::check(&state.limits.writes_per_account, &s.account_id)?;
-        }
+    for api::Blob32(blob) in req.blobs {
         let src: Option<(i64,)> =
             sqlx::query_as("SELECT size FROM blobs WHERE space_id = $1 AND blob_id = $2").bind(&req.from[..]).bind(&blob[..]).fetch_optional(&state.db).await?;
         let Some((size,)) = src else { return Err(ApiError::NotFound) };
@@ -160,6 +155,17 @@ pub async fn copy(
             // Already here: nothing to copy or charge.
             tx.rollback().await?;
             continue;
+        }
+        // A server-side copy moves no bytes over the network, so it costs
+        // less than an upload: one write per 16 chunks copied (the request
+        // itself paid for the first). Chunks already here cost nothing, so
+        // a request retried after "slow down" makes progress.
+        if copied > 0
+            && copied.is_multiple_of(16)
+            && let Err(e) = limits::check(&state.limits.writes_per_account, &s.account_id)
+        {
+            tx.rollback().await?;
+            return Err(e);
         }
         // As in put: the object exists before its row is committed.
         state.blobs.copy(&req.from, &space, &blob).await?;
