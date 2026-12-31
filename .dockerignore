@@ -1,3 +1,10 @@
 target/
 **/target/
 .git/
+# Deployment secrets and data made by deploy/install.sh: never send them to
+# the image builder (the Dockerfile copies the whole context).
+deploy/.env
+deploy/data/
+deploy/web/
+deploy/trust.txt
+**/*.db
