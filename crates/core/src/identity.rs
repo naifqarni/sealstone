@@ -165,6 +165,8 @@ pub fn recovery_took_keys(prev: &PublicIdentity, next: &IdentityRecord) -> bool 
 }
 
 /// [`recovery_took_keys`] for any step of a chain starting after `from`.
+/// Every recovery-signed step takes new keys ([`check_successor`]), so this
+/// is "any step was signed by the recovery key".
 pub fn chain_recovered<'a>(from: &PublicIdentity, chain: impl IntoIterator<Item = &'a IdentityRecord>) -> bool {
     let mut at = from;
     for r in chain {
@@ -199,6 +201,13 @@ pub fn check_successor(prev: &IdentityRecord, next: &IdentityRecord) -> Result<(
             crypto::verify(&p.recovery_sign_pk, ID_CHANGE_LABEL, &msg, sig)?;
             if n.recovery_sign_pk == p.recovery_sign_pk || n.recovery_kem_pk == p.recovery_kem_pk {
                 return Err(Error::Invalid("recovery must set a new recovery code"));
+            }
+            // And new account keys: whoever signs with the recovery key could
+            // open the recovery bundle and holds the old ones. Without this, a
+            // recovery could keep the keys and rotate them later with an
+            // account signature, which is never held for owners (SEAL-77).
+            if n.sign_pk == p.sign_pk || n.kem_pk == p.kem_pk {
+                return Err(Error::Invalid("recovery must set new account keys"));
             }
         }
     }
@@ -429,7 +438,16 @@ pub(crate) mod tests {
         });
         assert!(check_successor(&v2, &sign_version(id3.clone(), &s2, |m| Authority::Account(sign_change(&s2.signing(), m))).unwrap()).is_err());
         // The recovery key can, and must.
-        check_successor(&v2, &sign_version(id3, &s2, |m| Authority::Recovery(sign_change(&rs, m))).unwrap()).unwrap();
+        // ... only together with new account keys (SEAL-77).
+        assert!(check_successor(&v2, &sign_version(id3.clone(), &s2, |m| Authority::Recovery(sign_change(&rs, m))).unwrap()).is_err());
+        let s3 = AccountSecrets::generate();
+        let mut id3k = id3.clone();
+        id3k.sign_pk = s3.sign_pk();
+        id3k.kem_pk = s3.kem_pk();
+        let v3 = sign_version(id3k, &s3, |m| Authority::Recovery(sign_change(&rs, m))).unwrap();
+        check_successor(&v2, &v3).unwrap();
+        assert!(chain_recovered(&v2.identity, [&v3]));
+        assert!(!chain_recovered(&v1.identity, [&v2]));
         let id3b = next(&v2, &|_| {});
         assert!(check_successor(&v2, &sign_version(id3b, &s2, |m| Authority::Recovery(sign_change(&rs, m))).unwrap()).is_err());
     }

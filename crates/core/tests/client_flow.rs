@@ -894,7 +894,6 @@ fn devices_reload_password_change_and_recovery() {
         let keys_before = rs.account.record.identity.sign_pk;
         let code_b = rs.new_recovery_code(&d3, PW3, &r.recovery_code.display()).await.unwrap();
         // REV-08: the account keys are replaced as well.
-        assert!(!rs.keys_need_replacing());
         assert_ne!(rs.account.record.identity.sign_pk, keys_before);
         assert!(Session::recover(&device(&srv), cfg.clone(), "sara", &r.recovery_code.display(), PW2, "x", true).await.is_err());
         let r = Signup { session: rs, recovery_code: code_b, device: r.device };

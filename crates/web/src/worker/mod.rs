@@ -313,7 +313,7 @@ async fn with_session<R>(f: impl AsyncFnOnce(&mut Session) -> Result<R, p::Clien
     // export below pins the new keys, so they won't be reported again.
     save_changes(&mut s).await;
     // Remember what this device has now seen, so it can't be rolled back.
-    let _ = store::put(&format!("trust/{}", s.username()), &s.export_trust().encode()).await;
+    save_trust(&s).await;
     // New account keys come with a new password key, which reopens the
     // keys after a page reload: keep the saved one in step.
     if STATE.with(|st| st.borrow().reload_key != Some(s.reload_key())) {
@@ -354,6 +354,21 @@ async fn save_device(d: &DeviceState) {
     let _ = store::put(&format!("device/{}", d.username), &d.encode()).await;
 }
 
+/// Saves what this device has proven, and how long its own latest change
+/// has waited to be logged (REV-03).
+async fn save_trust(s: &Session) {
+    let user = s.username();
+    let _ = store::put(&format!("trust/{user}"), &s.export_trust().encode()).await;
+    match s.own_pending().and_then(|x| postcard::to_allocvec(&x).ok()) {
+        Some(b) => {
+            let _ = store::put(&format!("pending/{user}"), &b).await;
+        }
+        None => {
+            let _ = store::delete(&format!("pending/{user}")).await;
+        }
+    }
+}
+
 /// The account is open on this device: load what it remembered, keep the
 /// reload key for this browser session, and hold the session.
 async fn opened(mut s: Session, fresh_device: bool) -> Result<p::Account, p::ClientError> {
@@ -365,6 +380,9 @@ async fn opened(mut s: Session, fresh_device: bool) -> Result<p::Account, p::Cli
         if let Ok(Some(b)) = store::get(&format!("trust/{user}")).await {
             let state = TrustState::decode(&b).map_err(|_| p::ClientError::TrustConflict)?;
             s.import_trust(&state).map_err(|_| p::ClientError::TrustConflict)?;
+        }
+        if let Some(x) = store::get(&format!("pending/{user}")).await.ok().flatten().and_then(|b| postcard::from_bytes::<(u64, u64)>(&b).ok()) {
+            s.restore_own_pending(x);
         }
     }
     // A checkpoint fetched in the last 5 s is reused: one folder upload
@@ -387,7 +405,7 @@ async fn opened(mut s: Session, fresh_device: bool) -> Result<p::Account, p::Cli
         Err(e) => return Err(map_err(e)),
     }
     save_changes(&mut s).await;
-    let _ = store::put(&format!("trust/{user}"), &s.export_trust().encode()).await;
+    save_trust(&s).await;
     save_reload(&s).await;
     let a = account(&s);
     put(s);
@@ -726,13 +744,21 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
                     }
                 }
                 // Spaces that failed their checks are marked, not hidden (REV-02).
-                let failed: Vec<([u8; 32], String)> = s.spaces().filter_map(|v| s.space_error(&v.id).map(|e| (v.id, e.to_string()))).collect();
+                // That includes ones never synced cleanly, which have no view.
+                let failed: Vec<([u8; 32], String)> = s.broken_spaces().map(|(id, e)| (*id, e.to_string())).collect();
                 STATE.with(|st| {
-                    for (id, e) in failed {
-                        st.borrow_mut().broken.insert(id, e);
+                    for (id, e) in &failed {
+                        st.borrow_mut().broken.insert(*id, e.clone());
                     }
                 });
                 let mut v: Vec<p::Space> = s.spaces().filter(|v| v.access_ended_at.is_none()).map(|v| space_summary(s, v)).collect();
+                v.extend(failed.iter().map(|(id, _)| p::Space {
+                    id: hex::encode(id),
+                    name: "Space that failed its security check".into(),
+                    personal: false,
+                    your_role: p::Role::Viewer,
+                    member_count: 0,
+                }));
                 v.sort_by(|a, b| b.personal.cmp(&a.personal).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
                 Ok(Reply::Spaces(v))
             })
