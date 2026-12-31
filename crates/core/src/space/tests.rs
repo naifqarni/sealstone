@@ -616,3 +616,140 @@ fn nobody_can_be_added_to_a_personal_space() {
     let bv = log.view(&bob);
     assert!(bv.members.iter().all(|(p, _)| p.sign_pk != bob.sign_pk()), "bob is never a member");
 }
+
+fn write(log: &mut Log, who: &Account, c: ContentOp) {
+    let v = log.view(who);
+    let ring = v.keyring().unwrap();
+    log.push(v.writer(who, &ring).op(&Op::Content(c)).unwrap());
+}
+
+#[test]
+fn batches_are_all_or_nothing_and_in_order() {
+    let owner = acct("owner");
+    let mut log = new_space(&owner);
+    let dir: NodeId = crypto::random();
+    let (fid, put) = file("a.txt");
+    let ContentOp::PutFile { version, .. } = put else { unreachable!() };
+    // A folder, then a file inside it: the second sees the first.
+    write(
+        &mut log,
+        &owner,
+        ContentOp::Batch(vec![
+            ContentOp::NewFolder { id: dir, parent: None, name: "Docs".into() },
+            ContentOp::PutFile { id: fid, parent: Some(Parent(dir)), name: "a.txt".into(), version: version.clone() },
+        ]),
+    );
+    let v = log.view(&owner);
+    assert!(v.problems.is_empty(), "{:?}", v.problems);
+    assert_eq!(v.children(Some(dir)).count(), 1);
+    // One bad change sinks the whole batch: the rename before it is not kept.
+    write(&mut log, &owner, ContentOp::Batch(vec![ContentOp::Rename { id: dir, name: "Renamed".into() }, ContentOp::Purge { id: fid }]));
+    let v = log.view(&owner);
+    assert_eq!(v.problems.len(), 1);
+    assert_eq!(v.nodes[&dir].name, "Docs");
+    // Nested and empty batches are refused.
+    write(&mut log, &owner, ContentOp::Batch(vec![ContentOp::Batch(vec![ContentOp::Trash { id: fid }])]));
+    write(&mut log, &owner, ContentOp::Batch(vec![]));
+    let v = log.view(&owner);
+    assert_eq!(v.problems.len(), 3);
+    assert!(!v.nodes[&fid].trashed);
+    // Trash and purge in one go.
+    write(&mut log, &owner, ContentOp::Batch(vec![ContentOp::Trash { id: dir }, ContentOp::Purge { id: dir }]));
+    let v = log.view(&owner);
+    assert_eq!(v.problems.len(), 3);
+    assert!(v.nodes.is_empty());
+}
+
+#[test]
+fn links_only_in_personal_spaces_and_never_as_folders() {
+    let owner = acct("owner");
+    let target: SpaceId = crypto::random();
+    let link = |id, parent: Option<NodeId>, name: &str, space| ContentOp::Link { id, parent: parent.map(Parent), name: name.into(), space, node: [1; 16] };
+    // A shared space refuses links.
+    let mut shared = new_space(&owner);
+    write(&mut shared, &owner, link(crypto::random(), None, "x", target));
+    assert_eq!(shared.view(&owner).problems.len(), 1);
+
+    let (e, _) = create_space(&owner, "Mine", true).unwrap();
+    let mut mine = Log { id: e.header.space, raw: vec![e.encode()] };
+    let own_id = mine.id;
+    // Whose a space is comes from the Create entry's signature.
+    assert_eq!(mine.view(&owner).creator, Some(owner.sign_pk()));
+    let l: NodeId = crypto::random();
+    write(&mut mine, &owner, link(l, None, "Reports", target));
+    let v = mine.view(&owner);
+    assert!(v.problems.is_empty(), "{:?}", v.problems);
+    assert_eq!(v.nodes[&l].kind, NodeKind::Link { space: target, node: [1; 16] });
+    // Its name is taken, it can't hold things, it can't point at its own space.
+    write(&mut mine, &owner, link(crypto::random(), None, "reports", target));
+    write(&mut mine, &owner, ContentOp::NewFolder { id: crypto::random(), parent: Some(Parent(l)), name: "in".into() });
+    write(&mut mine, &owner, link(crypto::random(), None, "Self", own_id));
+    let v = mine.view(&owner);
+    assert_eq!(v.problems.len(), 3);
+    // It renames, moves, trashes and purges like anything else.
+    write(&mut mine, &owner, ContentOp::Rename { id: l, name: "Q1".into() });
+    write(&mut mine, &owner, ContentOp::Batch(vec![ContentOp::Trash { id: l }, ContentOp::Purge { id: l }]));
+    let v = mine.view(&owner);
+    assert_eq!(v.problems.len(), 3);
+    assert!(v.nodes.is_empty());
+}
+
+#[test]
+fn copy_plan_keeps_versions_and_leaves_out_the_trash() {
+    let owner = acct("owner");
+    let mut log = new_space(&owner);
+    let dir: NodeId = crypto::random();
+    write(&mut log, &owner, ContentOp::NewFolder { id: dir, parent: None, name: "Docs".into() });
+    let (f, put) = file("a.txt");
+    let ContentOp::PutFile { version, .. } = put else { unreachable!() };
+    for _ in 0..2 {
+        write(&mut log, &owner, ContentOp::PutFile { id: f, parent: Some(Parent(dir)), name: "a.txt".into(), version: version.clone() });
+    }
+    let (g, put) = file("gone.txt");
+    let ContentOp::PutFile { version: gv, .. } = put else { unreachable!() };
+    write(&mut log, &owner, ContentOp::PutFile { id: g, parent: Some(Parent(dir)), name: "gone.txt".into(), version: gv });
+    write(&mut log, &owner, ContentOp::Trash { id: g });
+    let v = log.view(&owner);
+    let plan = copy_plan(&v, dir, None, "Docs", false).unwrap();
+    assert_eq!(plan.ops.len(), 3, "folder + two versions, no trashed file");
+    assert_eq!(plan.blobs.len(), 1);
+    // Replayed into a fresh space, it makes the same tree.
+    let mut other = new_space(&owner);
+    for op in into_batches(plan.ops) {
+        write(&mut other, &owner, op);
+    }
+    let o = other.view(&owner);
+    assert!(o.problems.is_empty(), "{:?}", o.problems);
+    assert_eq!(o.children(Some(plan.top)).count(), 1);
+    let with = copy_plan(&v, dir, None, "Docs", true).unwrap();
+    assert_eq!(with.ops.len(), 5, "and with the trash: the trashed file, trashed");
+    assert_eq!(free_name(&v, Some(dir), "a.txt", &Default::default()), "a (2).txt");
+    assert_eq!(free_name(&v, Some(dir), "gone.txt", &Default::default()), "gone.txt");
+}
+
+#[test]
+fn a_failed_batch_leaves_the_tree_exactly_as_it_was() {
+    let owner = acct("owner");
+    let mut log = new_space(&owner);
+    let dir: NodeId = crypto::random();
+    let (f, put) = file("a.txt");
+    let ContentOp::PutFile { version, .. } = put else { unreachable!() };
+    write(&mut log, &owner, ContentOp::NewFolder { id: dir, parent: None, name: "Docs".into() });
+    write(&mut log, &owner, ContentOp::PutFile { id: f, parent: Some(Parent(dir)), name: "a.txt".into(), version });
+    let before = log.view(&owner).nodes;
+    // Trash and purge the folder (its file too), make a new one, then fail.
+    let n: NodeId = crypto::random();
+    write(
+        &mut log,
+        &owner,
+        ContentOp::Batch(vec![
+            ContentOp::Trash { id: dir },
+            ContentOp::Purge { id: dir },
+            ContentOp::NewFolder { id: n, parent: None, name: "New".into() },
+            ContentOp::Rename { id: f, name: "gone.txt".into() },
+        ]),
+    );
+    let v = log.view(&owner);
+    assert_eq!(v.problems.len(), 1);
+    assert_eq!(v.nodes, before);
+}

@@ -36,35 +36,54 @@ async function download(p, name) {
   ok((await rows(sara)).includes('report.txt'), 'upload to My files is listed');
   ok((await download(sara, 'report.txt')) === 'quarterly numbers 42', 'download returns the same bytes');
 
-  await sara.click('button[aria-label="New shared space"]');
-  await sara.fill('#space-name', 'Finance');
-  await sara.click('button:has-text("Create")');
-  await h1(sara, 'Finance');
+  // Sharing a folder of My files: it stays where it is.
+  await sara.goto(L.BASE + '/');
+  await sara.waitForSelector('[data-act="new-folder"]', { timeout: 30000 });
+  await L.shareFolder(sara, 'Finance', A);
+  ok(true, "ali's identity was proven in the log before sharing");
   await upload(sara, FILE);
-  ok((await rows(sara)).includes('report.txt'), 'upload to the shared space is listed');
+  ok((await rows(sara)).includes('report.txt'), 'upload to the shared folder is listed');
   const finance = sara.url();
-
-  await sara.click('button:has-text("Share")');
-  await sara.fill('#add-who', A);
-  await sara.click('button:has-text("Add")');
-  await sara.waitForSelector('text=Identity proven in the public log', { timeout: 30000 });
-  ok(true, "ali's identity was proven in the log before adding");
-  await sara.click('button:has-text("Add · Can edit")');
-  await sara.waitForTimeout(3000);
-  ok((await sara.innerText('body')).includes(A), 'ali is listed as a member');
+  ok((await sara.innerText('.crumbs')).includes('My files'), 'the shared folder still sits in My files');
+  await sara.click('button:has-text("2 people")');
+  ok((await sara.innerText('.member-list')).includes(A), 'ali is listed as a member');
   await sara.keyboard.press('Escape');
+  await sara.goto(L.BASE + '/');
+  await sara.waitForSelector('.row:has-text("Finance") .shared-tag', { timeout: 30000 });
+  ok(true, 'My files marks the folder as shared');
 
   await ali.reload();
-  await ali.waitForSelector('a:has-text("Finance")', { timeout: 30000 });
-  await ali.click('a:has-text("Finance")');
-  await h1(ali, 'Finance');
+  await L.openShared(ali, 'Finance');
   await ali.waitForTimeout(1500);
   ok((await rows(ali)).includes('report.txt'), 'ali sees the shared file');
   ok((await download(ali, 'report.txt')) === 'quarterly numbers 42', 'ali decrypts the shared file');
+  ok((await ali.innerText('.crumbs')).includes('Shared with me'), "ali's path starts at Shared with me");
+
+  // Sharing a single file: it stays in My files too, and opens for ali.
+  await sara.goto(L.BASE + '/');
+  await sara.waitForSelector('button[aria-label="More · report.txt"]', { timeout: 30000 });
+  await sara.click('button[aria-label="More · report.txt"]');
+  await sara.click('[data-act="share"]');
+  await sara.fill('#add-who', A);
+  await sara.click('.add-person button[type=submit]');
+  await sara.waitForSelector('.found', { timeout: 30000 });
+  await sara.selectOption('.add-person select', 'viewer');
+  await sara.click('.found .actions .primary');
+  await sara.waitForSelector(`.member-list li:has-text("${A}")`, { timeout: 120000 });
+  await sara.keyboard.press('Escape');
+  await sara.waitForSelector('.row:has-text("report.txt") .shared-tag', { timeout: 30000 });
+  ok((await rows(sara)).includes('report.txt'), 'a shared file stays where it was');
+  ok((await download(sara, 'report.txt')) === 'quarterly numbers 42', 'the owner still downloads the shared file from My files');
+  await ali.goto(L.BASE + '/shared');
+  await ali.waitForSelector('a.row-main:has-text("report.txt")', { timeout: 30000 });
+  await ali.click('a.row-main:has-text("report.txt")');
+  await ali.waitForSelector('.preview pre', { timeout: 30000 });
+  ok((await ali.textContent('.preview pre')).includes('quarterly numbers 42'), 'ali opens the shared file from Shared with me');
+  await ali.goto(L.BASE + '/');
 
   // Reload keeps sara signed in (device key + reload key).
   await sara.reload();
-  await sara.waitForSelector('a:has-text("Finance")', { timeout: 30000 });
+  await sara.waitForSelector('.row-main:has-text("Finance")', { timeout: 30000 });
   ok(true, 'reload keeps the session');
 
   // A new browser with the password alone needs approval.
@@ -75,7 +94,7 @@ async function download(p, name) {
   await phone.click('button[type=submit]');
   await phone.waitForTimeout(5000);
   const ptext = await phone.innerText('body');
-  ok(!ptext.includes('report.txt') && !(await phone.locator('a:has-text("Finance")').count()), 'a new browser sees no files before approval');
+  ok(!ptext.includes('report.txt') && !(await phone.locator('.row-main:has-text("Finance")').count()), 'a new browser sees no files before approval');
   console.log('     new browser shows:', ptext.split('\n').filter(Boolean).slice(-6).join(' / '));
 
   // Sara approves the new browser from her signed-in one with the code it shows.
@@ -95,9 +114,8 @@ async function download(p, name) {
   ok(!(await sara.locator('h2:has-text("is approved")').count()), 'Enter alone does not approve');
   if (!(await sara.locator('.modal .confirm-dialog').count())) await sara.click('button[type=submit]:has-text("Approve")');
   await sara.click('.modal .confirm-dialog button.primary');
-  await phone.waitForSelector('a:has-text("Finance")', { timeout: 60000 });
-  await phone.click('a:has-text("Finance")');
-  await h1(phone, 'Finance');
+  await phone.waitForSelector('.row-main:has-text("Finance")', { timeout: 60000 });
+  await L.openIn(phone, 'Finance');
   await phone.waitForTimeout(1500);
   ok((await download(phone, 'report.txt')) === 'quarterly numbers 42', 'the approved browser decrypts the shared file');
 
@@ -112,7 +130,7 @@ async function download(p, name) {
   await sara.fill('#approve-code', 'AAAAAAAAAAAAAAAAAAAAAAAAAA');
   await sara.click('button[type=submit]:has-text("Approve")');
   await sara.waitForTimeout(4000);
-  ok(!(await tablet.locator('a:has-text("Finance")').count()), 'a wrong approval code hands over no keys');
+  ok(!(await tablet.locator('.row-main:has-text("Finance")').count()), 'a wrong approval code hands over no keys');
 
   // Removal: Ali loses the space; files added after he left are not his.
   await sara.goto(finance);
@@ -123,9 +141,9 @@ async function download(p, name) {
   await sara.waitForTimeout(4000);
   await sara.keyboard.press('Escape');
   await upload(sara, FILE.replace('report.txt', 'after.txt'));
-  await ali.reload();
+  await ali.goto(L.BASE + '/shared');
   await ali.waitForTimeout(6000);
-  ok(!(await ali.locator('a:has-text("Finance")').count()), 'the removed member no longer sees the space');
+  ok(!(await ali.locator('.row-main:has-text("Finance")').count()), 'the removed member no longer sees the shared folder');
   ok(!(await ali.innerText('body')).includes('after.txt'), 'the removed member never sees files added after removal');
 
   for (const p of [sara, ali, phone, tablet]) ok(p.errors.length === 0, 'no console errors (' + p.errors.slice(0, 2).join('; ') + ')');

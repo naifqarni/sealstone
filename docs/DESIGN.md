@@ -186,7 +186,32 @@ Ops (inside `body`) **[draft]**: `Create{name, owner}`, `AddMember{member: Ident
 `SetRole{member, role}`, `RemoveMember{member, recipients}`, `Rekey{recipients}`,
 `ReplaceMember{old, between, new, log_index, recipients}` (a member's newer keys; `between` holds the versions in between so every device checks the whole signed chain itself; signed by the new keys or an owner; new epoch to exactly the members after the swap),
 `Rename{name}`, `Content(ContentOp)` where ContentOp is `NewFolder`, `PutFile`
-(new file or new version), `Rename`, `Move`, `Trash`, `Restore`, `Purge`.
+(new file or new version), `Rename`, `Move`, `Trash`, `Restore`, `Purge`,
+`Link{id, parent, name, space, node}` (personal spaces only: a shared item
+shown in place, see 6a) and `Batch(Vec<ContentOp>)` (several changes as
+one entry: checked in order on a scratch copy, kept only if all pass; no
+nesting; at most 4096).
+
+### 6a. Sharing any file or folder
+
+People share items, not spaces. Sharing an item of My files makes a space
+for it behind the scenes: the item (every version of every file, not what
+is in its trash) is copied into the new space as its only top item, reusing
+the file keys and chunks (the server copies the ciphertext between spaces,
+`POST /spaces/{id}/blobs/copy`), and then one personal entry swaps the
+original for a `Link` to it, so it stays where it was. Items that were in its
+trash stay in the personal trash. Members are added to the new space as
+before; its keys, history and removals are its own, so everything in
+sections 6 to 8 holds per shared item. The link is signed by the owner in a
+space only they read, so the server can't point it elsewhere; who may read
+the shared space is decided by that space alone.
+
+Spaces show by who made them: your own appear in My files (through their
+link, or at the top if they have none), other people's under Shared with
+me (as their single top item, or as a folder when they hold several).
+Not in the first version: sharing something inside a shared folder on its
+own, or a folder that holds a shared item (refused, `holds_shared`), and
+moving items between a shared folder and the rest of My files.
 
 Keys: each space has epoch keys `k0, k1, ...`. Entry version 2: a wrap
 to someone new (Create, AddMember, the new keys in ReplaceMember) carries
@@ -248,6 +273,7 @@ plan).
 | `GET /spaces/{id}/entries?from=seq` | member | `SignedEntry`s with their log leaf index |
 | `POST /spaces/{id}/entries` | member | append one entry, answered only once a witnessed checkpoint covers it; `409` if not the head. Includes plaintext ACL change for membership ops |
 | `PUT`, `GET`, `DELETE /spaces/{id}/blobs/{blob_id}` | writer, member, owner | encrypted chunks (≤ 4 MiB + overhead) |
+| `POST /spaces/{id}/blobs/copy` | writer here, member of `from` | copies up to 256 chunks from another space (same rules as downloading and uploading them again; this space's billing account pays) |
 | `GET /log/checkpoint` | none | latest witnessed checkpoint (C2SP signed note with cosignatures) |
 | `POST /log/inclusion`, `GET /log/consistency?old=&new=` | session | proofs |
 | `GET /log/leaf?index=`, `GET /log/leaves?start=&end=` | session (leaves: public for auditors) | raw leaves |

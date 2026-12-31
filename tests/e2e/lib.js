@@ -31,4 +31,30 @@ async function signupFull(p, name) {
   return groups.join('');
 }
 const dump = async p => console.log('---', p.url(), '\n', (await p.innerText('body')).slice(0, 700), '\n', await p.evaluate(() => [...document.querySelectorAll('input,button,a')].map(e => e.tagName + '#' + (e.id||'') + ' [' + (e.getAttribute('aria-label')||'') + '] ' + e.textContent.trim().slice(0,30)).join(' | ')));
-module.exports = { signupFull, dump, browser, page, signup, BASE, PW };
+// Sharing in place: a folder in My files, shared from its menu with one
+// person (as editor), then opened. Works in either language.
+async function shareFolder(p, name, who) {
+  await p.click('[data-act="new-folder"]');
+  await p.fill('#item-name', name);
+  await p.click('.modal button[type=submit]');
+  await p.waitForSelector(`button[aria-label$=" · ${name}"]`, { timeout: 30000 });
+  await p.click(`button[aria-label$=" · ${name}"]`);
+  await p.click('[data-act="share"]');
+  await p.fill('#add-who', who);
+  await p.click('.add-person button[type=submit]');
+  await p.waitForSelector('.found', { timeout: 30000 });
+  await p.click('.found .actions .primary');
+  await p.waitForSelector(`.member-list li:has-text("${who}")`, { timeout: 120000 });
+  await p.keyboard.press('Escape');
+  await openIn(p, name);
+}
+// Opens a folder listed on the page (My files, or Shared with me).
+async function openIn(p, name) {
+  await p.click(`.row-main:has-text("${name}")`, { timeout: 30000 });
+  await p.waitForSelector(`h1:has-text("${name}")`, { timeout: 30000 });
+}
+async function openShared(p, name) {
+  await p.goto(BASE + '/shared');
+  await openIn(p, name);
+}
+module.exports = { signupFull, dump, browser, page, signup, shareFolder, openIn, openShared, BASE, PW };

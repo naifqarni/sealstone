@@ -110,6 +110,10 @@ pub trait DriveClient {
     // Spaces and files
     async fn spaces(&self) -> Result<Vec<Space>>;
     async fn create_space(&self, name: &str) -> Result<Space>;
+    /// What others shared with you.
+    async fn shared_with_me(&self) -> Result<Vec<Item>>;
+    /// Shares an item of your own files with someone; it stays where it is.
+    async fn share_item(&self, item: &Item, username: &str, role: Role) -> Result<Space>;
     async fn list(&self, space: &str, folder: Option<&str>) -> Result<Vec<Item>>;
     async fn path(&self, space: &str, folder: Option<&str>) -> Result<Vec<Crumb>>;
     async fn create_folder(&self, space: &str, parent: Option<&str>, name: &str) -> Result<Item>;

@@ -209,6 +209,12 @@ impl DriveClient for WorkerClient {
     async fn create_space(&self, name: &str) -> Result<Space> {
         expect!(self.send(Cmd::CreateSpace { name: name.into() }).await, Reply::Space(s) => s)
     }
+    async fn shared_with_me(&self) -> Result<Vec<Item>> {
+        expect!(self.send(Cmd::SharedWithMe).await, Reply::Items(v) => v)
+    }
+    async fn share_item(&self, item: &Item, username: &str, role: Role) -> Result<Space> {
+        expect!(self.send(Cmd::ShareItem { space: item.space.clone(), node: item.id.clone(), username: username.into(), role }).await, Reply::Space(s) => s)
+    }
     async fn list(&self, space: &str, folder: Option<&str>) -> Result<Vec<Item>> {
         expect!(self.send(Cmd::List { space: space.into(), folder: folder.map(Into::into) }).await, Reply::Items(v) => v)
     }

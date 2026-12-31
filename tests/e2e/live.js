@@ -14,20 +14,8 @@ const gone = async (p, name, ms) => { try { await p.waitForSelector(`button[aria
   const nora = await L.page(b), omar = await L.page(b);
   await L.signupFull(omar, A);
   await L.signupFull(nora, S);
-  await nora.click('button[aria-label="New shared space"]');
-  await nora.fill('#space-name', 'Team');
-  await nora.click('button:has-text("Create")');
-  await nora.waitForSelector('h1:has-text("Team")', { timeout: 30000 });
-  await nora.click('button:has-text("Share")');
-  await nora.fill('#add-who', A);
-  await nora.click('button:has-text("Add")');
-  await nora.click('button:has-text("Add · Can edit")', { timeout: 30000 });
-  await nora.waitForTimeout(2000);
-  await nora.keyboard.press('Escape');
-
-  await omar.reload();
-  await omar.click('a:has-text("Team")', { timeout: 30000 });
-  await omar.waitForSelector('h1:has-text("Team")', { timeout: 30000 });
+  await L.shareFolder(nora, 'Team', A);
+  await L.openShared(omar, 'Team');
 
   // Nora uploads; Omar's open page shows it without a reload.
   await nora.setInputFiles('input[type=file]', FILE);

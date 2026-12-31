@@ -12,7 +12,7 @@ use leptos::ev;
 use leptos::html;
 use leptos::prelude::*;
 use leptos_router::components::A;
-use leptos_router::hooks::{use_navigate, use_params_map};
+use leptos_router::hooks::{use_navigate, use_params_map, use_query_map};
 use std::rc::Rc;
 use wasm_bindgen::{JsCast, JsValue};
 
@@ -22,7 +22,8 @@ enum Dialog {
     NewFolder,
     Rename(Item),
     Move(Vec<Item>),
-    Share,
+    /// Who has it: the folder's own space (None), or an item.
+    Share(Option<Item>),
 }
 
 #[derive(Clone, PartialEq)]
@@ -233,6 +234,16 @@ pub fn Drive() -> impl IntoView {
         folder.track();
         list_state.set(ListState::Loading);
     });
+    // "?open=<id>" (a shared file opened from Shared with me) shows that file.
+    let query = use_query_map();
+    Effect::new(move |_| {
+        let Some(want) = query.with(|q| q.get("open")) else { return };
+        if let Some(it) = items_now.with(|v| v.iter().find(|it| it.id == want && !it.is_folder()).cloned()) {
+            if open_file.get_untracked().as_ref().map(|f| &f.id) != Some(&it.id) {
+                open_file.set(Some(it));
+            }
+        }
+    });
     // Leaving the folder closes the preview and clears the filter.
     Effect::new(move |_| {
         folder.track();
@@ -398,7 +409,7 @@ pub fn Drive() -> impl IntoView {
                         <IntegrityChip integrity=integrity/>
                         {move || this_space.get().filter(|s| !s.personal && !s.broken).map(|s| view! { <MembersButton space=s/> })}
                         <Show when=move || can_write.get()>
-                            <button class="secondary" on:click=move |_| dialog.set(Dialog::NewFolder)>
+                            <button class="secondary" data-act="new-folder" on:click=move |_| dialog.set(Dialog::NewFolder)>
                                 <I icon=Icon::FolderPlus/><span class="btn-label">{tr(K::NewFolder)}</span>
                             </button>
                             <div class="split menu-wrap" node_ref=upload_wrap>
@@ -520,9 +531,13 @@ async fn folder_for(app: &AppState, space: &str, made: &Made, dirs: &[String]) -
 fn Breadcrumbs(listing: LocalResource<(crate::client::Result<Vec<Item>>, Vec<Crumb>)>) -> impl IntoView {
     let ctx = expect_context::<Ctx>();
     let i = use_i18n();
-    let href = move |c: &Crumb| match &c.id {
-        Some(id) => format!("/s/{}/{}", ctx.space.get_untracked(), id),
-        None => format!("/s/{}", ctx.space.get_untracked()),
+    let href = move |c: &Crumb| {
+        let space = c.space.clone().unwrap_or_else(|| ctx.space.get_untracked());
+        match (&c.id, c.shared_root) {
+            (_, true) => "/shared".to_string(),
+            (Some(id), _) => format!("/s/{space}/{id}"),
+            (None, _) => format!("/s/{space}"),
+        }
     };
     view! {
         <nav class="crumbs" aria-label="Breadcrumb">
@@ -531,7 +546,7 @@ fn Breadcrumbs(listing: LocalResource<(crate::client::Result<Vec<Item>>, Vec<Cru
                     let personal_root = |n: usize, c: &Crumb| n == 0 && c.name == "My files";
                     let last = path.len().saturating_sub(1);
                     path.iter().enumerate().map(|(n, c)| {
-                        let label = if personal_root(n, c) { i.t(K::MyFiles).to_string() } else { c.name.clone() };
+                        let label = if personal_root(n, c) { i.t(K::MyFiles).to_string() } else if c.shared_root { i.t(K::SharedWithMe).to_string() } else { c.name.clone() };
                         if n == last {
                             view! { <h1 class="crumb-current" aria-current="page">{label}</h1> }.into_any()
                         } else {
@@ -599,7 +614,7 @@ fn MembersButton(space: Space) -> impl IntoView {
     let i = use_i18n();
     let n = space.member_count;
     view! {
-        <button class="secondary" on:click=move |_| ctx.dialog.set(Dialog::Share)>
+        <button class="secondary" on:click=move |_| ctx.dialog.set(Dialog::Share(None))>
             <I icon=Icon::People/>
             <span class="btn-label">{move || if n <= 1 { i.t(K::Share).to_string() } else {
                 i.f(K::Members, &[&crate::i18n::digits(i.lang.get(), &n.to_string())]) }}</span>
@@ -678,7 +693,7 @@ fn ItemList() -> impl IntoView {
                     </Show>
                 </div>
                 <ul class="items" role="list">
-                    <For each=move || items.get() key=|it| (it.id.clone(), it.name.clone(), it.modified) let:item>
+                    <For each=move || items.get() key=|it| (it.id.clone(), it.space.clone(), it.name.clone(), it.modified, it.shared.as_ref().map(|s| s.people)) let:item>
                         <Row item=item/>
                     </For>
                 </ul>
@@ -782,7 +797,11 @@ fn Row(item: Item) -> impl IntoView {
         let it = it.clone();
         let navigate = navigate.clone();
         move || {
-            if it.is_folder() {
+            if it.is_folder() && it.id.is_empty() {
+                navigate(&format!("/s/{}", it.space), Default::default());
+            } else if it.shared.as_ref().is_some_and(|s| s.broken) {
+                navigate(&format!("/s/{}", it.space), Default::default());
+            } else if it.is_folder() {
                 navigate(&format!("/s/{}/{}", it.space, it.id), Default::default());
             } else {
                 ctx.open_file.set(Some(it.clone()));
@@ -819,6 +838,23 @@ fn Row(item: Item) -> impl IntoView {
         ctx.dialog.set(d);
     };
     let (r, m, d) = (item.clone(), item.clone(), item.clone());
+    let sh = StoredValue::new(item.clone());
+    let broken = item.shared.as_ref().is_some_and(|s| s.broken);
+    let shared_badge = item.shared.clone().filter(|s| !s.broken).map(|s| {
+        let me = use_app().account.get_untracked().map(|a| a.username).unwrap_or_default();
+        let title = move || {
+            if !s.by.is_empty() && s.by != me {
+                i.f(K::SharedBy, &[&s.by])
+            } else if s.people == 0 {
+                i.t(K::SharedOnlyYou).to_string()
+            } else if s.people == 1 {
+                i.t(K::SharedWithOne).to_string()
+            } else {
+                i.f(K::SharedWithCount, &[&crate::i18n::digits(i.lang.get(), &s.people.to_string())])
+            }
+        };
+        view! { <span class="shared-tag" title=title.clone() aria-label=title><I icon=Icon::People/></span> }
+    });
     let app_row = StoredValue::new(app.clone());
     let menu_close = move || menu.set(false);
     let menu_wrap = NodeRef::<html::Div>::new();
@@ -849,7 +885,7 @@ fn Row(item: Item) -> impl IntoView {
     let toggle_menu = toggle.clone();
     let name_for_check = item.name.clone();
     view! {
-        <li class="row" class:selected=selected class:checked=move || checked.get() class:folder=folder on:contextmenu=on_context
+        <li class="row" class:broken=broken class:selected=selected class:checked=move || checked.get() class:folder=folder on:contextmenu=on_context
             aria-selected=move || checked.get().to_string()>
             <label class="row-check" on:click=|e| e.stop_propagation()>
                 <input type="checkbox" prop:checked=move || checked.get()
@@ -858,7 +894,7 @@ fn Row(item: Item) -> impl IntoView {
             </label>
             <button class="row-main" on:click=open>
                 <span class=format!("row-icon {tint}") class:is-folder=folder><I icon=icon/></span>
-                <span class="col-name name"><span class="name-text" dir="auto">{item.name.clone()}</span></span>
+                <span class="col-name name"><span class="name-text" dir="auto">{if broken { i.t(K::BrokenSpace).to_string() } else { item.name.clone() }}</span>{shared_badge}</span>
                 <span class="col-mod muted">{move || when(i.lang.get(), item.modified)}<span class="by">" · "<bdi>{item.modified_by.clone()}</bdi></span></span>
                 <span class="col-size muted">{move || size.map(|s| human_size(i.lang.get(), s)).unwrap_or_else(|| "—".into())}</span>
             </button>
@@ -878,6 +914,9 @@ fn Row(item: Item) -> impl IntoView {
                             {if folder { tr(K::Open) } else { tr(K::Preview) }}
                         </button>
                         <button role="menuitem" on:click=dl.clone()><I icon=Icon::Download/>{tr(K::Download)}</button>
+                        {(!broken).then(|| view! {
+                            <button role="menuitem" data-act="share" on:click=move |_| set(Dialog::Share(Some(sh.get_value())))><I icon=Icon::People/>{tr(K::Share)}</button>
+                        })}
                         {ctx.can_write.get_untracked().then(|| view! {
                             <button role="menuitem" on:click=move |_| set(Dialog::Rename(r.clone()))><I icon=Icon::Pencil/>{tr(K::Rename)}</button>
                             <button role="menuitem" on:click=move |_| set(Dialog::Move(vec![m.clone()]))><I icon=Icon::Move/>{tr(K::Move)}</button>
@@ -1156,10 +1195,24 @@ fn Dialogs(space_info: Signal<Option<Space>>) -> impl IntoView {
         Dialog::Rename(_) => i.t(K::Rename).to_string(),
         Dialog::Move(v) if v.len() == 1 => i.f(K::MoveTitle, &[&v[0].name]),
         Dialog::Move(v) => i.f(K::MoveManyTitle, &[&crate::i18n::digits(i.lang.get(), &v.len().to_string())]),
-        Dialog::Share => i.f(K::PeopleIn, &[&space_info.get().map(|s| s.name).unwrap_or_default()]),
+        Dialog::Share(Some(it)) => i.f(K::PeopleIn, &[&it.name]),
+        Dialog::Share(None) => i.f(K::PeopleIn, &[&space_info.get().map(|s| s.name).unwrap_or_default()]),
         Dialog::None => String::new(),
     });
-    let wide = Signal::derive(move || matches!(ctx.dialog.get(), Dialog::Share));
+    let wide = Signal::derive(move || matches!(ctx.dialog.get(), Dialog::Share(_)));
+    let spaces = use_app().spaces;
+    // An item already shared opens its own space's people; one of your own
+    // files not shared yet opens the form that shares it.
+    // Read once per opening: the dialog keeps its own state while sharing
+    // changes the lists underneath it.
+    let target = Memo::new(move |_| match ctx.dialog.get() {
+        Dialog::Share(Some(it)) if it.shared.is_some() => {
+            spaces.with_untracked(|v| v.as_ref().and_then(|v| v.iter().find(|s| s.id == it.space).cloned())).map(|s| (s, None))
+        }
+        Dialog::Share(Some(it)) => space_info.get_untracked().map(|s| if s.personal { (s, Some(it)) } else { (s, None) }),
+        Dialog::Share(None) => space_info.get_untracked().map(|s| (s, None)),
+        _ => None,
+    });
     view! {
         <Show when=move || !wide.get()>
             <Modal open=open title=title>
@@ -1173,7 +1226,10 @@ fn Dialogs(space_info: Signal<Option<Space>>) -> impl IntoView {
         </Show>
         <Show when=move || wide.get()>
             <Modal open=open title=title wide=true>
-                {move || space_info.get().map(|s| view! { <super::share::People space=s on_close=Callback::new(move |_| open.set(false))/> })}
+                {move || target.get().map(|(s, item)| match item {
+                    Some(item) => view! { <super::share::People space=s item=item on_close=Callback::new(move |_| open.set(false))/> }.into_any(),
+                    None => view! { <super::share::People space=s on_close=Callback::new(move |_| open.set(false))/> }.into_any(),
+                })}
             </Modal>
         </Show>
     }
@@ -1304,7 +1360,9 @@ fn MoveForm(items: Vec<Item>) -> impl IntoView {
             async move {
                 let items = app.client().list(&s, f.as_deref()).await.unwrap_or_default();
                 let path = app.client().path(&s, f.as_deref()).await.unwrap_or_default();
-                (items.into_iter().filter(|x| x.is_folder()).collect::<Vec<_>>(), path)
+                // Only folders of this space: a shared folder shown here is a space of its own.
+                let path: Vec<Crumb> = path.into_iter().filter(|c| !c.shared_root && c.space.as_ref().is_none_or(|x| *x == s)).collect();
+                (items.into_iter().filter(|x| x.is_folder() && x.space == s && x.shared.is_none()).collect::<Vec<_>>(), path)
             }
         })
     };
@@ -1486,7 +1544,15 @@ mod tests {
     use super::*;
 
     fn file(name: &str, size: u64, modified: u64) -> Item {
-        Item { id: name.into(), space: "s".into(), name: name.into(), kind: ItemKind::File { size, mime: String::new() }, modified, modified_by: "a".into() }
+        Item {
+            id: name.into(),
+            space: "s".into(),
+            name: name.into(),
+            kind: ItemKind::File { size, mime: String::new() },
+            modified,
+            modified_by: "a".into(),
+            shared: None,
+        }
     }
 
     #[test]
