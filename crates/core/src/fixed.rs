@@ -91,3 +91,27 @@ pub fn decode<T: serde::de::DeserializeOwned + serde::Serialize>(b: &[u8]) -> Re
     }
     Ok(v)
 }
+
+/// For `Option<[u8; N]>` fields.
+pub mod option {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    struct W<const N: usize>([u8; N]);
+    impl<const N: usize> Serialize for W<N> {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            super::serialize(&self.0, s)
+        }
+    }
+    impl<'de, const N: usize> Deserialize<'de> for W<N> {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            super::deserialize(d).map(W)
+        }
+    }
+
+    pub fn serialize<S: Serializer, const N: usize>(v: &Option<[u8; N]>, s: S) -> Result<S::Ok, S::Error> {
+        v.map(W).serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>, const N: usize>(d: D) -> Result<Option<[u8; N]>, D::Error> {
+        Ok(Option::<W<N>>::deserialize(d)?.map(|w| w.0))
+    }
+}

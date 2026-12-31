@@ -229,6 +229,10 @@ Set these in `deploy/.env`, then run `docker compose up -d`:
 `SEALSTONE_SESSION_MAX_HOURS` (12) and `SEALSTONE_AUTH_RATE_PER_MIN` (120)
 also work. Add them to the server's `environment:` in `compose.yaml`.
 
+The quota counts every encrypted chunk and log entry stored in a space
+against the space owner's account, whoever uploads it. So anyone you let
+edit a shared space can fill your quota. There is no per-space limit yet.
+
 When you add independent witnesses, as you should for the full guarantee,
 run `sealstone-server trust-policy` with the new values, rebuild the web app
 with its output, and deploy both together.

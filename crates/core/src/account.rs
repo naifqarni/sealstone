@@ -164,6 +164,25 @@ impl DeviceState {
         KemSecret::from_seed(*k.as_bytes())
     }
 
+    /// The device's sign-in key (REV-04): proves at sign-in that this
+    /// browser holds the device, not only its id. Its own label, so it
+    /// shares nothing with the bundle key.
+    pub fn login_key(&self) -> crypto::SigningKey {
+        let k = crypto::hkdf(&self.secret, &self.device_id, "sealstone/v1/device-login-key", &[]);
+        crypto::SigningKey::from_seed(*k.as_bytes())
+    }
+
+    pub fn login_pk(&self) -> [u8; 32] {
+        self.login_key().public()
+    }
+
+    /// Opens a device-claim challenge (`/devices/claim/start`), for a device
+    /// approved before devices had login keys.
+    pub fn open_claim(&self, sealed: &[u8]) -> Result<[u8; 32], Error> {
+        let n = crypto::kem_open(&self.kem(), sealed, &crate::api::claim_context(&self.username, &self.device_id))?;
+        n.as_slice().try_into().map_err(|_| Error::Malformed("claim nonce"))
+    }
+
     /// The public half, as listed in the account's identity.
     pub fn public(&self) -> DeviceKey {
         DeviceKey { device_id: self.device_id, kem_pk: self.kem().public().to_vec() }
@@ -183,8 +202,10 @@ impl DeviceState {
 /// The code a new device shows, and the device approving it types in. It is
 /// a hash of the request, so a server that swaps the new device's key (or
 /// its name) changes the code; 128 bits can't be matched by grinding.
-pub fn approval_code(username: &str, request_id: &[u8; 16], device_id: &[u8; 16], kem_pk: &[u8], name: &str) -> [u8; 16] {
-    let h = crypto::sha256_parts("sealstone/v1/device-code", &[username.as_bytes(), request_id, device_id, kem_pk, name.as_bytes()]);
+/// Covers everything the server stores for the new device, so what the
+/// approver compares is what is kept: its keys (KEM and login) and name.
+pub fn approval_code(username: &str, request_id: &[u8; 16], device_id: &[u8; 16], kem_pk: &[u8], login_pk: &[u8; 32], name: &str) -> [u8; 16] {
+    let h = crypto::sha256_parts("sealstone/v1/device-code", &[username.as_bytes(), request_id, device_id, kem_pk, login_pk, name.as_bytes()]);
     h[..16].try_into().expect("16 bytes")
 }
 
@@ -353,14 +374,15 @@ mod tests {
 
     #[test]
     fn approval_codes() {
-        let code = approval_code("sara", &[1; 16], &[2; 16], b"pk", "Laptop");
+        let code = approval_code("sara", &[1; 16], &[2; 16], b"pk", &[3; 32], "Laptop");
         let d = display_approval_code(&code);
         assert_eq!(d.replace('-', "").len(), 26);
         assert_eq!(parse_approval_code(&d.to_lowercase()).unwrap(), code);
         // Changing any part changes the code.
-        assert_ne!(code, approval_code("sara", &[1; 16], &[2; 16], b"pk2", "Laptop"));
-        assert_ne!(code, approval_code("sara", &[1; 16], &[2; 16], b"pk", "Phone"));
-        assert_ne!(code, approval_code("sarah", &[1; 16], &[2; 16], b"pk", "Laptop"));
+        assert_ne!(code, approval_code("sara", &[1; 16], &[2; 16], b"pk2", &[3; 32], "Laptop"));
+        assert_ne!(code, approval_code("sara", &[1; 16], &[2; 16], b"pk", &[4; 32], "Laptop"));
+        assert_ne!(code, approval_code("sara", &[1; 16], &[2; 16], b"pk", &[3; 32], "Phone"));
+        assert_ne!(code, approval_code("sarah", &[1; 16], &[2; 16], b"pk", &[3; 32], "Laptop"));
         // Non-zero padding bits are refused (one code, one spelling).
         let mut bad: Vec<char> = d.replace('-', "").chars().collect();
         let last = CROCKFORD.iter().position(|&x| x as char == bad[25]).unwrap();

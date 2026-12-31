@@ -191,9 +191,13 @@ async fn run_socket(state: AppState, s: Session, mut spaces: HashSet<[u8; 32]>, 
                 None
             }
             _ = recheck.tick() => {
-                // End the stream once the session ends (sign-out, expiry, revocation).
-                let alive: Option<(i32,)> = sqlx::query_as("SELECT 1 FROM sessions WHERE id = $1 AND expires_at > now()")
-                    .bind(s.id).fetch_optional(&state.db).await.ok().flatten();
+                // End the stream once the session ends (sign-out, expiry,
+                // revocation) or sits idle: an open socket doesn't count as use.
+                let idle = state.cfg.session_idle().as_secs() as f64;
+                let alive: Option<(i32,)> = sqlx::query_as(
+                    "SELECT 1 FROM sessions WHERE id = $1 AND expires_at > now() AND last_seen_at > now() - make_interval(secs => $2)",
+                )
+                .bind(s.id).bind(idle).fetch_optional(&state.db).await.ok().flatten();
                 if alive.is_none() { break; }
                 match member_spaces(&state, s.account_id).await { Ok(sp) => spaces = sp, Err(_) => break }
                 None
