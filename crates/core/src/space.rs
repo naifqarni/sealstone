@@ -496,6 +496,10 @@ pub fn check_name(name: &str) -> Result<(), Error> {
     if name.is_empty() || name.len() > MAX_NAME_BYTES {
         return Err(Error::Invalid("a name has 1 to 255 bytes"));
     }
+    // Slashes that look like '/' (fullwidth, division, fraction, big solidus).
+    if name.chars().any(|c| matches!(c, '\u{FF0F}' | '\u{2215}' | '\u{2044}' | '\u{29F8}' | '\u{FF3C}' | '\u{29F9}')) {
+        return Err(Error::Invalid("a name may not contain slashes, control or invisible characters"));
+    }
     if name == "." || name == ".." || name.contains('/') || name.contains('\\') || name.chars().any(|c| c.is_control() || is_format_char(c)) {
         return Err(Error::Invalid("a name may not contain slashes, control or invisible characters"));
     }
@@ -1167,7 +1171,7 @@ impl SpaceView {
                     successor &= crate::identity::check_successor(at, next).is_ok();
                     at = next;
                 }
-                let recovered = between.iter().chain(core::iter::once(new)).any(|r| matches!(r.authority, crate::identity::Authority::Recovery(_)));
+                let recovered = crate::identity::chain_recovered(&prev.identity, between.iter().chain(core::iter::once(new)));
                 if new.identity.sign_pk == prev.identity.sign_pk {
                     return Err(bad("the member's keys did not change"));
                 }
@@ -1274,7 +1278,10 @@ impl SpaceView {
                 let Some(n) = self.nodes.get(id) else {
                     return bad("no such item");
                 };
-                if !n.trashed || !name_free(n.parent, &n.name, Some(*id)) {
+                // Out of a folder that is itself in the trash, it comes back
+                // at the top: the name must be free where it lands (REV-12).
+                let lands = if n.parent.is_some_and(|p| self.is_hidden(&p)) { None } else { n.parent };
+                if !n.trashed || !name_free(lands, &n.name, Some(*id)) {
                     return bad("cannot restore");
                 }
             }

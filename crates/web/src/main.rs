@@ -8,7 +8,8 @@ fn main() {
     }
     let client: client::Client = match option_env!("SEALSTONE_FAKE") {
         // Development only: an in-memory stand-in with no cryptography.
-        Some("1") => Rc::new(client::fake::FakeClient::new()),
+        // Never in a release build (REV-22).
+        Some("1") if cfg!(debug_assertions) => Rc::new(client::fake::FakeClient::new()),
         _ => Rc::new(client::worker::WorkerClient::new(&worker_url()).expect("worker")),
     };
     leptos::mount::mount_to_body(move || leptos::view! { <app::App client=client.clone()/> });
