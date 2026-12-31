@@ -37,7 +37,7 @@ web-sys = { version = "0.3", features = [
   "Blob", "BlobPropertyBag", "File", "FileList", "Url", "HtmlAnchorElement",
   "WebSocket", "CloseEvent", "BinaryType", "FileSystemEntry", "FileSystemFileEntry", "FileSystemDirectoryEntry", "FileSystemDirectoryReader", "DataTransferItem", "DataTransferItemList",
   "HtmlInputElement", "DataTransfer", "DragEvent", "Storage", "Window",
-  "Document", "HtmlElement", "NodeList", "DomTokenList", "PointerEvent", "MouseEvent", "Element", "Navigator", "Clipboard", "KeyboardEvent",
+  "Document", "HtmlElement", "NodeList", "CssStyleDeclaration", "DomRect", "DomTokenList", "PointerEvent", "MouseEvent", "Element", "Navigator", "Clipboard", "KeyboardEvent",
   "MediaQueryList", "Worker", "MessageEvent", "DedicatedWorkerGlobalScope", "WorkerGlobalScope",
   "WorkerLocation", "Request", "RequestInit", "RequestCredentials", "Response", "Headers",
   "IdbFactory", "IdbDatabase", "IdbOpenDbRequest", "IdbRequest", "IdbObjectStore", "IdbTransaction",
