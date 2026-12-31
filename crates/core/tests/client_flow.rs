@@ -1053,6 +1053,9 @@ fn rotation_moves_spaces_and_others_follow() {
         srv.borrow_mut().evil.hide_spaces_from = Some("cem".into());
         let old_cem = cem.account.sign_pk();
         cem.rotate_keys(&cd, PW, &[]).await.unwrap();
+        // Cem is told the space is no longer given to him (REV-17).
+        assert!(cem.lost_spaces().iter().any(|l| l.id == fin && l.name.as_deref() == Some("Finance")));
+        assert!(cem.space(&fin).is_none());
         srv.borrow_mut().evil.hide_spaces_from = None;
         sara.sync_all(&sd).await.unwrap();
         let v = sara.space(&fin).unwrap();
@@ -1203,5 +1206,52 @@ fn an_unlogged_successor_is_refused_and_the_space_keeps_working() {
         sara.upload(&sd, &fin, None, "x.txt", "text/plain", 1, b"x").await.unwrap();
         sara.remove_member(&sd, &fin, "ali").await.unwrap();
         assert!(sara.space(&fin).unwrap().members.iter().all(|(p, _)| p.username != "ali"));
+    });
+}
+
+/// REV-17: a recovery followed by an ordinary key change still warns as a
+/// recovery; the newest version alone would say it wasn't one.
+#[test]
+fn a_recovery_before_the_newest_version_still_counts() {
+    run(async {
+        let (srv, cfg) = new_server();
+        let (sd, dd) = (device(&srv), device(&srv));
+        let (mut sara, _) = signup(&sd, &cfg, "sara").await;
+        let su = Session::signup(&dd, cfg.clone(), "dana", PW, None, "Laptop", now()).await.unwrap();
+        let code = su.recovery_code.display();
+        sara.lookup(&sd, "dana").await.unwrap();
+        let d2 = device(&srv);
+        let mut dana = Session::recover(&d2, cfg.clone(), "dana", &code, PW3, "New laptop", false).await.unwrap().session;
+        dana.sync_all(&d2).await.unwrap();
+        dana.rotate_keys(&d2, PW3, &[]).await.unwrap();
+        assert!(matches!(dana.account.record.authority, sealstone_core::identity::Authority::Account(_)));
+        sara.lookup(&sd, "dana").await.unwrap();
+        assert!(sara.key_changes().iter().any(|c| c.username == "dana" && c.by_recovery), "{:?}", sara.key_changes());
+    });
+}
+
+/// REV-17: a space this device opened before, withheld at the next sign-in,
+/// is reported too, not only one lost during a session.
+#[test]
+fn a_space_withheld_across_sign_ins_is_reported() {
+    run(async {
+        let (srv, cfg) = new_server();
+        let (sd, ad) = (device(&srv), device(&srv));
+        let (mut sara, _) = signup(&sd, &cfg, "sara").await;
+        let (mut ali, ali_dev) = signup(&ad, &cfg, "ali").await;
+        let fin = sara.create_space(&sd, "Finance").await.unwrap();
+        sara.share(&sd, &fin, "ali", Role::Editor).await.unwrap();
+        ali.sync_all(&ad).await.unwrap();
+        let saved = ali.export_trust();
+        srv.borrow_mut().evil.hide_spaces_from = Some("ali".into());
+        let d = device(&srv);
+        let mut ali2 = ready(Session::login(&d, cfg.clone(), "ali", PW, Some(&ali_dev)).await);
+        ali2.import_trust(&saved).unwrap();
+        ali2.sync_all(&d).await.unwrap();
+        assert!(ali2.lost_spaces().iter().any(|l| l.id == fin && l.name.is_none()), "{:?}", ali2.lost_spaces());
+        // Once per session.
+        ali2.clear_lost_spaces();
+        ali2.sync_all(&d).await.unwrap();
+        assert!(ali2.lost_spaces().is_empty());
     });
 }

@@ -165,6 +165,9 @@ impl DriveClient for WorkerClient {
     async fn clear_key_changes(&self) {
         let _ = self.send(Cmd::ClearKeyChanges).await;
     }
+    async fn clear_lost_spaces(&self) {
+        let _ = self.send(Cmd::ClearLostSpaces).await;
+    }
     async fn device_requests(&self) -> Result<Vec<DeviceRequest>> {
         expect!(self.send(Cmd::DeviceRequests).await, Reply::DeviceRequests(v) => v)
     }

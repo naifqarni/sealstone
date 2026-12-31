@@ -312,6 +312,7 @@ async fn with_session<R>(f: impl AsyncFnOnce(&mut Session) -> Result<R, p::Clien
     // Keep contacts' key changes until the person dismisses them: the
     // export below pins the new keys, so they won't be reported again.
     save_changes(&mut s).await;
+    save_lost(&mut s).await;
     // Remember what this device has now seen, so it can't be rolled back.
     save_trust(&s).await;
     // New account keys come with a new password key, which reopens the
@@ -405,6 +406,7 @@ async fn opened(mut s: Session, fresh_device: bool) -> Result<p::Account, p::Cli
         Err(e) => return Err(map_err(e)),
     }
     save_changes(&mut s).await;
+    save_lost(&mut s).await;
     save_trust(&s).await;
     save_reload(&s).await;
     let a = account(&s);
@@ -639,6 +641,7 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
         }
         Cmd::Notices => {
             let changes = load_changes(&session_user()?).await;
+            let lost: Vec<LostNotice> = load_lost(&session_user()?).await.into_iter().filter(|l| !l.dismissed).collect();
             with_session(async |s| {
                 Ok(Reply::Notices(p::Notices {
                     key_changes: changes.len(),
@@ -646,9 +649,20 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
                     new_devices: s.new_devices().len(),
                     first_changed: changes.first().map(|k| k.username.clone()),
                     first_held: s.held_replacements().first().map(|h| h.username.clone()),
+                    lost_spaces: lost.len(),
+                    first_lost: lost.first().and_then(|l| l.name.clone()),
                 }))
             })
             .await
+        }
+        Cmd::ClearLostSpaces => {
+            let user = session_user()?;
+            let mut v = load_lost(&user).await;
+            for l in v.iter_mut() {
+                l.dismissed = true;
+            }
+            store_lost(&user, &v).await;
+            Ok(Reply::Done)
         }
         Cmd::ClearKeyChanges => {
             with_session(async |s| {
@@ -1103,6 +1117,54 @@ async fn load_changes(user: &str) -> Vec<p::KeyChange> {
 
 /// Moves the session's new key changes into storage, one entry per person:
 /// the first number they had before, and the newest one now.
+/// A space the server stopped listing (REV-17). Kept, dismissed or not, so
+/// the same space is announced once per browser, not at every sign-in.
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+struct LostNotice {
+    id: [u8; 32],
+    name: Option<String>,
+    dismissed: bool,
+}
+
+async fn load_lost(user: &str) -> Vec<LostNotice> {
+    store::get(&format!("lost/{user}")).await.ok().flatten().and_then(|b| postcard::from_bytes(&b).ok()).unwrap_or_default()
+}
+
+async fn store_lost(user: &str, v: &[LostNotice]) {
+    if let Ok(b) = postcard::to_allocvec(v) {
+        let _ = store::put(&format!("lost/{user}"), &b).await;
+    }
+}
+
+/// Records spaces the core reports as no longer listed, and forgets a
+/// space once it is listed again.
+async fn save_lost(s: &mut Session) {
+    let user = s.username().to_string();
+    let mut v = load_lost(&user).await;
+    let before = v.len();
+    let listed: Vec<[u8; 32]> = s.spaces().map(|x| x.id).chain(s.broken_spaces().map(|(id, _)| *id)).collect();
+    v.retain(|l| !listed.contains(&l.id));
+    let mut changed = v.len() != before;
+    for l in s.lost_spaces() {
+        if let Some(e) = v.iter_mut().find(|e| e.id == l.id) {
+            if e.name.is_none() && l.name.is_some() {
+                e.name = l.name.clone();
+                changed = true;
+            }
+        } else {
+            if v.len() >= 200 {
+                v.remove(0);
+            }
+            v.push(LostNotice { id: l.id, name: l.name.clone(), dismissed: false });
+            changed = true;
+        }
+    }
+    s.clear_lost_spaces();
+    if changed {
+        store_lost(&user, &v).await;
+    }
+}
+
 async fn save_changes(s: &mut Session) {
     if s.key_changes().is_empty() {
         return;

@@ -236,6 +236,7 @@ pub enum Cmd {
     /// Contacts whose keys changed since you last looked.
     KeyChanges,
     ClearKeyChanges,
+    ClearLostSpaces,
     /// Members who used their recovery code, held out of your spaces until
     /// you check their new safety number.
     Held,
@@ -383,6 +384,12 @@ pub struct Notices {
     /// The first person in each list, for a one-person banner.
     pub first_changed: Option<String>,
     pub first_held: Option<String>,
+    /// Spaces this browser could open that the server no longer lists
+    /// (removed, or withheld), not yet dismissed; and the first one's name.
+    #[serde(default)]
+    pub lost_spaces: usize,
+    #[serde(default)]
+    pub first_lost: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

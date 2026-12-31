@@ -92,6 +92,7 @@ pub trait DriveClient {
     async fn let_back_in(&self, space: &str, old: &str) -> Result<()>;
     async fn notices(&self) -> Result<Notices>;
     async fn clear_key_changes(&self);
+    async fn clear_lost_spaces(&self);
     async fn device_requests(&self) -> Result<Vec<DeviceRequest>>;
     async fn approve_device(&self, id: &str, code: &str) -> Result<()>;
     async fn sessions(&self) -> Result<Vec<Session>>;
