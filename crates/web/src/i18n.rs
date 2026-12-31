@@ -170,6 +170,14 @@ strings! {
     DecryptedHere => "Decrypted in this browser only", "فُكّ تشفيره في هذا المتصفح فقط";
     BrokenSpace => "Failed its security check", "لم تجتز فحص الأمان";
     BrokenSpaceHint => "This space's history didn't check out, so its files stay closed. Open it to see why.", "لم يجتز سجل هذه المساحة الفحص، لذا تبقى ملفاتها مغلقة. افتحها لترى السبب.";
+    Role => "Role", "الدور";
+    UsernamePlaceholder => "username", "اسم المستخدم";
+    OwnerHelp => "Owners can add and remove people and change roles, and edit everything.", "يستطيع المالكون إضافة الأشخاص وإزالتهم وتغيير الأدوار، وتعديل كل شيء.";
+    EditorHelp => "Can add, rename, move and delete files and folders.", "يستطيع إضافة الملفات والمجلدات وإعادة تسميتها ونقلها وحذفها.";
+    ViewerHelp => "Can open and download files, but not change them.", "يستطيع فتح الملفات وتنزيلها دون تغييرها.";
+    RestoreAll => "Restore all", "استعادة الكل";
+    RestoredMany => "Restored {} items", "استُعيد {} عناصر";
+    RestoreSomeTaken => "{} items stayed in the trash because something with the same name is already there.", "بقي {} عناصر في المحذوفات لأن عنصرًا بالاسم نفسه موجود بالفعل.";
     TryAgain => "Try again", "حاول مجددًا";
     Opening => "Opening Sealstone…", "جارٍ فتح Sealstone…";
     Offline => "You're offline. Changes will fail until the connection is back.", "أنت غير متصل. ستفشل التغييرات حتى يعود الاتصال.";

@@ -66,6 +66,37 @@ pub fn Trash() -> impl IntoView {
         }
     };
     let restore = StoredValue::new(restore);
+    // Everything back where it was. Items whose name is taken stay in the
+    // trash and are counted in the note.
+    let restore_all = {
+        let app = app.clone();
+        move |_| {
+            let Some(Ok(list)) = items.get_untracked() else { return };
+            busy.set(true);
+            let app = app.clone();
+            leptos::task::spawn_local(async move {
+                let (mut done, mut taken) = (0usize, 0usize);
+                for it in &list {
+                    match app.client().restore(it).await {
+                        Ok(()) => done += 1,
+                        Err(ClientError::NameTaken) => taken += 1,
+                        Err(e) => {
+                            toasts.push(err_text(i, &e), true);
+                            break;
+                        }
+                    }
+                }
+                busy.try_set(false);
+                if done > 0 {
+                    toasts.push(i.f(K::RestoredMany, &[&crate::i18n::digits(i.lang.get_untracked(), &done.to_string())]), false);
+                }
+                if taken > 0 {
+                    toasts.push(i.f(K::RestoreSomeTaken, &[&crate::i18n::digits(i.lang.get_untracked(), &taken.to_string())]), true);
+                }
+                app.changed();
+            });
+        }
+    };
     let confirm = {
         let app = app.clone();
         move |_| {
@@ -124,6 +155,11 @@ pub fn Trash() -> impl IntoView {
                         <h1 class="crumb-current">{tr(K::Trash)}</h1>
                     </nav>
                     <div class="toolbar-actions">
+                        <Show when=move || { can_write.get() && items.get().is_some_and(|r| r.as_ref().is_ok_and(|v| v.len() > 1)) }>
+                            <button class="secondary" disabled=move || busy.get() on:click=restore_all.clone()>
+                                <I icon=Icon::Restore/><span class="btn-label">{tr(K::RestoreAll)}</span>
+                            </button>
+                        </Show>
                         <Show when=move || can_write.get() && items.get().is_some_and(|r| r.as_ref().is_ok_and(|v| !v.is_empty()))>
                             <button class="secondary danger-text" on:click=move |_| {
                                 if let Some(Ok(v)) = items.get_untracked() { ask.set(Ask::Empty(v)) }

@@ -541,6 +541,7 @@ details summary:hover { color: var(--ink); }
 @media (max-width: 640px) {
   .transfers { inset-inline: 0; inset-block-end: 0; inline-size: auto; border-radius: var(--radius-l) var(--radius-l) 0 0; border-inline: 0; border-block-end: 0; max-block-size: 60vh; padding-block-end: env(safe-area-inset-bottom); }
   .has-transfers .toasts { inset-block-end: calc(var(--transfers-h, 0px) + 1rem); }
+}
 /* ---- Shared components (thread "Mature every Sealstone screen") ---- */
 body.modal-open { overflow: hidden; }
 
