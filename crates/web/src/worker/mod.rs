@@ -722,6 +722,13 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
                         e => return Err(map_err(e)),
                     }
                 }
+                // Spaces that failed their checks are marked, not hidden (REV-02).
+                let failed: Vec<([u8; 32], String)> = s.spaces().filter_map(|v| s.space_error(&v.id).map(|e| (v.id, e.to_string()))).collect();
+                STATE.with(|st| {
+                    for (id, e) in failed {
+                        st.borrow_mut().broken.insert(id, e);
+                    }
+                });
                 let mut v: Vec<p::Space> = s.spaces().filter(|v| v.access_ended_at.is_none()).map(|v| space_summary(s, v)).collect();
                 v.sort_by(|a, b| b.personal.cmp(&a.personal).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
                 Ok(Reply::Spaces(v))

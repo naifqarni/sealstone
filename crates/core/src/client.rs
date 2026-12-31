@@ -130,6 +130,8 @@ impl ClientConfig {
 pub struct Session {
     pub config: ClientConfig,
     pub account: Account,
+    /// The personal space the server names. Not checked: ask
+    /// [`Session::is_personal`] before treating any space as "My files".
     pub personal_space: SpaceId,
     pub session_id: [u8; 16],
     pub expires_at: u64,
@@ -172,7 +174,18 @@ pub struct Session {
     /// Map values proven against `map_cache_root` (None: proven absent).
     map_cache: BTreeMap<Hash, Option<MapValue>>,
     map_cache_root: Option<Hash>,
+    /// Spaces whose checks failed at the last `sync_all`, with the reason.
+    space_errors: BTreeMap<SpaceId, String>,
+    /// When this device first saw its own current version not yet logged.
+    own_pending_since: Option<u64>,
+    /// A new recovery code was made but the account keys weren't replaced.
+    keys_due: bool,
 }
+
+/// A version of our own account must be in the witnessed log within this
+/// many seconds of this device first seeing it unlogged (REV-03): several
+/// witness rounds.
+pub const OWN_LOGGING_DEADLINE_SECS: u64 = 300;
 
 /// At most this many passes refusing entries in one batch of a space.
 const MAX_REFUSALS_PER_BATCH: usize = 16;
@@ -432,6 +445,9 @@ impl Session {
             checkpoint_reuse_secs: 0,
             map_cache: BTreeMap::new(),
             map_cache_root: None,
+            space_errors: BTreeMap::new(),
+            own_pending_since: None,
+            keys_due: false,
         })
     }
 
@@ -704,6 +720,7 @@ impl Session {
         let r: api::IdentityUpdated =
             call(t, "/identity/rotate", &api::IdentityRotate { challenge, record: record.clone(), password_wrap, recovery_bundle, bundles, signature }).await?;
         self.adopt(acct, keys, password_key, r.log_index);
+        self.keys_due = false;
         self.refresh_log(t).await?;
         self.check_own_identity(t).await?;
         self.move_spaces_to_new_keys(t).await
@@ -711,9 +728,14 @@ impl Session {
 
     /// Replaces a recovery code that may have been seen: needs the password
     /// **and the current code** (a device alone must never change the code,
-    /// SEAL-41). The old code stops working at once. Account keys stay the
-    /// same, so contacts see no change; this account's other sessions are
-    /// told the code was used.
+    /// SEAL-41). The old code stops working at once. Then the account keys
+    /// are replaced too (an account-signed change, so members' spaces move
+    /// over without waiting for an owner): whoever opened the recovery
+    /// bundle with the old code held the old keys (REV-08). If that second
+    /// step fails, the new code is still returned and
+    /// [`Session::keys_need_replacing`] says so; [`Session::rotate_keys`]
+    /// finishes it. This account's other sessions are told the code was
+    /// used.
     pub async fn new_recovery_code<T: Transport>(&mut self, t: &T, password: &str, current_code: &str) -> Result<RecoveryCode> {
         self.sync_identity(t).await?;
         let user = self.account.username.clone();
@@ -743,7 +765,17 @@ impl Session {
         let acct = Account::from_secrets(record, &self.keys.current)?;
         let (keys, pk) = (self.keys.clone(), self.password_key.clone());
         self.adopt(acct, keys, pk, r.log_index);
+        self.keys_due = true;
+        if self.rotate_keys(t, password, &[]).await.is_ok() {
+            self.keys_due = false;
+        }
         Ok(code)
+    }
+
+    /// True after [`Session::new_recovery_code`] could not also replace the
+    /// account keys: call [`Session::rotate_keys`].
+    pub fn keys_need_replacing(&self) -> bool {
+        self.keys_due
     }
 
     /// Brings this session's own record up to date before a change.
@@ -759,6 +791,7 @@ impl Session {
         self.password_key = password_key;
         self.identity_log_index = log_index;
         self.own_checked_root = None;
+        self.own_pending_since = None;
         self.forget_syncs();
     }
 
@@ -892,7 +925,7 @@ impl Session {
             return Ok(None);
         };
         let mut chain = self.identity_chain(t, &prev.identity.username, prev.identity.version).await?;
-        let recovered = chain.iter().any(|(r, _)| matches!(r.authority, Authority::Recovery(_)));
+        let recovered = crate::identity::chain_recovered(&prev.identity, chain.iter().map(|(r, _)| r));
         let Some((new, log_index)) = chain.pop() else {
             return Ok(None);
         };
@@ -1338,8 +1371,18 @@ impl Session {
         let record = self.account.record.clone();
         if self.proven.get(&idx) == Some(&leaf) && self.check_user_in_map(t, &record, idx).await? {
             self.own_checked_root = Some(self.map_root);
+            self.own_pending_since = None;
         } else if self.checkpoint.as_ref().is_some_and(|c| idx < c.checkpoint.size) {
             return Err(Error::Proof("your own identity is not in the witnessed map").into());
+        } else {
+            // Not logged yet. The server picks the index, so a far-off one
+            // would hide a device removal or key change forever: it must be
+            // logged within OWN_LOGGING_DEADLINE_SECS of being seen (REV-03).
+            let now = (self.config.now)();
+            let since = *self.own_pending_since.get_or_insert(now);
+            if now.saturating_sub(since) > OWN_LOGGING_DEADLINE_SECS {
+                return Err(Error::Proof("your latest key or device change still isn't in the witnessed log: the server may be hiding it").into());
+            }
         }
         Ok(())
     }
@@ -1421,7 +1464,19 @@ impl Session {
         let list: api::SpaceList = fetch(t, "/spaces").await?;
         let mut ids = Vec::new();
         for s in list.spaces {
-            self.sync_space(t, &s.id).await?;
+            // One space failing its checks (a lying server, or a member
+            // record that doesn't match the log) is marked and the rest go
+            // on: one shared space must not stop every other one, or sign-in
+            // (REV-02).
+            match self.sync_space(t, &s.id).await {
+                Ok(_) => {
+                    self.space_errors.remove(&s.id);
+                }
+                Err(e @ (ClientError::Check(_) | ClientError::KeyChanged { .. })) => {
+                    self.space_errors.insert(s.id, e.to_string());
+                }
+                Err(e) => return Err(e),
+            }
             ids.push(s.id);
         }
         // Finish moving to new keys (ours, after a rotation elsewhere was
@@ -1538,7 +1593,7 @@ impl Session {
                     continue;
                 }
             };
-            let recovered_before = chain.iter().any(|(r, i)| matches!(r.authority, Authority::Recovery(_)) && *i < removed_at);
+            let recovered_before = crate::identity::chain_recovered(&p, chain.iter().filter(|(_, i)| *i < removed_at).map(|(r, _)| r));
             if let (true, Some((last, _))) = (recovered_before, chain.last()) {
                 self.held.push(HeldReplacement {
                     space: id,
@@ -1698,6 +1753,7 @@ impl Session {
         // itself. Facts of the log, so every device decides the same, at any
         // time (SEAL-52, SEAL-53). Others are refused and the batch applied
         // again without them.
+        let mut settled = false;
         for _ in 0..MAX_REFUSALS_PER_BATCH {
             let claims: Vec<(u64, IdentityRecord, u64)> = view.claims_since(start as u64).cloned().collect();
             // One batch for the usual case where every claim holds.
@@ -1711,6 +1767,7 @@ impl Session {
                 }
             }
             if refused.is_empty() {
+                settled = true;
                 break;
             }
             view = base.clone();
@@ -1718,6 +1775,9 @@ impl Session {
                 view.reject(seq, "this entry makes someone a member with a record that isn't in the log before it");
             }
             view.apply_entries(&reader, &new_raw)?;
+        }
+        if !settled {
+            return Err(Error::Proof("too many entries in this space name members the log doesn't hold").into());
         }
         let sync = self.spaces.get_mut(id).expect("exists");
         // Possibly added back after a removal: the re-add's wrap holds
@@ -1874,6 +1934,11 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    /// Why a space failed its checks at the last [`Session::sync_all`], if it did.
+    pub fn space_error(&self, id: &SpaceId) -> Option<&str> {
+        self.space_errors.get(id).map(String::as_str)
     }
 
     /// True only for this account's own personal space: created as personal
