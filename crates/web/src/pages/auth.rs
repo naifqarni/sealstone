@@ -2,7 +2,7 @@ use crate::app::use_app;
 use crate::client::SignedIn;
 use crate::i18n::{K, Lang, err_text, tr, use_i18n};
 use crate::ui::icons::{I, Icon};
-use crate::ui::{CodeBox, Field, Spinner};
+use crate::ui::{CodeBox, CopyButton, Field, Spinner};
 use leptos::prelude::*;
 use leptos_router::components::{A, Redirect};
 use leptos_router::hooks::{use_navigate, use_query_map};
@@ -316,19 +316,19 @@ pub fn ShowRecoveryCode() -> impl IntoView {
 pub fn RecoveryCodePanel(code: String, username: String, group: u8, on_done: Callback<()>) -> impl IntoView {
     let i = use_i18n();
     let app = use_app();
-    let copied = RwSignal::new(false);
     let saved = RwSignal::new(false);
     let checking = RwSignal::new(false);
     let typed = RwSignal::new(String::new());
     let wrong = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
-    let c1 = code.clone();
-    let copy = move |_| {
+    let print = move |_| {
+        // The print style shows only the code, the username and the note.
         if let Some(w) = web_sys::window() {
-            let _ = w.navigator().clipboard().write_text(&c1);
-            copied.set(true);
+            let _ = w.print();
         }
     };
+    let code_sig = Signal::stored(code.clone());
+    let username_shown = username.clone();
     let c2 = code.clone();
     let download = move |_| {
         let body =
@@ -356,7 +356,7 @@ pub fn RecoveryCodePanel(code: String, username: String, group: u8, on_done: Cal
     view! {
         <div class="recovery">
             <Show when=move || !checking.get() fallback=move || view! {
-                <div class="recovery-icon"><I icon=Icon::Check/></div>
+                <p class="step-label">{move || i.f(K::RecoveryStep, &[&crate::i18n::digits(i.lang.get(), "2")])}</p>
                 <h1>{tr(K::ConfirmTitle)}</h1>
                 <p class="muted">{move || i.f(K::ConfirmBody, &[&ordinal()])}</p>
                 <form on:submit=check.clone() novalidate>
@@ -368,16 +368,16 @@ pub fn RecoveryCodePanel(code: String, username: String, group: u8, on_done: Cal
                     </div>
                 </form>
             }>
-                <div class="recovery-icon"><I icon=Icon::Key/></div>
+                <p class="step-label">{move || i.f(K::RecoveryStep, &[&crate::i18n::digits(i.lang.get(), "1")])}</p>
                 <h1>{tr(K::RecoveryTitle)}</h1>
                 <p class="muted">{tr(K::RecoveryBody)}</p>
+                <p class="print-only strong" dir="ltr">{format!("{}: {}", i.t(K::Username), username_shown)}</p>
                 <CodeBox code=code.clone() highlight=0/>
-                <div class="hstack">
-                    <button class="secondary" on:click=copy.clone()>
-                        {move || if copied.get() { view! { <I icon=Icon::Check/>{i.t(K::Copied)} }.into_any() }
-                                 else { view! { <I icon=Icon::Copy/>{i.t(K::Copy)} }.into_any() }}
-                    </button>
-                    <button class="secondary" on:click=download.clone()><I icon=Icon::Download/>{tr(K::DownloadFile)}</button>
+                <p class="print-only small">{tr(K::RecoveryFileNote)}</p>
+                <div class="hstack code-actions">
+                    <CopyButton text=code_sig secret=true/>
+                    <button type="button" class="secondary" on:click=download.clone()><I icon=Icon::Download/>{tr(K::DownloadFile)}</button>
+                    <button type="button" class="secondary" on:click=print><I icon=Icon::Printer/>{tr(K::PrintCode)}</button>
                 </div>
                 <label class="check">
                     <input type="checkbox" prop:checked=move || saved.get() on:change=move |e| saved.set(event_target_checked(&e))/>

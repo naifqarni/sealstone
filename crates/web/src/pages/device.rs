@@ -6,7 +6,7 @@ use crate::app::use_app;
 use crate::client::DeviceRequest;
 use crate::i18n::{K, err_text, tr, use_i18n, when};
 use crate::ui::icons::{I, Icon};
-use crate::ui::{Field, Spinner, Toasts};
+use crate::ui::{ConfirmDialog, CopyButton, Field, Spinner, Toasts};
 use leptos::prelude::*;
 use leptos_router::components::{A, Redirect};
 use leptos_router::hooks::use_navigate;
@@ -134,6 +134,7 @@ pub fn NewDevice() -> impl IntoView {
                                         <li>{tr(K::ApproveStep3)}</li>
                                     </ol>
                                     <div class="bigcode" dir="ltr" translate="no">{c.split('-').map(|g| view! { <span>{g.to_string()}</span> }).collect_view()}</div>
+                                    <CopyButton text=Signal::stored(c.clone()) label=K::CopyCode small=true ghost=true secret=true/>
                                     <p class="muted small waiting"><Spinner/>{move || i.f(K::WaitingUntil, &[&when(i.lang.get(), expires)])}</p>
                                 </div>
                             </div>
@@ -174,7 +175,11 @@ pub fn Approve() -> impl IntoView {
             let _ = w.history().and_then(|h| h.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some("/approve")));
         }
     }
+    // A code from a link is filled in, but the request is never picked for
+    // the person then: a link can come from someone else.
+    let came_from_link = !from_link.is_empty();
     let typed = RwSignal::new(from_link);
+    let confirming = RwSignal::new(false);
     let picked = RwSignal::new(None::<String>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
@@ -204,16 +209,30 @@ pub fn Approve() -> impl IntoView {
     // With one request waiting, pick it for the person.
     Effect::new(move |_| {
         if let Some(Ok(v)) = list.get() {
-            if picked.get_untracked().is_none() && v.len() == 1 {
+            if !came_from_link && picked.get_untracked().is_none() && v.len() == 1 {
                 picked.set(Some(v[0].id.clone()));
             }
         }
     });
+    let picked_request = move || {
+        let id = picked.get()?;
+        list.get().and_then(|r| r.ok()).and_then(|v| v.into_iter().find(|r| r.id == id))
+    };
+    // Enter on the code field only opens the confirmation.
+    let ask_confirm = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        if picked.get_untracked().is_some() && !typed.get_untracked().trim().is_empty() {
+            error.set(None);
+            confirming.set(true);
+        }
+    };
     let approve = {
         let app = StoredValue::new(app.clone());
-        move |ev: leptos::ev::SubmitEvent| {
-            ev.prevent_default();
+        Callback::new(move |_| {
             let Some(id) = picked.get_untracked() else { return };
+            if busy.get_untracked() {
+                return;
+            }
             let name = list.get_untracked().and_then(|r| r.ok()).and_then(|v| v.into_iter().find(|r| r.id == id)).map(|r| r.name);
             busy.set(true);
             error.set(None);
@@ -228,9 +247,10 @@ pub fn Approve() -> impl IntoView {
                         error.try_set(Some(err_text(i, &e)));
                     }
                 }
+                confirming.try_set(false);
                 busy.try_set(false);
             });
-        }
+        })
     };
     view! {
         <super::shell::Shell>
@@ -256,8 +276,10 @@ pub fn Approve() -> impl IntoView {
                                         Ok(v) => view! { <RequestList list=v picked=picked/> }.into_any(),
                                     })}
                                 </Suspense>
+                                {came_from_link.then(|| view! { <p class="muted small from-link"><I icon=Icon::Alert/>{tr(K::FromLinkNote)}</p> })}
                                 <Show when=move || picked.get().is_some()>
-                                    <form class="narrow" on:submit={let a = approve.clone(); move |e| a(e)} novalidate>
+                                    <p class="approving-who strong">{move || picked_request().map(|r| i.f(K::ApprovingWho, &[&r.name, &when(i.lang.get(), r.asked)]))}</p>
+                                    <form class="narrow" on:submit=ask_confirm novalidate>
                                         <Field label=K::TheirCode value=typed hint=K::TheirCodeHint ltr=true mono=true autocomplete="off" autofocus=true id="approve-code"
                                             error=Signal::derive(move || error.get())/>
                                         <button class="primary" type="submit" disabled=move || busy.get() || typed.get().trim().is_empty()>
@@ -265,6 +287,10 @@ pub fn Approve() -> impl IntoView {
                                         </button>
                                     </form>
                                 </Show>
+                                <ConfirmDialog open=confirming deliberate=true confirm=K::ApproveButton on_confirm=approve
+                                    title=Signal::derive(move || picked_request().map(|r| i.f(K::ApproveConfirmTitle, &[&r.name])).unwrap_or_default())
+                                    body=Signal::derive(move || i.t(K::ApproveConfirmBody).to_string())
+                                    busy=Signal::derive(move || busy.get())/>
                             </section>
                         }.into_any(),
                     }}
