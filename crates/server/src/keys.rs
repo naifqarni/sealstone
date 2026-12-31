@@ -19,10 +19,13 @@ pub struct ServerKeys {
     pub log_verifier: NoteVerifier,
     pub opaque: ServerSetup<Suite>,
     /// For values only this server must be able to make: known-device
-    /// cookies and decoy answers for unknown usernames.
+    /// cookies and the decoy recovery key.
     pub secret: Zeroizing<[u8; 32]>,
-    /// When the keys were first made; anchors decoy answers so they never change.
+    /// When the keys were first made.
     pub created_at: u64,
+    /// A key nobody holds: /recovery/open checks unknown names against it,
+    /// so they cost the same as a wrong code.
+    pub decoy_recovery_pk: [u8; 32],
 }
 
 const LOG_KEY_FILE: &str = "log.key";
@@ -52,7 +55,9 @@ impl ServerKeys {
             Zeroizing::new(now.to_le_bytes().to_vec())
         })?;
         let created_at = u64::from_le_bytes(created.as_slice().try_into().context("created.at must be 8 bytes")?);
-        Ok(ServerKeys { log_key, log_verifier, opaque, secret, created_at })
+        let decoy_seed = *crypto::hkdf(secret.as_slice(), b"sealstone/v1/server-prf", "sealstone/v1/decoy-recovery-open", &[]).as_bytes();
+        let decoy_recovery_pk = SigningKey::from_seed(decoy_seed).public();
+        Ok(ServerKeys { log_key, log_verifier, opaque, secret, created_at, decoy_recovery_pk })
     }
 }
 

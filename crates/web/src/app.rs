@@ -188,7 +188,7 @@ pub fn App(client: Client) -> impl IntoView {
     view! {
         <Router>
             <Show when=move || alarm.get().is_none() fallback=move || view! { <pages::device::Alarm kind=alarm.get().unwrap_or(crate::client::Alarm::History)/> }>
-            <Show when=move || ready.get() fallback=|| view! { <div class="boot"><crate::ui::Spinner/></div> }>
+            <Show when=move || ready.get() fallback=|| view! { <Boot/> }>
                 <Routes fallback=|| view! { <NotFound/> }>
                     <Route path=path!("/") view=|| view! { <Home/> }/>
                     <Route path=path!("/signin") view=pages::auth::SignIn/>
@@ -238,9 +238,21 @@ fn Home() -> impl IntoView {
         }
     });
     view! {
-        <Suspense fallback=|| view! { <div class="boot"><crate::ui::Spinner/></div> }>
+        <Suspense fallback=|| view! { <Boot/> }>
             {move || target.get().map(|p| view! { <Redirect path=p/> })}
         </Suspense>
+    }
+}
+
+/// The first thing on screen while the app starts and checks the log.
+#[component]
+fn Boot() -> impl IntoView {
+    let i = use_i18n();
+    view! {
+        <div class="boot" role="status">
+            <crate::ui::icons::I icon=crate::ui::icons::Icon::Seal class="boot-mark"/>
+            <p class="muted">{move || i.t(K::Opening)}</p>
+        </div>
     }
 }
 
@@ -249,7 +261,9 @@ fn NotFound() -> impl IntoView {
     let i = use_i18n();
     view! {
         <main class="notfound">
+            <crate::ui::icons::I icon=crate::ui::icons::Icon::Seal class="boot-mark still"/>
             <h1>{move || i.t(K::NotFoundTitle)}</h1>
+            <p class="muted">{move || i.t(K::NotFoundBody)}</p>
             <a class="button primary" href="/">{move || i.t(K::GoHome)}</a>
         </main>
     }

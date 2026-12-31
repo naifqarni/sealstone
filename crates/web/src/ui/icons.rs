@@ -35,6 +35,19 @@ pub enum Icon {
     Key,
     Eye,
     EyeOff,
+    Sheet,
+    Slides,
+    Pdf,
+    Video,
+    Audio,
+    Archive,
+    Code,
+    Sort,
+    ArrowUp,
+    ArrowDown,
+    Info,
+    Open,
+    Offline,
     // Settings and sign-in.
     Laptop,
     Phone,
@@ -89,6 +102,34 @@ impl Icon {
             Icon::Search => &["M11 17.5a6.5 6.5 0 1 0 0-13 6.5 6.5 0 0 0 0 13z", "M15.8 15.8l3.7 3.7"],
             Icon::Key => &["M8 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7z", "M11.5 12h8.5M17.5 12v3M20 12v2"],
             Icon::Eye => &["M2.5 12s3.5-6.5 9.5-6.5 9.5 6.5 9.5 6.5-3.5 6.5-9.5 6.5S2.5 12 2.5 12z", "M12 14.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z"],
+            Icon::Sheet => {
+                &["M6.5 3.5h7l4 4v11a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2z", "M13.5 3.5v4h4", "M8.5 11.5h7v6h-7z", "M12 11.5v6M8.5 14.5h7"]
+            }
+            Icon::Slides => &["M6.5 3.5h7l4 4v11a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2z", "M13.5 3.5v4h4", "M8.5 11.5h7v4.5h-7z", "M10.5 18.5h3"],
+            Icon::Pdf => &["M6.5 3.5h7l4 4v11a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2z", "M13.5 3.5v4h4", "M8.5 12.5h7M8.5 15.5h4.5"],
+            Icon::Video => &["M4.5 6.5h15a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-15a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1z", "M10.5 9.5l4 2.5-4 2.5z"],
+            Icon::Audio => &["M9 17.5V6.5l10-2v11", "M9 17.5a2 2 0 1 1-4 0 2 2 0 0 1 4 0z", "M19 15.5a2 2 0 1 1-4 0 2 2 0 0 1 4 0z"],
+            Icon::Archive => &[
+                "M6.5 3.5h7l4 4v11a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2z",
+                "M13.5 3.5v4h4",
+                "M11 6v1.5M12.5 8v1.5M11 10v1.5",
+                "M10.5 13.5h3v3.5h-3z",
+            ],
+            Icon::Code => {
+                &["M6.5 3.5h7l4 4v11a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2z", "M13.5 3.5v4h4", "M10 12l-2 2.25 2 2.25M14 12l2 2.25-2 2.25"]
+            }
+            Icon::Sort => &["M8 5v14M5 8l3-3 3 3", "M16 19V5M13 16l3 3 3-3"],
+            Icon::ArrowUp => &["M12 18.5v-13M7 10.5l5-5 5 5"],
+            Icon::ArrowDown => &["M12 5.5v13M7 13.5l5 5 5-5"],
+            Icon::Info => &["M12 20.5a8.5 8.5 0 1 0 0-17 8.5 8.5 0 0 0 0 17z", "M12 11v5M12 7.8h.01"],
+            Icon::Open => &["M10 5.5H6.5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V14", "M13.5 4.5h6v6", "M19.5 4.5L11 13"],
+            Icon::Offline => &[
+                "M2.5 9a14 14 0 0 1 4.3-2.6M9.8 5.6A14 14 0 0 1 21.5 9",
+                "M5.5 12.5a9 9 0 0 1 3-1.9M14 10.7a9 9 0 0 1 4.5 1.8",
+                "M9 16a4.5 4.5 0 0 1 6 0",
+                "M12 19.5h.01",
+                "M3.5 3.5l17 17",
+            ],
             Icon::EyeOff => &["M2.5 12s3.5-6.5 9.5-6.5c1.6 0 3 .5 4.2 1.1M21.5 12s-3.5 6.5-9.5 6.5c-1.6 0-3-.5-4.2-1.1", "M4.5 19.5l15-15"],
             Icon::Laptop => &["M5.5 6.5h13a1 1 0 0 1 1 1v8h-15v-8a1 1 0 0 1 1-1z", "M2.5 18.5h19"],
             Icon::Phone => &["M8.5 3.5h7a1.5 1.5 0 0 1 1.5 1.5v14a1.5 1.5 0 0 1-1.5 1.5h-7A1.5 1.5 0 0 1 7 19V5a1.5 1.5 0 0 1 1.5-1.5z", "M11 17.5h2"],
@@ -102,7 +143,7 @@ impl Icon {
     }
 
     fn flips(self) -> bool {
-        matches!(self, Icon::ChevronEnd | Icon::SignOut | Icon::Move)
+        matches!(self, Icon::ChevronEnd | Icon::SignOut | Icon::Move | Icon::Open)
     }
 }
 
@@ -118,12 +159,52 @@ pub fn I(icon: Icon, #[prop(optional)] class: &'static str) -> impl IntoView {
 }
 
 pub fn icon_for(name: &str, mime: &str) -> Icon {
+    file_kind(name, mime).0
+}
+
+/// The icon for a file and the tint class that goes with it, from its
+/// type or, failing that, its name.
+pub fn file_kind(name: &str, mime: &str) -> (Icon, &'static str) {
     let lower = name.to_ascii_lowercase();
-    if mime.starts_with("image/") {
-        Icon::Image
-    } else if mime.starts_with("text/") || lower.ends_with(".md") || lower.ends_with(".txt") {
-        Icon::Text
-    } else {
-        Icon::File
+    let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    match (mime, ext) {
+        (m, _) if m.starts_with("image/") => (Icon::Image, "k-image"),
+        (_, "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "heic" | "svg" | "bmp" | "tif" | "tiff") => (Icon::Image, "k-image"),
+        (m, _) if m.starts_with("video/") => (Icon::Video, "k-video"),
+        (_, "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v") => (Icon::Video, "k-video"),
+        (m, _) if m.starts_with("audio/") => (Icon::Audio, "k-audio"),
+        (_, "mp3" | "wav" | "m4a" | "flac" | "ogg" | "aac" | "opus") => (Icon::Audio, "k-audio"),
+        ("application/pdf", _) | (_, "pdf") => (Icon::Pdf, "k-pdf"),
+        (_, "xls" | "xlsx" | "ods" | "csv" | "tsv" | "numbers") => (Icon::Sheet, "k-sheet"),
+        (_, "ppt" | "pptx" | "odp" | "key") => (Icon::Slides, "k-slides"),
+        (_, "doc" | "docx" | "odt" | "rtf" | "pages") => (Icon::Text, "k-doc"),
+        (_, "zip" | "tar" | "gz" | "tgz" | "7z" | "rar" | "xz" | "bz2" | "zst") => (Icon::Archive, "k-archive"),
+        (_, "rs" | "js" | "ts" | "py" | "go" | "c" | "h" | "cpp" | "java" | "html" | "css" | "json" | "toml" | "yaml" | "yml" | "sh" | "sql" | "xml") => {
+            (Icon::Code, "k-code")
+        }
+        (m, _) if m.starts_with("text/") => (Icon::Text, "k-text"),
+        (_, "md" | "txt" | "log") => (Icon::Text, "k-text"),
+        _ => (Icon::File, "k-file"),
+    }
+}
+
+/// A short type name for the details panel ("PDF", "PNG image" is too
+/// much: the extension in capitals reads the same in both languages).
+pub fn type_label(name: &str) -> Option<String> {
+    let (_, ext) = name.rsplit_once('.')?;
+    (!ext.is_empty() && ext.len() <= 8 && ext.chars().all(|c| c.is_ascii_alphanumeric())).then(|| ext.to_ascii_uppercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn kinds_from_names() {
+        assert_eq!(file_kind("Budget.XLSX", "").1, "k-sheet");
+        assert_eq!(file_kind("a.pdf", "application/octet-stream").1, "k-pdf");
+        assert_eq!(file_kind("x", "image/png").1, "k-image");
+        assert_eq!(file_kind("noext", "").1, "k-file");
+        assert_eq!(type_label("a.tar.gz").as_deref(), Some("GZ"));
+        assert_eq!(type_label("noext"), None);
     }
 }

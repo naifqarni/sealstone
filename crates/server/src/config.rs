@@ -97,8 +97,8 @@ pub struct Config {
     pub session_max_hours: u64,
 
     /// Sign-up, sign-in and recovery requests allowed per client address per
-    /// minute (a sign-in is two). Each username also gets at most 6 sign-in
-    /// starts a minute, whatever the address.
+    /// minute (a sign-in is two). Each username also gets at most 30 sign-in
+    /// starts a minute from one address (known devices are exempt).
     #[arg(long, env = "SEALSTONE_AUTH_RATE_PER_MIN", default_value_t = 120)]
     pub auth_rate_per_min: u32,
 
@@ -125,6 +125,8 @@ pub mod limits {
     pub const MAX_BUNDLE: usize = 16 * 1024;
     pub const MAX_SMALL_BODY: usize = 64 * 1024;
     pub const MAX_ENTRIES_PAGE: i64 = 1000;
+    /// Bytes of entries in one page (at least one entry is always sent).
+    pub const MAX_ENTRIES_PAGE_BYTES: i64 = 16 << 20;
     pub const MAX_SPACES_PER_ACCOUNT: i64 = 10_000;
     pub const MAX_MEMBERS_PER_SPACE: i64 = 5_000;
     pub const MAX_DEVICES_PER_ACCOUNT: i64 = 50;
