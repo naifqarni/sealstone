@@ -281,6 +281,9 @@ pub async fn claim(State(state): State<AppState>, s: Session, ip: ClientIp, Pc(r
         .await?
         .rows_affected();
     if set != 1 || bound != 1 {
+        // Keep the claim used up, but change nothing else.
+        drop(tx);
+        sqlx::query("DELETE FROM device_claims WHERE session_id = $1").bind(s.id).execute(&state.db).await?;
         return Err(ApiError::NotFound);
     }
     audit(&mut *tx, Some(s.account_id), "device_claimed", &ip, "").await;
