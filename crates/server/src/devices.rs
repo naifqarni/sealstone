@@ -136,7 +136,8 @@ pub async fn approve(
     check_bundle(&req.bundle)?;
     let mut tx = state.db.begin().await?;
     let prev = crate::identities::current_for_update(&mut tx, s.account_id).await?;
-    let row: Option<(Uuid, Vec<u8>, String, Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as(
+    type RequestRow = (Uuid, Vec<u8>, String, Vec<u8>, Option<Vec<u8>>);
+    let row: Option<RequestRow> = sqlx::query_as(
         "SELECT session_id, device_id, name, kem_pk, login_pk FROM device_requests
           WHERE id = $1 AND account_id = $2 AND NOT approved AND expires_at > now() FOR UPDATE",
     )
