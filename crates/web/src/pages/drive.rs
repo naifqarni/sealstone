@@ -572,6 +572,7 @@ fn IntegrityChip(integrity: LocalResource<Option<Integrity>>) -> impl IntoView {
                                 <p class="pop-title">{if ok { i.t(K::Verified) } else { i.t(K::Tampered) }}</p>
                                 <p>{detail.clone()}</p>
                                 {ok.then(|| view! { <p class="muted">{tr(K::VerifiedMore)}</p> })}
+                                {g.single_witness.then(|| view! { <p class="muted">{tr(K::SingleWitnessNote)}</p> })}
                                 {warn.then(|| view! {
                                     <div class="refused">
                                         <p class="pop-title">{tr(K::RefusedTitle)}</p>

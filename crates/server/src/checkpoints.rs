@@ -197,6 +197,11 @@ async fn run_inner(state: AppState) -> anyhow::Result<()> {
         None
     } else {
         let policy = trust_policy(&state, &witnesses)?;
+        if policy.single_point_of_trust() {
+            tracing::warn!(
+                "single point of trust: one witness working with this server could hide changes from devices. For real use, run at least 3 auditing witnesses with SEALSTONE_AUDIT_QUORUM=2 or more (docs/SERVER.md)"
+            );
+        }
         let transport = HttpTransport::new(Duration::from_secs(10)).map_err(|e| anyhow::anyhow!(e))?;
         Some(
             Publisher::new(&state.cfg.log_origin, state.keys.log_key.clone(), witnesses, policy, transport)

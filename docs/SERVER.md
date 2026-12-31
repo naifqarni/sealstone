@@ -223,7 +223,7 @@ Set these in `deploy/.env`, then run `docker compose up -d`:
 | `SEALSTONE_SIGNUP` | `invite` | `invite`, `open` or `closed` |
 | `SEALSTONE_WITNESSES` | local witness | Comma separated `vkey [vkey]=URL`. Each witness's Ed25519 and ML-DSA-44 keys are separated by a space. |
 | `SEALSTONE_WITNESS_QUORUM` | `1` | Cosignatures a checkpoint needs before devices are served it |
-| `SEALSTONE_AUDITORS`, `SEALSTONE_AUDIT_QUORUM` | local witness, `1` | Witnesses that replay the whole log before cosigning |
+| `SEALSTONE_AUDITORS`, `SEALSTONE_AUDIT_QUORUM` | local witness, `1` | Witnesses that replay the whole log before cosigning. With one auditor, that witness working with the server could hide changes; the server warns about this at start and the app says so. For real use, run at least 3 auditing witnesses, run by different people, with an audit quorum of 2 or more. With two or more auditors, a quorum of 1 is refused. |
 | `SEALSTONE_AUDITOR_TOKENS` | generated | Bearer tokens that let auditing witnesses read the log's leaves. At least 32 characters each. |
 | `SEALSTONE_TRUSTED_PROXIES` | `172.31.250.0/24` | See [Behind an existing proxy](#behind-an-existing-proxy) |
 | `SEALSTONE_STORAGE` | `/data/blobs` | Or `s3://bucket/prefix`, with `AWS_*` |

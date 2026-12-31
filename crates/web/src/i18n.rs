@@ -245,6 +245,7 @@ strings! {
     HeldBanner => "{} people used their recovery code and are suspended until you check them", "استخدم {} أشخاص رمز الاسترداد وهم موقوفون حتى تتحقق منهم";
     NewDeviceBanner => "A new device was added to your account. Check it", "أُضيف جهاز جديد إلى حسابك. تحقق منه";
     NewTag => "New", "جديد";
+    SingleWitnessNote => "This server is checked by only one witness. If that witness worked with the server, they could hide changes from you.", "يتحقق من هذا الخادم شاهد واحد فقط. إذا تعاون هذا الشاهد مع الخادم، فيمكنهما إخفاء تغييرات عنك.";
     LostSpaceBannerOne => "A space you could open is no longer listed: {}. If nobody removed you, the server may be withholding it. Dismiss", "لم تعد مساحة كنت تفتحها ظاهرة: {}. إذا لم يُزِلك أحد، فقد يكون الخادم يحجبها. تجاهل";
     LostSpaceBannerUnnamed => "A space you could open on this browser is no longer listed. If nobody removed you, the server may be withholding it. Dismiss", "لم تعد مساحة كنت تفتحها على هذا المتصفح ظاهرة. إذا لم يُزِلك أحد، فقد يكون الخادم يحجبها. تجاهل";
     LostSpacesBanner => "{} spaces you could open are no longer listed. If nobody removed you, the server may be withholding them. Dismiss", "لم تعد {} مساحات كنت تفتحها ظاهرة. إذا لم يُزِلك أحد، فقد يكون الخادم يحجبها. تجاهل";

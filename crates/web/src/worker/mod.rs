@@ -1145,6 +1145,7 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
                     checked: st.as_ref().map(|x| x.witnessed_at).unwrap_or(0),
                     pending: st.as_ref().map(|x| x.pending).unwrap_or(0),
                     refused,
+                    single_witness: s.config.trust.single_point_of_trust(),
                 }))
             })
             .await

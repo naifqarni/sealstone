@@ -102,6 +102,10 @@ pub struct Integrity {
     /// allowed by the space rules, or unreadable). They are left out of
     /// the view; the screens say so.
     pub refused: Vec<Refused>,
+    /// One witness working with the server could hide changes: this
+    /// deployment's trust policy has no second auditor to catch it.
+    #[serde(default)]
+    pub single_witness: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
