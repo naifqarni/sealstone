@@ -567,7 +567,7 @@ impl ReaderKeys {
         ReaderKeys { keys: h.all().map(|s| (s.clone(), s.sign_pk())).collect() }
     }
 
-    fn is_mine(&self, pk: &[u8; 32]) -> bool {
+    pub fn is_mine(&self, pk: &[u8; 32]) -> bool {
         self.keys.iter().any(|(_, k)| k == pk)
     }
 }
@@ -606,6 +606,15 @@ pub struct SpaceView {
     candidates: BTreeMap<u64, Vec<KeyBytes>>,
     /// Each epoch's key commitment, from the accepted entry that started it.
     commits: BTreeMap<u64, Hash>,
+    /// Entries the device refuses after checking them against the log, with
+    /// the reason (SEAL-52): skipped like any bad entry.
+    rejected: BTreeMap<u64, String>,
+    /// Accepted entries that made a record a member: (seq, record, the log
+    /// index the entry claims for it). The device checks each against the
+    /// log before keeping the view.
+    claims: Vec<(u64, IdentityRecord, u64)>,
+    /// The entry that brought in each member's current record.
+    record_seq: BTreeMap<[u8; 32], u64>,
     /// A version 2 entry was accepted: older-format entries are refused from
     /// then on (their rules end access when a key is missing).
     saw_v2: bool,
@@ -654,6 +663,9 @@ impl SpaceView {
             verified: BTreeMap::new(),
             candidates: BTreeMap::new(),
             commits: BTreeMap::new(),
+            rejected: BTreeMap::new(),
+            claims: Vec::new(),
+            record_seq: BTreeMap::new(),
             saw_v2: false,
             policy: None,
             ids: Interner::default(),
@@ -669,8 +681,31 @@ impl SpaceView {
     pub fn restart(&self) -> SpaceView {
         let mut v = SpaceView::new(self.id);
         v.candidates = self.candidates.clone();
+        v.rejected = self.rejected.clone();
         v.keep_reading = true;
         v
+    }
+
+    /// Refuse entry `seq` when it is applied (to a view that hasn't reached
+    /// it yet).
+    pub fn reject(&mut self, seq: u64, reason: &str) {
+        self.rejected.insert(seq, reason.to_string());
+    }
+
+    /// Entries refused after checking them against the log.
+    pub fn rejected_count(&self) -> usize {
+        self.rejected.len()
+    }
+
+    /// Records made members by accepted entries from `seq` on, with the
+    /// log index each entry names for its record.
+    pub fn claims_since(&self, seq: u64) -> impl Iterator<Item = &(u64, IdentityRecord, u64)> {
+        self.claims.iter().filter(move |c| c.0 >= seq)
+    }
+
+    /// The entry that brought in the record a member is shown with.
+    pub fn record_seq(&self, sign_pk: &[u8; 32]) -> Option<u64> {
+        self.record_seq.get(sign_pk).copied()
     }
 
     /// Ends a replay from [`SpaceView::restart`]. True if an accepted entry
@@ -846,7 +881,9 @@ impl SpaceView {
             }
             return Ok(());
         }
-        let checked = if h.version == 1 {
+        let checked = if let Some(reason) = self.rejected.get(&seq) {
+            Err(Skip::Bad(reason.clone()))
+        } else if h.version == 1 {
             if self.saw_v2 { Err(Skip::Bad("an older-format entry after newer ones".into())) } else { self.check_and_apply(account, &e) }
         } else {
             self.check_and_apply_v2(account, &e)
@@ -1084,6 +1121,10 @@ impl SpaceView {
                 Ok(policy::Action::Create)
             }
             Op::AddMember { member, role, .. } => {
+                // A personal space is only ever its owner's (REV-01).
+                if self.personal {
+                    return Err(bad("a personal space can't be shared"));
+                }
                 member.verify().map_err(|_| bad("member identity does not verify"))?;
                 if h.epoch != cur || h.wraps.len() != 1 {
                     return Err(bad("adding a member must wrap the current keys to them alone"));
@@ -1254,6 +1295,7 @@ impl SpaceView {
                 self.name = name;
                 self.personal = personal;
                 self.identities.insert(owner.identity.sign_pk, owner.clone());
+                self.record_seq.insert(owner.identity.sign_pk, seq);
                 self.members = vec![(owner.identity, Role::Owner)];
             }
             Op::AddMember { member, role, log_index } => {
@@ -1262,6 +1304,8 @@ impl SpaceView {
                     self.readded = true;
                 }
                 self.log_indices.insert(member.identity.sign_pk, log_index);
+                self.record_seq.insert(member.identity.sign_pk, seq);
+                self.claims.push((seq, member.clone(), log_index));
                 self.identities.insert(member.identity.sign_pk, member.clone());
                 self.members.push((member.identity, role));
             }
@@ -1296,6 +1340,8 @@ impl SpaceView {
                     }
                 }
                 self.log_indices.insert(new.identity.sign_pk, log_index);
+                self.record_seq.insert(new.identity.sign_pk, seq);
+                self.claims.push((seq, new.clone(), log_index));
                 self.identities.insert(new.identity.sign_pk, new);
             }
             Op::Rekey { .. } => {}

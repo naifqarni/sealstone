@@ -1123,10 +1123,65 @@ fn a_forged_member_record_does_not_poison_contacts() {
         let e = v.writer(&sara.account, &ring).add_member(&forged, Role::Editor, 0).unwrap();
         let req = api::AppendEntry { entry: e.encode(), acl: None };
         let _: Vec<u8> = sealstone_core::client::Transport::post(&sd, &format!("/spaces/{}/entries", hex::encode(fin)), fixed::encode(&req)).await.unwrap();
-        // Cem's sync flags the space, but the real ali still checks out.
-        assert!(cem.sync_all(&cd).await.is_err());
+        // Cem's device refuses the entry (the log holds no such record), and
+        // the real ali still checks out.
+        cem.sync_all(&cd).await.unwrap();
+        let v = cem.space(&fin).unwrap();
+        assert!(v.members.iter().all(|(p, _)| p.sign_pk != forged.identity.sign_pk));
+        assert_eq!(v.problems.len(), 1);
         let got = cem.lookup(&cd, "ali").await.unwrap();
         assert_eq!(got, real);
         assert!(cem.export_trust().contacts.iter().all(|r| r != &forged));
+    });
+}
+
+/// F3 (formal analysis): an editor signs a second, unlogged version of
+/// their account and moves the space to it.
+
+#[test]
+fn an_unlogged_successor_is_refused_and_the_space_keeps_working() {
+    run(async {
+        use sealstone_core::identity::{Account, AccountSecrets, Authority, sign_change, sign_version};
+        let (srv, cfg) = new_server();
+        let (sd, ad) = (device(&srv), device(&srv));
+        let (mut sara, _) = signup(&sd, &cfg, "sara").await;
+        let (mut ali, _) = signup(&ad, &cfg, "ali").await;
+        let fin = sara.create_space(&sd, "Finance").await.unwrap();
+        sara.share(&sd, &fin, "ali", Role::Editor).await.unwrap();
+        ali.sync_all(&ad).await.unwrap();
+        sara.sync_all(&sd).await.unwrap();
+        // Ali (an ordinary editor running his own client) logs a normal
+        // key change, as /identity/rotate would accept it.
+        let v0 = ali.account.record.clone();
+        let fs = AccountSecrets::generate();
+        let mut id = v0.identity.clone();
+        id.version += 1;
+        id.prev = v0.hash();
+        id.sign_pk = fs.sign_pk();
+        id.kem_pk = fs.kem_pk();
+        let v1 = sign_version(id.clone(), &fs, |m| Authority::Account(sign_change(&ali.account.signing, m))).unwrap();
+        srv.borrow_mut().new_version("ali", v1.clone(), vec![]).unwrap();
+        // A second, unlogged version 1 with the same keys.
+        id.created_at += 1;
+        let fork = sign_version(id, &fs, |m| Authority::Account(sign_change(&ali.account.signing, m))).unwrap();
+        assert_ne!(fork, v1);
+        let fork_acct = Account::from_secrets(fork.clone(), &fs).unwrap();
+        let v = ali.space(&fin).unwrap();
+        let ring = v.keyring().unwrap();
+        let old = v0.identity.sign_pk;
+        let after: Vec<_> = v.members.iter().map(|(p, _)| if p.sign_pk == old { fork.identity.clone() } else { p.clone() }).collect();
+        let refs: Vec<_> = after.iter().collect();
+        let (e, _) = v.writer(&fork_acct, &ring).replace_member(&old, &[], &fork, 0, &refs).unwrap();
+        let req = api::AppendEntry { entry: e.encode(), acl: None };
+        let _: Vec<u8> = sealstone_core::client::Transport::post(&ad, &format!("/spaces/{}/entries", hex::encode(fin)), fixed::encode(&req)).await.unwrap();
+        // The honest server took it (author = Ali's current key).
+        // F3: the entry is refused (the log holds another version 1), so the
+        // space keeps working and the owner can still act.
+        sara.sync_all(&sd).await.unwrap();
+        assert!(sara.space(&fin).unwrap().problems.iter().any(|p| p.author == fork.identity.sign_pk));
+        assert!(sara.space(&fin).unwrap().members.iter().all(|(p, _)| p != &fork.identity));
+        sara.upload(&sd, &fin, None, "x.txt", "text/plain", 1, b"x").await.unwrap();
+        sara.remove_member(&sd, &fin, "ali").await.unwrap();
+        assert!(sara.space(&fin).unwrap().members.iter().all(|(p, _)| p.username != "ali"));
     });
 }
