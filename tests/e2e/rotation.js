@@ -52,15 +52,15 @@ const PW = 'quiet lantern orbit seventy';
   await r.waitForSelector('.device-card .bigcode', {timeout: 30000});
   const dcode = (await r.textContent('.bigcode')).trim();
   await p.goto(BASE+'/approve'); await p.waitForSelector('.requests .pick', {timeout: 30000}); await p.click('.requests .pick');
-  await p.fill('form.narrow input', dcode); await p.click('form.narrow button[type=submit]');
+  await p.fill('form.narrow input', dcode); await p.click('form.narrow button[type=submit]'); await p.click('.modal .confirm-dialog button.primary');
   await r.waitForSelector('.drive', {timeout: 60000}); step('second browser approved');
   // Remove it from the first, with the password
   await p.goto(BASE+'/settings'); await p.waitForSelector('.session-list li', {timeout: 30000});
-  await p.click('.session-list >> nth=0 >> li:not(:has(.tag)) button'); await p.waitForSelector('.confirm #rd-pw'); await shot(p, '01-remove-device');
-  await p.fill('#rd-pw', 'wrong password here'); await p.click('.confirm button[type=submit]');
-  await p.waitForSelector('.confirm .error-text, .confirm [role=alert], .confirm .field-error', {timeout: 30000}).then(() => ok(true, 'a wrong password is refused')).catch(() => ok(false, 'a wrong password is refused'));
-  await p.fill('#rd-pw', PW); await p.click('.confirm button[type=submit]');
-  await p.waitForSelector('.confirm', {state: 'detached', timeout: 90000}); step('device removed'); await shot(p, '02-removed');
+  await p.click('.session-list >> nth=0 >> li:not(:has(.tag)) button'); await p.waitForSelector('.modal #rd-pw'); await shot(p, '01-remove-device');
+  await p.fill('#rd-pw', 'wrong password here'); await p.click('.modal button[type=submit]');
+  await p.waitForSelector('.modal .error-text, .modal [role=alert]', {timeout: 30000}).then(() => ok(true, 'a wrong password is refused')).catch(() => ok(false, 'a wrong password is refused'));
+  await p.fill('#rd-pw', PW); await p.click('.modal button[type=submit]');
+  await p.waitForSelector('.modal', {state: 'detached', timeout: 90000}); step('device removed'); await shot(p, '02-removed');
   // The removed browser is told to sign in again
   await r.reload(); await r.waitForSelector('.device-card h1, #username', {timeout: 60000}); await shot(r, '03-removed-browser');
   step('removed browser shows: ' + (await r.textContent('main h1, h1')).trim());

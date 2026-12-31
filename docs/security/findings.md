@@ -61,6 +61,12 @@ Review 2: core at `b31d840` (space logs, content, accounts, API types, Verus bui
 | SEAL-47 | Low | core | fixed (PR 13 `ee13e46`) | One member's broken version history (a lying server) made the owner's whole sync fail |
 | SEAL-48 | High | core | fixed (PR 15 `f700467`: membership changes are open, a missing key leaves a gap and a problem) | A key-change entry whose wraps hold junk for everyone but its author ends every other member's access silently (Skip::NoKey sets access_ended_at). Any member can do it through a ReplaceMember of their own keys, so a viewer can take a space away from its owners. Test: /mnt/project-files/sealstone-review/seal-48-junk-wraps-test.diff |
 | SEAL-49 | Low | core | fixed (PR 15 `c0510b0`) | Junk in an AddMember wrap leaves the newcomer with no keys and no problem shown (the gap problem only fires when an epoch starts) |
+| SEAL-50 | Medium | core | fixed (PR 23: writes need a checkpoint witnessed in the last 90 s; residual: a write within 90 s after a removal) | (formal F2) A writer accepted any checkpoint younger than max_age (1 h), so the server could hide a confirmed removal from them; the new file was encrypted with the old epoch key and the removed member read it. Test: `seal50_stale_checkpoint_hides_a_removal_from_a_writer` |
+| SEAL-51 | Medium | design | fixed (PR 23: the trust policy refuses q at or below n/2) | (formal F1) A witness quorum q of n only stops a split view while fewer than 2q - n witnesses collude with the server, not fewer than q: 2 of 3 fell to a single colluding witness |
+| SEAL-66 | Low | witness | fixed (PR 26, `b407bb4`) | (fresh review REV-13) Replaying the public checkpoint to a witness made a disk write and a history row each time. Now a replay of the same tree within 10 s gets the stored cosignature back and writes nothing, and the history keeps one row per tree. Test: `seal66_replayed_checkpoint_does_not_grow_witness_history` |
+| SEAL-67 | Low | witness | fixed (PR 26, `b407bb4`) | (REV-14) An auditing witness now keeps at most 512 MiB of unverified leaves per log |
+| SEAL-73 | Low | deploy | fixed (PR 26, `b407bb4`) | (REV-20) .dockerignore now leaves deploy secrets and data out of the image build context |
+| SEAL-74 | Low | CI | fixed (PR 26, `b407bb4`) | (REV-21) Actions pinned by commit SHA, web.yml has a read-only token, the fast-KSF check can fail again. Verus revision pinning is still open with the proofs thread |
 | SEAL-15 | Medium | web | fixed (`ed0f2ba`) | `AddMember.log_index` is not checked by the core; the app must check the identity's inclusion (and, with SEAL-01, that it is the only one) |
 
 ---
@@ -599,3 +605,9 @@ confirm, upload/download, shared space, identity proven before adding, the
 member decrypts, reload keeps the session, a new browser sees nothing before
 approval, approval by code, a wrong code hands over nothing, a removed member
 loses the space and never sees files added later, no console errors).
+
+## Fresh review, Dec 31
+
+An independent review of main `dd70045` (REV-01 to 22; REV-n is SEAL-(53+n)
+here). Rows are added here as their fixes land. Numbers without a row are
+findings whose fixes are still in progress.

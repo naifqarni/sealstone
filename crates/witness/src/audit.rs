@@ -166,6 +166,12 @@ pub enum Audited {
 /// Time spent downloading leaves per request before answering "not yet".
 pub const FETCH_BUDGET: Duration = Duration::from_secs(20);
 
+/// Most bytes of not-yet-verified leaves kept for one log. Whoever holds the
+/// log key can sign a checkpoint of any size and serve junk leaves for it;
+/// without a cap that fills the witness's memory and disk, which hurts every
+/// other log it serves. An honest log grows by far less between checkpoints.
+pub const MAX_STAGED_BYTES: usize = 512 * 1024 * 1024;
+
 /// Fetches what's missing of `[state.len(), size)`, keeps it in `staged`,
 /// and once complete checks it hashes to `root` (and, when the witness had
 /// cosigned `prev` before auditing started, that the first `prev.0` leaves
@@ -186,7 +192,11 @@ pub fn audit(
         return Audited::NotYet(format!("checkpoint size {size} is below the audited size {have}"));
     }
     let started = Instant::now();
+    let mut staged_bytes: usize = staged.iter().map(Vec::len).sum();
     while have + (staged.len() as u64) < size {
+        if staged_bytes > MAX_STAGED_BYTES {
+            return Audited::NotYet(format!("checkpoint size {size} needs more than {MAX_STAGED_BYTES} bytes of unverified leaves"));
+        }
         if started.elapsed() > FETCH_BUDGET {
             return Audited::NotYet(format!("catching up: {} of {size} leaves", have + staged.len() as u64));
         }
@@ -199,6 +209,7 @@ pub fn audit(
         if let Err(e) = stage(from, &got) {
             return Audited::NotYet(format!("could not store leaves: {e}"));
         }
+        staged_bytes = staged_bytes.saturating_add(got.iter().map(Vec::len).sum());
         staged.extend(got);
     }
     // Leaves past `size` (staged for a larger checkpoint earlier) stay
