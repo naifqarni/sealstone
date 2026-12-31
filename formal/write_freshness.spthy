@@ -1,0 +1,113 @@
+theory SealstoneWriteFreshness
+begin
+
+/*
+  Checks the fix for finding F2 (SEAL-50, PR 23) together with the fix for
+  F1 (SEAL-51): every write needs a checkpoint witnessed within
+  WRITE_MAX_AGE_SECS (90 s), and a policy needs a quorum of more than half
+  the witnesses.
+
+  Alice removes Omar; her removal counts as confirmed once a quorum of
+  witnesses cosigned the tree that contains it. Bob, who hasn't synced
+  since, writes a file. The server wants Bob's device to accept a fresh
+  checkpoint of the tree from BEFORE the removal, so the file is encrypted
+  under the key Omar still has.
+
+  An honest witness re-cosigns its newest tree whenever asked (so a tree
+  can get fresh cosignatures for as long as it stays a witness's newest),
+  but never cosigns the old tree once it has cosigned the new one (the
+  Verus-proven rule). A colluding witness cosigns anything.
+
+  Time: Tick marks 90 s passing. A cosignature is fresh for writes only
+  until the next Tick after it was made.
+
+  Policies (build flag):
+    -D=N3Q2 : 3 witnesses, quorum 2 (allowed after PR 23)
+    -D=N2Q1 : 2 witnesses, quorum 1 (refused after PR 23: q <= n/2)
+*/
+
+builtins: symmetric-encryption
+
+rule Setup:
+  [ Fr(~s), Fr(~k0) ]
+--[ Once('setup') ]->
+  [ !Space(~s, ~k0), Out(~k0),               // Omar has the old key
+    !Witness('w1'), !Witness('w2') ]
+
+#ifdef N3Q2
+rule Third_witness: [ ] --[ Once('w3') ]-> [ !Witness('w3') ]
+#endif
+
+rule Corrupt_witness: [ !Witness(w) ] --[ Corrupt(w) ]-> [ ]
+
+rule Tick: [ ] --[ Tick() ]-> [ ]
+
+rule Remove: [ !Space(s, k0) ] --[ Once('remove') ]-> [ !Removal(s) ]
+
+// A witness cosigns the tree with the removal: from now on it is "ahead".
+rule Cosign_after:
+  [ !Removal(s), !Witness(w), Fr(~c) ] --[ Ahead(w), CosignAfter(s, w) ]-> [ !CPAfter(s, w) ]
+
+// A witness cosigns the tree before the removal, with a fresh timestamp.
+rule Cosign_before:
+  [ !Space(s, k0), !Witness(w), Fr(~c) ] --[ CosignBefore(w), Made(~c) ]-> [ !CPBefore(s, w, ~c) ]
+
+#ifdef N3Q2
+rule Removal_confirmed:
+  [ !CPAfter(s, w1), !CPAfter(s, w2) ] --[ Neq(w1, w2), Confirmed(s) ]-> [ ]
+
+// Bob's device accepts a quorum (2) of fresh cosignatures of the old tree.
+rule Bob_write_stale:
+  [ !Space(s, k0), !CPBefore(s, w1, c1), !CPBefore(s, w2, c2), Fr(~f) ]
+--[ Neq(w1, w2), Use(c1), Use(c2), WriteStale(s, ~f) ]->
+  [ Out(senc(~f, k0)) ]
+#endif
+
+#ifdef N2Q1
+rule Removal_confirmed:
+  [ !CPAfter(s, w1) ] --[ Confirmed(s) ]-> [ ]
+
+rule Bob_write_stale:
+  [ !Space(s, k0), !CPBefore(s, w1, c1), Fr(~f) ]
+--[ Use(c1), WriteStale(s, ~f) ]->
+  [ Out(senc(~f, k0)) ]
+#endif
+
+restriction Once: "All x #i #j. Once(x) @ i & Once(x) @ j ==> #i = #j"
+restriction Neq: "All x y #i. Neq(x, y) @ i ==> not (x = y)"
+// Honest witnesses never go back to the old tree.
+restriction Never_back: "All w #a #b. Ahead(w) @ a & CosignBefore(w) @ b & a < b ==> Ex #k. Corrupt(w) @ k"
+// Fresh for writes: used before the next Tick.
+restriction Write_freshness: "All c #i #u #t. Made(c) @ i & Use(c) @ u & Tick() @ t ==> not (i < t & t < u)"
+
+lemma removal_can_be_confirmed: exists-trace "Ex s #i. Confirmed(s) @ i"
+
+// Inside the 90 s window a stale write is still possible (a race any group
+// protocol has).
+lemma stale_write_within_window: exists-trace
+  "Ex s f #r #w #k. Confirmed(s) @ r & WriteStale(s, f) @ w & r < w & K(f) @ k
+     & not (Ex #t. Tick() @ t) & not (Ex x #c. Corrupt(x) @ c)"
+
+#ifdef N3Q2
+// Fixed: once 90 s have passed after the removal was confirmed, no stale
+// write happens, unless a witness colludes (2q - n - 1 = 0 tolerated).
+lemma no_stale_write_after_window:
+  "All s f #r #t #w. Confirmed(s) @ r & Tick() @ t & r < t & WriteStale(s, f) @ w & t < w
+     ==> Ex x #c. Corrupt(x) @ c"
+
+// And one colluder is enough to break it, as the F1 bound says.
+lemma one_colluder_reopens_it: exists-trace
+  "Ex s f x #r #t #w #c. Confirmed(s) @ r & Tick() @ t & r < t & WriteStale(s, f) @ w & t < w
+     & Corrupt(x) @ c & not (Ex y #d. Corrupt(y) @ d & not (x = y))"
+#endif
+
+#ifdef N2Q1
+// Why the quorum rule matters for F2: with q <= n/2 the window never closes,
+// even with every witness honest. The witness that didn't confirm the
+// removal keeps cosigning the old tree, freshly, forever.
+lemma stale_write_forever_with_small_quorum: exists-trace
+  "Ex s f #r #t #w #k. Confirmed(s) @ r & Tick() @ t & r < t & WriteStale(s, f) @ w & t < w & K(f) @ k
+     & not (Ex x #c. Corrupt(x) @ c)"
+#endif
+
+end
