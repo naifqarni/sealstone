@@ -134,7 +134,7 @@ pub fn NewDevice() -> impl IntoView {
                                         <li>{tr(K::ApproveStep3)}</li>
                                     </ol>
                                     <div class="bigcode" dir="ltr" translate="no">{c.split('-').map(|g| view! { <span>{g.to_string()}</span> }).collect_view()}</div>
-                                    <CopyButton text=Signal::stored(c.clone()) label=K::CopyCode small=true ghost=true/>
+                                    <CopyButton text=Signal::stored(c.clone()) label=K::CopyCode small=true ghost=true secret=true/>
                                     <p class="muted small waiting"><Spinner/>{move || i.f(K::WaitingUntil, &[&when(i.lang.get(), expires)])}</p>
                                 </div>
                             </div>

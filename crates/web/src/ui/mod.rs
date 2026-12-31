@@ -140,6 +140,12 @@ pub fn Modal(open: RwSignal<bool>, title: Signal<String>, children: ChildrenFn, 
     }
 }
 
+thread_local! {
+    /// Counts every copy made by any CopyButton, so a delayed clear never
+    /// wipes something copied later inside the page.
+    static COPIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// A button that copies text and says "Copied" for a moment. With
 /// `secret`, the clipboard is emptied a minute later if it still holds the
 /// text (checked when the browser lets us read it; otherwise only if focus
@@ -171,6 +177,10 @@ pub fn CopyButton(
         let n = seq.get_untracked() + 1;
         seq.set(n);
         let blurs_at = blurs.get_untracked();
+        let copy_no = COPIES.with(|c| {
+            c.set(c.get() + 1);
+            c.get()
+        });
         leptos::task::spawn_local(async move {
             let ok = wasm_bindgen_futures::JsFuture::from(promise).await.is_ok();
             copied.try_set(ok);
@@ -182,7 +192,8 @@ pub fn CopyButton(
             }
             if secret && ok {
                 gloo_timers::future::TimeoutFuture::new(56_000).await;
-                clear_clipboard_if(&value, blurs.try_get_untracked() == Some(blurs_at)).await;
+                let no_copy_since = COPIES.with(|c| c.get()) == copy_no;
+                clear_clipboard_if(&value, no_copy_since && blurs.try_get_untracked() == Some(blurs_at)).await;
             }
         });
     };
@@ -203,7 +214,8 @@ pub fn CopyButton(
 
 /// Empties the clipboard if it still holds `value`. Reads it only when the
 /// browser already granted that (no prompt); otherwise clears only when
-/// `still_here` (focus never left the page since the copy).
+/// `still_here` (focus never left the page and nothing else was copied
+/// here since).
 async fn clear_clipboard_if(value: &str, still_here: bool) {
     use wasm_bindgen::JsCast;
     let Some(w) = web_sys::window() else { return };
