@@ -119,6 +119,7 @@ pub fn App(client: Client) -> impl IntoView {
     };
     provide_context(state.clone());
     provide_context(Toasts::new());
+    crate::ui::transfers::Transfers::new(state.clone());
 
     // Keep <html lang dir data-theme> in step with the preferences.
     Effect::new(move |_| {
@@ -204,6 +205,7 @@ pub fn App(client: Client) -> impl IntoView {
                 </Routes>
             </Show>
             </Show>
+            <crate::ui::transfers::TransferPanel/>
             <ToastStack/>
         </Router>
     }

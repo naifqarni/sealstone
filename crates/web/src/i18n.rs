@@ -109,6 +109,32 @@ strings! {
     Uploaded => "Encrypted and uploaded", "تم التشفير والرفع";
     FilesCount => "{} files", "{} ملفات";
     Download => "Download", "تنزيل";
+    // Transfers panel (ui/transfers.rs)
+    Transfers => "Transfers", "عمليات النقل";
+    TrUploadingOf => "Uploading {} of {}", "جارٍ رفع {} من {}";
+    TrDownloadingOf => "Downloading {} of {}", "جارٍ تنزيل {} من {}";
+    TrTransferringOf => "Transferring {} of {}", "جارٍ نقل {} من {}";
+    TrAllDone => "All transfers finished", "اكتملت كل عمليات النقل";
+    TrSomeFailed => "{} didn't finish", "لم يكتمل {}";
+    TrWaiting => "Waiting", "في الانتظار";
+    TrStarting => "Checking…", "جارٍ التحقق…";
+    TrSizeOf => "{} of {}", "{} من {}";
+    TrPerSec => "{}/s", "{}/ث";
+    TrLeft => "{} left", "متبقٍ {}";
+    TrSecs => "{} s", "{} ث";
+    TrMins => "{} min", "{} د";
+    TrHours => "{} h", "{} س";
+    TrUploaded => "Encrypted and uploaded", "شُفّر ورُفع";
+    TrDownloaded => "Checked and downloaded", "تم التحقق منه وتنزيله";
+    TrCancelled => "Cancelled", "أُلغي";
+    TrRetry => "Try again", "أعد المحاولة";
+    TrRetryAll => "Try all again", "أعد محاولة الكل";
+    TrCancelAll => "Cancel all", "إلغاء الكل";
+    TrCancelAllAsk => "Stop every transfer that hasn't finished?", "إيقاف كل عمليات النقل غير المكتملة؟";
+    TrKeepGoing => "Keep going", "متابعة";
+    TrCollapse => "Hide transfers", "إخفاء عمليات النقل";
+    TrExpand => "Show transfers", "إظهار عمليات النقل";
+    TrClear => "Clear finished", "مسح المكتملة";
     Rename => "Rename", "إعادة تسمية";
     Move => "Move", "نقل";
     Delete => "Delete", "حذف";
@@ -375,6 +401,7 @@ pub fn err_key(e: &crate::client::ClientError) -> K {
         Impersonation => K::AlarmIdentity,
         AccountChanged(_) => K::ErrAccountChanged,
         Refused { code, .. } => code_key(code),
+        Cancelled => K::TrCancelled,
         Other(_) => K::ErrOther,
     }
 }

@@ -152,6 +152,9 @@ pub enum ClientError {
     /// the refusal came from the server (whose words are never shown).
     #[error("{message}")]
     Refused { code: String, message: String },
+    /// The person stopped this upload or download.
+    #[error("cancelled")]
+    Cancelled,
     #[error("{0}")]
     Other(String),
 }
@@ -289,16 +292,27 @@ pub enum Cmd {
         name: String,
     },
     /// The file itself travels next to the message, as a browser File.
+    /// Transfers run beside the one-at-a-time queue (only their start and
+    /// end take a turn), so the rest of the app keeps working meanwhile.
+    /// `ticket` names the transfer for `Cancel`; 0 means none.
     Upload {
         space: Id,
         parent: Option<Id>,
         name: String,
         mime: String,
         modified: u64,
+        ticket: u32,
     },
+    /// Answered with `Reply::Bytes` and the checked file as a Blob.
     Download {
         space: Id,
         node: Id,
+        ticket: u32,
+    },
+    /// Stops a transfer: its requests are aborted and it answers Cancelled.
+    /// Handled at once, never queued.
+    Cancel {
+        ticket: u32,
     },
     Rename {
         space: Id,

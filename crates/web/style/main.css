@@ -495,3 +495,40 @@ details summary:hover { color: var(--ink); }
 .block { display: block; }
 .actions.center { justify-content: center; }
 .tag.warn { background: var(--warn-soft); color: var(--warn); }
+
+/* ---- Transfers panel (ui/transfers.rs) ------------------------------------
+   Bottom corner card, folds to one line; a bottom sheet on phones. Notes
+   (toasts) move up above it while it is showing. Above the preview and the
+   drop zone, below the phone sidebar and dialogs. */
+.has-transfers .toasts { inset-block-end: calc(var(--transfers-h, 0px) + 2rem); }
+/* Room to scroll the last rows (and their menus) clear of the panel. */
+.has-transfers .main { padding-block-end: calc(var(--transfers-h, 0px) + 2rem); }
+.transfers { position: fixed; inset-block-end: 1.25rem; inset-inline-end: 1.25rem; z-index: 42; inline-size: min(24rem, calc(100vw - 2.5rem)); background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow-3); overflow: hidden; animation: rise 160ms ease; display: flex; flex-direction: column; max-block-size: min(28rem, calc(100vh - 6rem)); }
+.transfers-head { display: flex; align-items: center; gap: 0.25rem; padding: 0.55rem 0.5rem 0.55rem 1rem; }
+.transfers-title { flex: 1; min-inline-size: 0; display: grid; gap: 0.1rem; }
+.transfers-summary { font-weight: 600; font-size: 0.92rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.transfers-left { font-size: 0.8rem; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.transfers-fold { display: inline-flex; transition: transform 160ms ease; }
+.transfers.folded .transfers-fold { transform: rotate(180deg); }
+.transfers-bar, .transfer-bar { appearance: none; display: block; inline-size: 100%; block-size: 3px; border: 0; background: var(--surface-3); color: var(--accent); overflow: hidden; }
+.transfers-bar::-webkit-progress-bar, .transfer-bar::-webkit-progress-bar { background: var(--surface-3); }
+.transfers-bar::-webkit-progress-value, .transfer-bar::-webkit-progress-value { background: var(--accent); transition: inline-size 200ms ease; }
+.transfers-bar::-moz-progress-bar, .transfer-bar::-moz-progress-bar { background: var(--accent); }
+.transfer-bar { border-radius: 2px; margin-block-start: 0.3rem; }
+.transfers-ask { display: grid; gap: 0.6rem; padding: 0.75rem 1rem; background: var(--surface-2); border-block-start: 1px solid var(--line); font-size: 0.88rem; }
+.transfers-ask-actions { display: flex; justify-content: flex-end; gap: 0.5rem; }
+.transfers-list { list-style: none; margin: 0; padding: 0.25rem 0; overflow-y: auto; border-block-start: 1px solid var(--line); }
+.transfer { display: flex; align-items: center; gap: 0.75rem; padding: 0.5rem 0.5rem 0.5rem 1rem; }
+.transfer + .transfer { border-block-start: 1px solid color-mix(in srgb, var(--line) 60%, transparent); }
+.transfer-icon { display: inline-flex; flex: none; color: var(--ink-3); }
+.transfer.done .transfer-icon { color: var(--ok); }
+.transfer.failed .transfer-icon, .transfer.failed .transfer-meta { color: var(--bad); }
+.transfer.cancelled .transfer-name { color: var(--ink-3); }
+.transfer-main { flex: 1; min-inline-size: 0; display: grid; gap: 0.1rem; }
+.transfer-name { font-size: 0.9rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.transfer-meta { font-size: 0.8rem; color: var(--ink-3); font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.transfers-foot { display: flex; justify-content: flex-end; padding: 0.25rem 0.5rem 0.5rem; border-block-start: 1px solid var(--line); }
+@media (max-width: 640px) {
+  .transfers { inset-inline: 0; inset-block-end: 0; inline-size: auto; border-radius: var(--radius-l) var(--radius-l) 0 0; border-inline: 0; border-block-end: 0; max-block-size: 60vh; padding-block-end: env(safe-area-inset-bottom); }
+  .has-transfers .toasts { inset-block-end: calc(var(--transfers-h, 0px) + 1rem); }
+}

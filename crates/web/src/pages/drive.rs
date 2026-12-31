@@ -1,11 +1,12 @@
 //! A space's folder view: list, open, upload, download, rename, move, delete.
 
 use super::shell::Shell;
-use super::{Preview, blob_url, previewable, save_bytes};
+use super::{Preview, blob_url, previewable, save_blob};
 use crate::app::{AppState, use_app};
 use crate::client::{Crumb, Integrity, Item, ItemKind, Role, Space};
 use crate::i18n::{I18n, K, err_text, tr, use_i18n, when};
 use crate::ui::icons::{I, Icon, icon_for};
+use crate::ui::transfers::{Dir, Run, transfers};
 use crate::ui::{Field, Modal, Spinner, Toasts, human_size};
 use leptos::ev;
 use leptos::html;
@@ -256,7 +257,8 @@ pub fn Drive() -> impl IntoView {
     }
 }
 
-/// Uploads a batch with one quiet progress note, not one per file.
+/// Puts every file of a batch in the transfers panel. Folders are made on
+/// the way, once each, before the files that go in them.
 fn upload_batch(app: AppState, i: I18n, toasts: Toasts, space: String, folder: Option<String>, files: Vec<Upload>) {
     if files.is_empty() {
         return;
@@ -265,80 +267,58 @@ fn upload_batch(app: AppState, i: I18n, toasts: Toasts, space: String, folder: O
         toasts.push(i.f(K::TooManyFiles, &[&crate::i18n::digits(i.lang.get_untracked(), &MAX_BATCH.to_string())]), true);
         return;
     }
-    let n = files.iter().filter(|u| u.file.is_some()).count();
-    let first = files.iter().find_map(|u| u.file.as_ref().map(|f| f.name())).unwrap_or_default();
-    let title = move |k: K, done: usize| {
-        if n == 1 {
-            format!("{} · {}", i.t(k), first)
-        } else {
-            let count = crate::i18n::digits(i.lang.get_untracked(), &format!("{done}/{n}"));
-            format!("{} · {}", i.t(k), i.f(K::FilesCount, &[&count]))
-        }
-    };
-    let tid = toasts.progress(title(K::Encrypting, 0));
-    let total: f64 = files.iter().filter_map(|u| u.file.as_ref()).map(|f| f.size().max(1.0)).sum::<f64>().max(1.0);
-    leptos::task::spawn_local(async move {
-        let mut done_bytes = 0.0;
-        let mut failed = None;
-        // Folders made so far, by path below the current folder.
-        let mut made: std::collections::HashMap<Vec<String>, Option<String>> = std::collections::HashMap::new();
-        made.insert(Vec::new(), folder.clone());
-        let mut k = 0;
-        let mut last_shown = js_sys::Date::now();
-        'files: for u in files {
-            // Make (or find) each folder on the way down.
-            for depth in 1..=u.dirs.len() {
-                let path = u.dirs[..depth].to_vec();
-                if made.contains_key(&path) {
-                    continue;
+    let tr = transfers();
+    let made: Made = Rc::new(futures_util::lock::Mutex::new(std::collections::HashMap::from([(Vec::new(), folder)])));
+    let last_shown = Rc::new(std::cell::Cell::new(js_sys::Date::now()));
+    let space = Rc::new(space);
+    for u in files {
+        let dirs = Rc::new(u.dirs);
+        let Some(f) = u.file else {
+            // An empty folder: just make it.
+            let (app, space, made) = (app.clone(), space.clone(), made.clone());
+            leptos::task::spawn_local(async move {
+                if let Err(e) = folder_for(&app, &space, &made, &dirs).await {
+                    report(i, toasts, &e);
                 }
-                let parent = made.get(&u.dirs[..depth - 1]).cloned().flatten();
-                match app.client().ensure_folder(&space, parent.as_deref(), &u.dirs[depth - 1]).await {
-                    Ok(f) => {
-                        made.insert(path, Some(f.id));
-                    }
-                    Err(e) => {
-                        failed = Some(e);
-                        break 'files;
-                    }
-                }
-            }
-            let Some(f) = u.file else { continue };
-            let parent = made.get(&u.dirs).cloned().flatten();
-            let base = done_bytes;
-            let share = f.size().max(1.0);
-            let progress: Rc<dyn Fn(f64)> = Rc::new(move |p| toasts.set_progress(tid, (base + p * share) / total));
-            match app.client().upload_file(&space, parent.as_deref(), f, progress).await {
+            });
+            continue;
+        };
+        let (name, size) = (f.name(), f.size() as u64);
+        let (app, space, made, last_shown) = (app.clone(), space.clone(), made.clone(), last_shown.clone());
+        let run: Run = Rc::new(move |progress, ticket| {
+            let (app, space, made, last_shown, dirs, f) = (app.clone(), space.clone(), made.clone(), last_shown.clone(), dirs.clone(), f.clone());
+            Box::pin(async move {
+                let parent = folder_for(&app, &space, &made, &dirs).await?;
+                app.client().upload_file(&space, parent.as_deref(), f, progress, ticket).await?;
                 // Show new files every few seconds, not after each one.
-                Ok(_) if js_sys::Date::now() - last_shown > 3000.0 => {
-                    last_shown = js_sys::Date::now();
+                if js_sys::Date::now() - last_shown.get() > 3000.0 {
+                    last_shown.set(js_sys::Date::now());
                     app.changed();
                 }
-                Ok(_) => {}
-                Err(e) => {
-                    failed = Some(e);
-                    break;
-                }
-            }
-            done_bytes += share;
-            k += 1;
-            if n > 1 {
-                toasts.list.try_update(|l| {
-                    if let Some(t) = l.iter_mut().find(|t| t.id == tid) {
-                        t.text = title(K::Encrypting, k);
-                    }
-                });
-            }
+                Ok(())
+            })
+        });
+        tr.add(Dir::Up, name, size, run);
+    }
+}
+
+/// Folders made so far in one batch, by path below the folder it went to.
+type Made = Rc<futures_util::lock::Mutex<std::collections::HashMap<Vec<String>, Option<String>>>>;
+
+/// The folder at `dirs` below the batch's folder, made if needed. One at a
+/// time per batch, so files uploading side by side never make it twice.
+async fn folder_for(app: &AppState, space: &str, made: &Made, dirs: &[String]) -> crate::client::Result<Option<String>> {
+    let mut made = made.lock().await;
+    for depth in 1..=dirs.len() {
+        let path = dirs[..depth].to_vec();
+        if made.contains_key(&path) {
+            continue;
         }
-        app.changed();
-        match failed {
-            None => toasts.finish(tid, title(K::Uploaded, n)),
-            Some(e) => {
-                toasts.dismiss(tid);
-                report(i, toasts, &e);
-            }
-        }
-    });
+        let parent = made.get(&dirs[..depth - 1]).cloned().flatten();
+        let f = app.client().ensure_folder(space, parent.as_deref(), &dirs[depth - 1]).await?;
+        made.insert(path, Some(f.id));
+    }
+    Ok(made.get(dirs).cloned().flatten())
 }
 
 #[component]
@@ -552,18 +532,23 @@ fn Row(item: Item) -> impl IntoView {
     }
 }
 
+/// Queues a file in the transfers panel. It is fetched and checked chunk by
+/// chunk, and saved as a download only once the whole file has passed.
 fn download(app: AppState, i: I18n, toasts: Toasts, item: Item) {
-    if item.is_folder() {
-        return;
-    }
-    leptos::task::spawn_local(async move {
-        match app.client().download(&item).await {
+    let _ = (i, toasts);
+    let ItemKind::File { size, .. } = item.kind else { return };
+    let name = item.name.clone();
+    let run: Run = Rc::new(move |progress, ticket| {
+        let (app, item) = (app.clone(), item.clone());
+        Box::pin(async move {
+            let blob = app.client().download_blob(&item, progress, ticket).await?;
             // Always saved as a download with a neutral type, never opened
             // in this page.
-            Ok(bytes) => save_bytes(&bytes, &item.name, "application/octet-stream"),
-            Err(e) => report(i, toasts, &e),
-        }
+            save_blob(&blob, &item.name);
+            Ok(())
+        })
     });
+    transfers().add(Dir::Down, name, size, run);
 }
 
 #[component]

@@ -14,13 +14,15 @@ const ok = (c, m) => { console.log((c ? 'ok   ' : 'FAIL ') + m); if (!c) failed+
 const rows = async p => (await p.locator('button:has-text(" B")').allInnerTexts()).map(s => s.split('\n')[0]).filter(s => !s.includes(' · Can '));
 const h1 = async (p, t) => p.waitForSelector(`h1:has-text("${t}")`, { timeout: 30000 });
 async function upload(p, file) {
-  await p.setInputFiles('input[type=file]', file);
-  await p.waitForSelector('text=Encrypted and uploaded', { timeout: 60000 });
+  // Each upload is a row in the transfers panel; wait for one more to finish.
+  const before = await p.locator('.transfer.done').count();
+  await p.setInputFiles('input[type=file]:not([webkitdirectory])', file);
+  await p.waitForFunction(n => document.querySelectorAll('.transfer.done').length > n, before, { timeout: 60000 });
   await p.waitForTimeout(1500);
 }
 async function download(p, name) {
   await p.click(`button[aria-label="More · ${name}"]`);
-  const [dl] = await Promise.all([p.waitForEvent('download', { timeout: 30000 }), p.click('text=Download')]);
+  const [dl] = await Promise.all([p.waitForEvent('download', { timeout: 30000 }), p.click('[role=menuitem]:has-text("Download")')]);
   return fs.readFileSync(await dl.path(), 'utf8');
 }
 (async () => {
