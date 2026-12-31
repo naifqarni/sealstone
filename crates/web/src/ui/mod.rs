@@ -26,6 +26,13 @@ pub fn Field(
     let err_id = format!("{id}-err");
     let shown = RwSignal::new(false);
     let is_password = kind == "password";
+    // Caps Lock warning on password fields, as most sign-in pages do.
+    let caps = RwSignal::new(false);
+    let watch_caps = move |e: ev::KeyboardEvent| {
+        if is_password {
+            caps.set(e.get_modifier_state("CapsLock"));
+        }
+    };
     let input_type = move || if is_password && shown.get() { "text" } else { kind };
     let describedby = {
         let (h, e) = (hint_id.clone(), err_id.clone());
@@ -66,6 +73,9 @@ pub fn Field(
                     aria-describedby=describedby
                     prop:value=move || value.get()
                     on:input=move |e| value.set(event_target_value(&e))
+                    on:keydown=watch_caps
+                    on:keyup=watch_caps
+                    on:blur=move |_| caps.set(false)
                 />
                 {is_password.then(|| view! {
                     <button type="button" class="reveal" on:click=move |_| shown.update(|s| *s = !*s)
@@ -75,6 +85,9 @@ pub fn Field(
                     </button>
                 })}
             </div>
+            <Show when=move || caps.get()>
+                <p class="hint caps-on"><I icon=Icon::Alert/>{tr(K::CapsLockOn)}</p>
+            </Show>
             {hint.map(|h| view! { <p class="hint" id=hint_id.clone()>{tr(h)}</p> })}
             <Show when=move || error.get().is_some()>
                 <p class="error-text" id=err_id.clone() role="alert">{move || error.get().unwrap_or_default()}</p>
@@ -125,6 +138,176 @@ pub fn Modal(open: RwSignal<bool>, title: Signal<String>, children: ChildrenFn, 
                 <div class="modal-body">{move || children.with_value(|c| c())}</div>
             </div>
         </Show>
+    }
+}
+
+thread_local! {
+    /// Counts every copy made by any CopyButton, so a delayed clear never
+    /// wipes something copied later inside the page.
+    static COPIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A button that copies text and says "Copied" for a moment. With
+/// `secret`, the clipboard is emptied a minute later if it still holds the
+/// text (checked when the browser lets us read it; otherwise only if focus
+/// never left the page, so nothing copied elsewhere is wiped).
+#[component]
+pub fn CopyButton(
+    #[prop(into)] text: Signal<String>,
+    #[prop(default = K::Copy)] label: K,
+    #[prop(optional)] small: bool,
+    #[prop(optional)] ghost: bool,
+    #[prop(optional)] secret: bool,
+    #[prop(optional)] id: &'static str,
+) -> impl IntoView {
+    let i = use_i18n();
+    let copied = RwSignal::new(false);
+    let failed = RwSignal::new(false);
+    let seq = RwSignal::new(0u32);
+    // Counts the times the window lost focus, to know whether the person
+    // may have copied something else since.
+    let blurs = RwSignal::new(0u32);
+    if secret {
+        let h = window_event_listener(ev::blur, move |_| blurs.update(|n| *n += 1));
+        on_cleanup(move || h.remove());
+    }
+    let copy = move |_| {
+        let Some(w) = web_sys::window() else { return };
+        let value = text.get_untracked();
+        let promise = w.navigator().clipboard().write_text(&value);
+        let n = seq.get_untracked() + 1;
+        seq.set(n);
+        let blurs_at = blurs.get_untracked();
+        let copy_no = COPIES.with(|c| {
+            c.set(c.get() + 1);
+            c.get()
+        });
+        leptos::task::spawn_local(async move {
+            let ok = wasm_bindgen_futures::JsFuture::from(promise).await.is_ok();
+            copied.try_set(ok);
+            failed.try_set(!ok);
+            gloo_timers::future::TimeoutFuture::new(if secret { 4000 } else { 2200 }).await;
+            if seq.try_get_untracked() == Some(n) {
+                copied.try_set(false);
+                failed.try_set(false);
+            }
+            if secret && ok {
+                gloo_timers::future::TimeoutFuture::new(56_000).await;
+                let no_copy_since = COPIES.with(|c| c.get()) == copy_no;
+                clear_clipboard_if(&value, no_copy_since && blurs.try_get_untracked() == Some(blurs_at)).await;
+            }
+        });
+    };
+    let class = match (ghost, small) {
+        (true, true) => "ghost small copy-button",
+        (true, false) => "ghost copy-button",
+        (false, true) => "secondary small copy-button",
+        (false, false) => "secondary copy-button",
+    };
+    view! {
+        <button type="button" class=class id=(!id.is_empty()).then_some(id) on:click=copy aria-live="polite">
+            {move || if copied.get() { view! { <I icon=Icon::Check/>{i.t(if secret { K::CopiedBriefly } else { K::Copied })} }.into_any() }
+                     else if failed.get() { view! { <I icon=Icon::Alert/>{i.t(K::CopyFailed)} }.into_any() }
+                     else { view! { <I icon=Icon::Copy/>{i.t(label)} }.into_any() }}
+        </button>
+    }
+}
+
+/// Empties the clipboard if it still holds `value`. Reads it only when the
+/// browser already granted that (no prompt); otherwise clears only when
+/// `still_here` (focus never left the page and nothing else was copied
+/// here since).
+async fn clear_clipboard_if(value: &str, still_here: bool) {
+    use wasm_bindgen::JsCast;
+    let Some(w) = web_sys::window() else { return };
+    let nav = w.navigator();
+    let granted = async {
+        let perms = js_sys::Reflect::get(&nav, &"permissions".into()).ok().filter(|p| !p.is_undefined())?;
+        let query = js_sys::Reflect::get(&perms, &"query".into()).ok()?.dyn_into::<js_sys::Function>().ok()?;
+        let arg = js_sys::Object::new();
+        js_sys::Reflect::set(&arg, &"name".into(), &"clipboard-read".into()).ok()?;
+        let p = query.call1(&perms, &arg).ok()?.dyn_into::<js_sys::Promise>().ok()?;
+        let status = wasm_bindgen_futures::JsFuture::from(p).await.ok()?;
+        Some(js_sys::Reflect::get(&status, &"state".into()).ok()?.as_string()? == "granted")
+    }
+    .await
+    .unwrap_or(false);
+    let holds = if granted {
+        match wasm_bindgen_futures::JsFuture::from(nav.clipboard().read_text()).await {
+            Ok(t) => t.as_string().is_some_and(|t| t == value),
+            Err(_) => still_here,
+        }
+    } else {
+        still_here
+    };
+    if holds {
+        let _ = wasm_bindgen_futures::JsFuture::from(nav.clipboard().write_text("")).await;
+    }
+}
+
+/// A confirmation dialog for actions that are hard to undo, with an
+/// optional password field. The caller runs the action in `on_confirm` and
+/// closes `open` when it is done.
+#[component]
+pub fn ConfirmDialog(
+    open: RwSignal<bool>,
+    #[prop(into)] title: Signal<String>,
+    #[prop(into)] body: Signal<String>,
+    confirm: K,
+    on_confirm: Callback<()>,
+    #[prop(optional)] danger: bool,
+    #[prop(optional)] password: Option<RwSignal<String>>,
+    #[prop(optional)] password_id: &'static str,
+    #[prop(optional, into)] error: Signal<Option<String>>,
+    #[prop(optional, into)] busy: Signal<bool>,
+    /// The confirm button acts only on a click, never on Enter.
+    #[prop(optional)]
+    deliberate: bool,
+) -> impl IntoView {
+    let i = use_i18n();
+    let pw_id = if password_id.is_empty() { "confirm-pw" } else { password_id };
+    // Never keep a typed password once the dialog closes.
+    Effect::new(move |_| {
+        if !open.get() {
+            if let Some(p) = password {
+                p.set(String::new());
+            }
+        }
+    });
+    let go = move || {
+        if busy.get_untracked() || password.is_some_and(|p| p.get_untracked().is_empty()) {
+            return;
+        }
+        on_confirm.run(());
+    };
+    let submit = move |ev: ev::SubmitEvent| {
+        ev.prevent_default();
+        if !deliberate {
+            go();
+        }
+    };
+    view! {
+        <Modal open=open title=title>
+            <form class="confirm-dialog" on:submit=submit novalidate>
+                <p class="muted">{move || body.get()}</p>
+                {password.map(|p| view! {
+                    <Field label=K::Password value=p kind="password" autocomplete="current-password" id=pw_id error=error/>
+                })}
+                {password.is_none().then(|| view! {
+                    <Show when=move || error.get().is_some()>
+                        <p class="error-text" role="alert">{move || error.get().unwrap_or_default()}</p>
+                    </Show>
+                })}
+                <div class="actions">
+                    <button type="button" class="secondary" on:click=move |_| open.set(false)>{tr(K::Cancel)}</button>
+                    <button type=if deliberate { "button" } else { "submit" } class=if danger { "danger-solid" } else { "primary" }
+                        on:click=move |_| if deliberate { go() }
+                        disabled=move || busy.get() || password.is_some_and(|p| p.get().is_empty())>
+                        {move || if busy.get() { view! { <Spinner/>{i.t(confirm)} }.into_any() } else { i.t(confirm).into_any() }}
+                    </button>
+                </div>
+            </form>
+        </Modal>
     }
 }
 

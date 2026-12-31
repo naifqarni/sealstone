@@ -265,7 +265,7 @@ strings! {
     ErrCrossSite => "This page and the server don't match. Open the site again from its own address.", "هذه الصفحة لا تطابق الخادم. افتح الموقع مرة أخرى من عنوانه.";
     ErrTrustConflict => "The server's history contradicts what this browser saw before.", "يتعارض سجل الخادم مع ما رآه هذا المتصفح سابقًا.";
     ConfirmTitle => "Check you kept it", "تأكد من أنك حفظته";
-    ConfirmBody => "Type group {} of your recovery code, from where you stored it.", "اكتب المجموعة رقم {} من رمز الاسترداد، من المكان الذي حفظته فيه.";
+    ConfirmBody => "Type group {} of your recovery code (groups are counted from the left), from the copy you stored. This shows that copy works.", "اكتب المجموعة رقم {} من رمز الاسترداد (تُعدّ المجموعات من اليسار)، من النسخة التي حفظتها. هذا يثبت أن النسخة صالحة.";
     GroupLabel => "Group", "المجموعة";
     GroupWrong => "That doesn't match. Check the code you stored.", "غير مطابق. تحقق من الرمز الذي حفظته.";
     ApproveThisTitle => "Approve this browser", "اعتمد هذا المتصفح";
@@ -341,6 +341,35 @@ strings! {
     ErrDeviceExpired => "This request has expired. Ask again on the new device.", "انتهت صلاحية هذا الطلب. اطلب مجددًا على الجهاز الجديد.";
     NotFoundTitle => "This page doesn't exist", "هذه الصفحة غير موجودة";
     GoHome => "Go to my files", "اذهب إلى ملفاتي";
+    // Settings and sign-in polish.
+    CapsLockOn => "Caps Lock is on", "مفتاح الأحرف الكبيرة مفعّل";
+    CopyFailed => "Couldn't copy", "تعذّر النسخ";
+    SettingsNav => "Settings sections", "أقسام الإعدادات";
+    SecurityGroup => "Security", "الأمان";
+    RecoveryGroup => "Recovery", "الاسترداد";
+    SafetyShow => "Show safety number", "إظهار رقم الأمان";
+    SafetyHide => "Hide safety number", "إخفاء رقم الأمان";
+    SafetyHowTo => "Compare it in person or on a call you trust: they see the same 60 digits next to your name in a shared space's people list. It isn't secret, but don't trust a number sent by the same route you're checking.", "قارنه وجهًا لوجه أو في مكالمة تثق بها: يرون الأرقام الستين نفسها بجانب اسمك في قائمة أعضاء المساحة المشتركة. الرقم ليس سرًّا، لكن لا تثق برقم وصلك عبر الطريق نفسه الذي تتحقق منه.";
+    CopyNumber => "Copy number", "نسخ الرقم";
+    SignOutOthers => "Sign out everywhere else", "تسجيل الخروج من كل مكان آخر";
+    SignOutOthersBody => "Every other browser goes back to the sign-in page. Approved devices keep their keys, so also remove any lost device under Devices.", "يعود كل متصفح آخر إلى صفحة تسجيل الدخول. تحتفظ الأجهزة المعتمدة بمفاتيحها، فأزل أيضًا أي جهاز مفقود من قسم الأجهزة.";
+    SignedOutOthers => "Signed out everywhere else.", "تم تسجيل الخروج من كل مكان آخر.";
+    SignedOutThere => "Signed out of that browser.", "تم تسجيل الخروج من ذلك المتصفح.";
+    OnlyThisBrowser => "Only this browser is signed in.", "هذا المتصفح وحده مسجَّل الدخول.";
+    SignedInAt => "Signed in {}", "سجّل الدخول {}";
+    PrintCode => "Print", "طباعة";
+    RecoveryStep => "Step {} of 2", "الخطوة {} من ٢";
+    RecoveryStatus => "Your recovery code was shown once, when it was made. It can't be shown again: Sealstone keeps no copy that anyone could read.", "عُرض رمز الاسترداد مرة واحدة عند إنشائه. لا يمكن عرضه مجددًا: لا يحتفظ Sealstone بأي نسخة يمكن لأحد قراءتها.";
+    ReplaceCode => "Replace recovery code", "استبدال رمز الاسترداد";
+    RemoveDeviceAria => "Remove {}", "إزالة {}";
+    SignOutAria => "Sign out of {}", "تسجيل الخروج من {}";
+    CopyCode => "Copy code", "نسخ الرمز";
+    CopiedBriefly => "Copied, cleared in a minute", "تم النسخ، ويُمسح بعد دقيقة";
+    ApproveConfirmTitle => "Approve {}?", "اعتماد {}؟";
+    ApproveConfirmBody => "Only approve a browser you are holding right now. Whoever you approve can open all your files. If someone sent you this link or code, don't approve it.", "لا تعتمد إلا متصفحًا بين يديك الآن. من تعتمده يستطيع فتح كل ملفاتك. إذا أرسل لك أحد هذا الرابط أو الرمز، فلا تعتمده.";
+    ApprovingWho => "Request from {}, asked {}", "طلب من {}، أُرسل {}";
+    FromLinkNote => "You opened an approval link. Check that the request below is the browser in front of you.", "فتحت رابط اعتماد. تأكد أن الطلب أدناه هو المتصفح الذي أمامك.";
+    Theme => "Theme", "المظهر العام";
 }
 
 #[derive(Clone, Copy)]
