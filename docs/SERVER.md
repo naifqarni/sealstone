@@ -78,6 +78,7 @@ the proxy needs:
 | `Host` passed through | Use the public name. |
 | Response headers left unchanged | The server sets CSP, HSTS, COOP, COEP and CORP itself. Don't add or strip them. |
 | No response caching | Every API answer is `no-store`. |
+| A short timeout for reading request headers (10 to 15 s) | The Sealstone server has none of its own, so slow clients that never finish their headers are cut off only here. |
 
 nginx example (adjust if another proxy sits between nginx and Sealstone):
 
@@ -94,6 +95,8 @@ location / {
     proxy_buffering off;
 }
 ```
+
+nginx takes `client_header_timeout` from the default server of the address and port, before it knows which site is asked for. So set it at `http` level or in that default server (`client_header_timeout 15s;`); inside the Sealstone `server` block it has no effect. Caddy's `servers { timeouts { read_header 15s } }` in the global options does the same.
 
 Caddy example: `reverse_proxy 127.0.0.1:8088 { header_up X-Forwarded-For {remote_host} }`
 and `request_body { max_size 16MB }`.
