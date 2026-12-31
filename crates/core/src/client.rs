@@ -540,7 +540,11 @@ impl Session {
             self.checkpoint.as_ref().map(|c| (c.checkpoint.size, api::HashBytes(c.checkpoint.root))).or(self.pinned_log.map(|(n, r)| (n, api::HashBytes(r))));
         let mut heads: BTreeMap<SpaceId, (u64, Hash)> = self.pinned_heads.clone();
         for (id, s) in &self.spaces {
-            if s.view.next_seq > 0 {
+            // A space whose end of access we saw needs no pin: it would only
+            // be reported as no longer listed at the next visit.
+            if s.view.access_ended_at.is_some() {
+                heads.remove(id);
+            } else if s.view.next_seq > 0 {
                 heads.insert(*id, (s.view.next_seq, s.view.head));
             }
         }
