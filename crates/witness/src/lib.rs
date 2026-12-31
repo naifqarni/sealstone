@@ -32,6 +32,14 @@ pub use store::{SqliteStore, Store, Stored};
 /// signatures plus 63 proof hashes fits easily).
 pub const MAX_BODY: usize = 256 * 1024;
 
+/// A request for the tree this witness already cosigned, within this many
+/// seconds of that cosignature, is answered with the stored timestamp and
+/// writes nothing. `add-checkpoint` is unauthenticated and the checkpoint is
+/// public, so otherwise anyone could replay it to make the witness write to
+/// disk (and take the store lock) as often as they like. Publishers refresh
+/// every `REFRESH_SECS` (60 s), far above this.
+pub const SAME_TREE_MIN_SECS: u64 = 10;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("configuration: {0}")]
@@ -338,6 +346,9 @@ impl<S: Store> Witness<S> {
                 return Reply::text(422, why);
             }
         };
+        let unchanged =
+            prev.as_ref().is_some_and(|p| p.size == cp.size && p.root == cp.root && ts >= p.timestamp && ts < p.timestamp.saturating_add(SAME_TREE_MIN_SECS));
+        let ts = if unchanged { prev.as_ref().map_or(ts, |p| p.timestamp) } else { ts };
         let mut ours = match cosign(&note.text, &self.name, &self.key, ts) {
             Ok(s) => vec![s],
             Err(_) => {
@@ -351,6 +362,10 @@ impl<S: Store> Witness<S> {
             if let Ok(s) = cosign_mldsa44(&note.text, &self.name, k, ts) {
                 ours.push(s);
             }
+        }
+        if unchanged {
+            drop(store);
+            return Reply { status: 200, content_type: "text/plain; charset=utf-8", body: ours.iter().map(|s| s.line()).collect::<String>().into_bytes() };
         }
         let mut kept = SignedNote { text: note.text.clone(), sigs: log_sigs };
         kept.sigs.extend(ours.iter().cloned());

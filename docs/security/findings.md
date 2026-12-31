@@ -61,6 +61,8 @@ Review 2: core at `b31d840` (space logs, content, accounts, API types, Verus bui
 | SEAL-47 | Low | core | fixed (PR 13 `ee13e46`) | One member's broken version history (a lying server) made the owner's whole sync fail |
 | SEAL-48 | High | core | fixed (PR 15 `f700467`: membership changes are open, a missing key leaves a gap and a problem) | A key-change entry whose wraps hold junk for everyone but its author ends every other member's access silently (Skip::NoKey sets access_ended_at). Any member can do it through a ReplaceMember of their own keys, so a viewer can take a space away from its owners. Test: /mnt/project-files/sealstone-review/seal-48-junk-wraps-test.diff |
 | SEAL-49 | Low | core | fixed (PR 15 `c0510b0`) | Junk in an AddMember wrap leaves the newcomer with no keys and no problem shown (the gap problem only fires when an epoch starts) |
+| SEAL-50 | Medium | core | fixed (PR 23: writes need a checkpoint witnessed in the last 90 s; residual: a write within 90 s after a removal) | (formal F2) A writer accepted any checkpoint younger than max_age (1 h), so the server could hide a confirmed removal from them; the new file was encrypted with the old epoch key and the removed member read it. Test: `seal50_stale_checkpoint_hides_a_removal_from_a_writer` |
+| SEAL-51 | Medium | design | fixed (PR 23: the trust policy refuses q at or below n/2) | (formal F1) A witness quorum q of n only stops a split view while fewer than 2q - n witnesses collude with the server, not fewer than q: 2 of 3 fell to a single colluding witness |
 | SEAL-15 | Medium | web | fixed (`ed0f2ba`) | `AddMember.log_index` is not checked by the core; the app must check the identity's inclusion (and, with SEAL-01, that it is the only one) |
 
 ---
