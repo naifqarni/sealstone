@@ -39,7 +39,7 @@ Review 2: core at `b31d840` (space logs, content, accounts, API types, Verus bui
 | SEAL-24 | Low | server | fixed (server `cf2054c`, decoy answers) | Unauthenticated `/recovery/start` reveals which usernames exist and can evict a user's pending password-change challenge |
 | SEAL-25 | Low | witness + core | closed (design: map root only in a leaf) | The witness cosigns any extension lines, so the SEAL-01 map root must go in a log leaf, never an extension line |
 | SEAL-26 | Low | witness | fixed (witness PR 2) | A stored timestamp from a clock that ran ahead is carried into every later cosignature |
-| SEAL-27 | Low | web | open | Server-supplied error text is shown verbatim inside the trusted UI |
+| SEAL-27 | Low | web | fixed (PR 33, `4aaeaa5`: unknown codes show our own words plus the filtered code) | Server-supplied error text is shown verbatim inside the trusted UI |
 | SEAL-28 | Low | web | open | A release build without `SEALSTONE_TRUST` silently bakes in the dev trust file (fails closed at run time, should fail the build) |
 | SEAL-29 | High | core + witness | fixed (core `1785ad7`; needs the auditing witness and `audit_quorum >= 1` in production builds) | Nothing checks that the map matches the log: no witness audits, and `check_own_identity` is never called, so a server can publish a lying map with a second identity |
 | SEAL-30 | Medium | server (+ core design) | fixed (server `340f801`, not merged yet) | `/log/leaf` and `/log/leaves` are public, so anyone can download every username and public key (undoes SEAL-24) |
