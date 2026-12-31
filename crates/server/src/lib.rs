@@ -59,6 +59,19 @@ pub async fn build_state(cfg: config::Config) -> anyhow::Result<state::AppState>
     if let Some((n,)) = newest {
         checkpoints::mark_served(&state, n as u64).await;
     }
+    // Replay the whole stored log against this build's rules now, before
+    // anything is served or sent to a witness: a log an older build wrote
+    // that this one's rules refuse must stop the start, with a clear reason,
+    // not show up later as a witness refusing the log for good.
+    {
+        let mut tx = state.db.begin().await?;
+        if let Err(e) = state.log.lock(&mut tx).await {
+            anyhow::bail!(
+                "the stored log doesn't pass this build's rules ({e:?}). Don't start this build on this data: start the previous build again and ask for a fix."
+            );
+        }
+        tx.rollback().await?;
+    }
     Ok(state)
 }
 
