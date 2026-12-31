@@ -600,3 +600,18 @@ fn older_format_entry_after_newer_ones_is_refused() {
     assert_eq!(ov.problems.len(), 1);
     assert_eq!(ov.access_ended_at, None);
 }
+
+/// REV-01: a "personal" space made by someone else can't take us in.
+#[test]
+fn nobody_can_be_added_to_a_personal_space() {
+    let (eve, bob) = (acct("eveline"), acct("bobby"));
+    let (e, _) = create_space(&eve, "A", true).unwrap();
+    let mut log = Log { id: e.header.space, raw: vec![e.encode()] };
+    let v = log.view(&eve);
+    let ring = v.keyring().unwrap();
+    log.push(v.writer(&eve, &ring).add_member(&bob.record, Role::Editor, 0).unwrap());
+    let ev = log.view(&eve);
+    assert_eq!(ev.members.len(), 1);
+    assert_eq!(ev.problems.len(), 1);
+    assert!(log.view(&bob).access_ended_at.is_some(), "bob never gets in");
+}

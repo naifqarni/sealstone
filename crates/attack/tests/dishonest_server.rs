@@ -405,6 +405,76 @@ fn seal52_unlogged_successor_does_not_brick_the_space() {
     });
 }
 
+/// SEAL-52 follow-up: the member posts the ReplaceMember first and logs the
+/// new version only after an owner's device has refused the entry. A device
+/// that syncs later sees the record logged and accepts it: the two disagree
+/// on members and epoch from then on.
+#[test]
+fn seal52_logging_the_record_later_does_not_split_members() {
+    run(async {
+        use sealstone_core::identity::{Account, AccountSecrets, Authority, sign_change, sign_version};
+        let (srv, cfg) = new_server();
+        let (sd, ad, bd) = (device(&srv), device(&srv), device(&srv));
+        let (mut sara, _) = signup(&sd, &cfg, "sara").await;
+        let (mut ali, _) = signup(&ad, &cfg, "ali").await;
+        let (mut bob, _) = signup(&bd, &cfg, "bob").await;
+        let fin = sara.create_space(&sd, "Finance").await.unwrap();
+        sara.share(&sd, &fin, "ali", Role::Editor).await.unwrap();
+        sara.share(&sd, &fin, "bob", Role::Editor).await.unwrap();
+        ali.sync_all(&ad).await.unwrap();
+        sara.sync_all(&sd).await.unwrap();
+        let v0 = ali.account.record.clone();
+        let fs = AccountSecrets::generate();
+        let mut id = v0.identity.clone();
+        id.version += 1;
+        id.prev = v0.hash();
+        id.sign_pk = fs.sign_pk();
+        id.kem_pk = fs.kem_pk();
+        let v1 = sign_version(id, &fs, |m| Authority::Account(sign_change(&ali.account.signing, m))).unwrap();
+        let acct = Account::from_secrets(v1.clone(), &fs).unwrap();
+        ali.sync_space(&ad, &fin).await.unwrap();
+        let v = ali.space(&fin).unwrap();
+        let ring = v.keyring().unwrap();
+        let old = v0.identity.sign_pk;
+        let after: Vec<_> = v.members.iter().map(|(p, _)| if p.sign_pk == old { v1.identity.clone() } else { p.clone() }).collect();
+        let refs: Vec<_> = after.iter().collect();
+        // The ReplaceMember goes in before version 1 is logged (the server
+        // takes an entry signed by keys it hasn't logged yet).
+        let (e, _) = v.writer(&acct, &ring).replace_member(&old, &[], &v1, 0, &refs).unwrap();
+        let req = sealstone_core::api::AppendEntry { entry: e.encode(), acl: None };
+        let logged = std::mem::replace(&mut srv.borrow_mut().users.get_mut("ali").unwrap().identity, v1.clone());
+        let _: Vec<u8> =
+            sealstone_core::client::Transport::post(&ad, &format!("/spaces/{}/entries", hex::encode(fin)), sealstone_core::fixed::encode(&req)).await.unwrap();
+        srv.borrow_mut().users.get_mut("ali").unwrap().identity = logged;
+        // Sara's device judges it now: unlogged, so refused.
+        let r = sara.sync_all(&sd).await;
+        eprintln!("sara first sync {:?} rejected {} epoch {}", r.as_ref().err(), sara.space(&fin).unwrap().rejected_count(), sara.space(&fin).unwrap().epoch);
+        // Sara keeps working on her view meanwhile.
+        let up = sara.upload(&sd, &fin, None, "while-refused.txt", "text/plain", 1, b"w").await;
+        eprintln!("sara upload while refusing: {:?}", up.as_ref().err());
+        // Now Ali logs version 1, exactly the record in the entry.
+        srv.borrow_mut().new_version("ali", v1.clone(), vec![]).unwrap();
+        // Bob syncs for the first time and Sara again.
+        let _ = bob.sync_all(&bd).await;
+        let _ = sara.sync_all(&sd).await;
+        // Sara (an owner) may have moved Ali to the logged version meanwhile:
+        // compare once both have seen everything.
+        let _ = bob.sync_all(&bd).await;
+        let (sv, bv) = (sara.space(&fin).unwrap(), bob.space(&fin).unwrap());
+        let keys = |v: &sealstone_core::space::SpaceView| v.members.iter().map(|(p, _)| p.sign_pk).collect::<Vec<_>>();
+        eprintln!("sara epoch {} bob epoch {}", sv.epoch, bv.epoch);
+        assert_eq!((sv.epoch, keys(sv)), (bv.epoch, keys(bv)), "two members' devices disagree on the space's members and key epoch");
+        if let Ok(f) = up {
+            assert!(
+                sv.nodes.contains_key(&f) && bv.nodes.contains_key(&f),
+                "a file saved while one device refused the entry is lost: sara {} bob {}",
+                sv.nodes.contains_key(&f),
+                bv.nodes.contains_key(&f)
+            );
+        }
+    });
+}
+
 /// SEAL-17: an entry the witnesses never confirm is not applied, and the
 /// writer is told the change may not have been saved.
 #[test]

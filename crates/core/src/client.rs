@@ -174,6 +174,9 @@ pub struct Session {
     map_cache_root: Option<Hash>,
 }
 
+/// At most this many passes refusing entries in one batch of a space.
+const MAX_REFUSALS_PER_BATCH: usize = 16;
+
 /// Writes need a checkpoint witnessed this recently (seconds). Witnesses
 /// cosign about every minute (tlog publish), so this leaves room for one
 /// late round and a little clock difference, and bounds how long a server
@@ -1226,6 +1229,28 @@ impl Session {
 
     /// Proves the given leaves are in the log at the current checkpoint.
     /// Leaves at or past the checkpoint size are left for later.
+    /// Whether log leaf `i` (under the current checkpoint) is exactly
+    /// `leaf`. A proof for the claimed leaf that fails is not taken as an
+    /// answer: the leaf actually there is fetched and proven, so a server
+    /// can't make a true claim look false (or the reverse).
+    async fn log_holds<T: Transport>(&mut self, t: &T, i: u64, leaf: &LogLeaf) -> Result<bool> {
+        let size = self.checkpoint.as_ref().map(|c| c.checkpoint.size).unwrap_or(0);
+        if i >= size {
+            return Ok(false);
+        }
+        let want = leaf.leaf_hash();
+        if self.proven.get(&i) == Some(&want) || self.prove(t, &[(i, want)]).await.is_ok() && self.proven.get(&i) == Some(&want) {
+            return Ok(true);
+        }
+        let raw: api::LeafBytes = fetch(t, &format!("/log/leaf?index={i}")).await?;
+        let got = merkle::leaf_hash(&raw.0);
+        self.prove(t, &[(i, got)]).await?;
+        if self.proven.get(&i) != Some(&got) {
+            return Err(Error::Proof("a log leaf could not be proven").into());
+        }
+        Ok(got == want)
+    }
+
     async fn prove<T: Transport>(&mut self, t: &T, leaves: &[(u64, Hash)]) -> Result<()> {
         let Some(cp) = &self.checkpoint else {
             return Ok(());
@@ -1657,47 +1682,90 @@ impl Session {
             checked_root: None,
             synced: None,
         });
-        let start = sync.view.next_seq as usize;
-        if !new_raw.is_empty() {
-            sync.view.apply_entries(&reader, &new_raw)?;
-            sync.log_indices.extend(new_idx);
-            // Possibly added back after a removal: the re-add's wrap holds
-            // every epoch's key, so replay the whole history with it, and
-            // use the replay only if an accepted entry really added us
-            // back (SEAL-46).
-            if sync.view.maybe_rejoined {
-                sync.view.maybe_rejoined = false;
-                let fresh = SpaceSync {
-                    view: sync.view.restart(),
-                    log_indices: Vec::new(),
-                    checked_members: BTreeMap::new(),
-                    stale: Vec::new(),
-                    checked_root: None,
-                    synced: None,
-                };
-                let old = core::mem::replace(sync, fresh);
-                Box::pin(self.fetch_space(t, id)).await?;
-                let s = self.spaces.get_mut(id).expect("exists");
-                if !s.view.settle() {
-                    *s = old;
-                }
-                return Ok(());
-            }
+        if new_raw.is_empty() {
+            return Ok(());
         }
-        let leaves: Vec<(u64, Hash)> = sync
-            .view
-            .entry_hashes
-            .iter()
-            .enumerate()
-            .skip(start.saturating_sub(0))
-            .map(|(seq, h)| {
-                (sync.log_indices[seq], LogLeaf::Entry { space: *id, seq: seq as u64, entry_hash: *h, epoch: sync.view.entry_epochs[seq] }.leaf_hash())
+        // Applied to a copy, which replaces the view only once every new
+        // entry is proven in the log (SEAL-17): a batch that breaks partway
+        // or doesn't prove leaves nothing behind, and the view and its log
+        // indices always move together (REV-07).
+        let start = sync.view.next_seq as usize;
+        let base = sync.view.clone();
+        let mut view = base.clone();
+        view.apply_entries(&reader, &new_raw)?;
+        // An entry that makes a record a member stands only if the log holds
+        // exactly that record at the index it names, logged before the entry
+        // itself. Facts of the log, so every device decides the same, at any
+        // time (SEAL-52, SEAL-53). Others are refused and the batch applied
+        // again without them.
+        for _ in 0..MAX_REFUSALS_PER_BATCH {
+            let claims: Vec<(u64, IdentityRecord, u64)> = view.claims_since(start as u64).cloned().collect();
+            // One batch for the usual case where every claim holds.
+            let batch: Vec<(u64, Hash)> = claims.iter().map(|(_, r, i)| (*i, LogLeaf::Identity(r.clone()).leaf_hash())).collect();
+            let _ = self.prove(t, &batch).await;
+            let mut refused = Vec::new();
+            for (seq, rec, idx) in claims {
+                let entry_idx = new_idx[(seq as usize) - start];
+                if idx >= entry_idx || !self.log_holds(t, idx, &LogLeaf::Identity(rec)).await? {
+                    refused.push(seq);
+                }
+            }
+            if refused.is_empty() {
+                break;
+            }
+            view = base.clone();
+            for seq in refused {
+                view.reject(seq, "this entry makes someone a member with a record that isn't in the log before it");
+            }
+            view.apply_entries(&reader, &new_raw)?;
+        }
+        let sync = self.spaces.get_mut(id).expect("exists");
+        // Possibly added back after a removal: the re-add's wrap holds
+        // every epoch's key, so replay the whole history with it, and use
+        // the replay only if an accepted entry really added us back
+        // (SEAL-46).
+        if view.maybe_rejoined {
+            view.maybe_rejoined = false;
+            let fresh = SpaceSync {
+                view: view.restart(),
+                log_indices: Vec::new(),
+                checked_members: BTreeMap::new(),
+                stale: Vec::new(),
+                checked_root: None,
+                synced: None,
+            };
+            let old = core::mem::replace(sync, fresh);
+            if let Err(e) = Box::pin(self.fetch_space(t, id)).await {
+                self.spaces.insert(*id, old);
+                return Err(e);
+            }
+            let s = self.spaces.get_mut(id).expect("exists");
+            if !s.view.settle() {
+                // Not really added back: keep the old view, now with this
+                // batch (the replay just proved every entry of it).
+                let mut old = old;
+                old.view = view;
+                old.log_indices.extend(new_idx);
+                *s = old;
+            }
+            return Ok(());
+        }
+        if view.next_seq as usize != start + new_idx.len() {
+            return Err(Error::Proof("the space's entries did not all apply").into());
+        }
+        let leaves: Vec<(u64, Hash)> = (start..view.entry_hashes.len())
+            .map(|seq| {
+                let leaf = LogLeaf::Entry { space: *id, seq: seq as u64, entry_hash: view.entry_hashes[seq], epoch: view.entry_epochs[seq] }.leaf_hash();
+                (new_idx[seq - start], leaf)
             })
             .collect();
         self.prove(t, &leaves).await?;
         if leaves.iter().any(|(i, h)| self.proven.get(i) != Some(h)) {
             return Err(Error::Proof("an entry is not in the witnessed log").into());
         }
+        let s = self.spaces.get_mut(id).expect("exists");
+        s.view = view;
+        s.log_indices.extend(new_idx);
         Ok(())
     }
 
@@ -1791,11 +1859,11 @@ impl Session {
             let stale = if rec.identity == m {
                 false
             } else if m.version >= rec.identity.version {
-                return self.reject_member_record(t, id, m).await;
+                return Err(ClientError::KeyChanged { username: m.username });
             } else {
                 let old = self.lookup_version(t, &m.username, m.version).await?;
                 if old.identity != m {
-                    return self.reject_member_record(t, id, m).await;
+                    return Err(ClientError::KeyChanged { username: m.username });
                 }
                 !same_keys
             };
@@ -1808,31 +1876,19 @@ impl Session {
         Ok(())
     }
 
-    /// A member is shown with a record the log doesn't hold for that
-    /// version (signed by the account, never logged). Every device can tell
-    /// from the log, so the entry that brought it in is refused and the
-    /// space replayed without it (F3): the person stays a member with the
-    /// keys they had before, and the author shows in the problems. Before,
-    /// the whole space stopped for everyone. The first entry, or too many
-    /// such entries, still stop it.
-    async fn reject_member_record<T: Transport>(&mut self, t: &T, id: &SpaceId, m: PublicIdentity) -> Result<()> {
-        const MAX_REJECTED: usize = 16;
-        let view = &self.spaces[id].view;
-        let seq = match view.record_seq(&m.sign_pk) {
-            Some(seq) if seq > 0 && view.rejected_count() < MAX_REJECTED => seq,
-            _ => return Err(ClientError::KeyChanged { username: m.username }),
-        };
-        let fresh = SpaceSync {
-            view: view.rebuilt_rejecting(seq, "this entry makes someone a member with keys that aren't the ones in the log"),
-            log_indices: Vec::new(),
-            checked_members: BTreeMap::new(),
-            stale: Vec::new(),
-            checked_root: None,
-            synced: None,
-        };
-        self.spaces.insert(*id, fresh);
-        Box::pin(self.fetch_space(t, id)).await?;
-        Box::pin(self.check_members(t, id)).await
+    /// True only for this account's own personal space: created as personal
+    /// by this account, and this account its only member (no one else can
+    /// be added to it). Anyone can mark a space they make as personal and
+    /// list us in the server's access list; this is what the screens must
+    /// use, never the flag alone (REV-01).
+    pub fn is_personal(&self, id: &SpaceId) -> bool {
+        self.space(id).is_some_and(|v| {
+            v.personal
+                && v.access_ended_at.is_none()
+                && v.members.len() == 1
+                && v.members[0].0.username == self.account.username
+                && self.reader().is_mine(&v.members[0].0.sign_pk)
+        })
     }
 
     pub fn space(&self, id: &SpaceId) -> Option<&SpaceView> {

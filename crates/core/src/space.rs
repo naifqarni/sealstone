@@ -567,7 +567,7 @@ impl ReaderKeys {
         ReaderKeys { keys: h.all().map(|s| (s.clone(), s.sign_pk())).collect() }
     }
 
-    fn is_mine(&self, pk: &[u8; 32]) -> bool {
+    pub fn is_mine(&self, pk: &[u8; 32]) -> bool {
         self.keys.iter().any(|(_, k)| k == pk)
     }
 }
@@ -606,10 +606,13 @@ pub struct SpaceView {
     candidates: BTreeMap<u64, Vec<KeyBytes>>,
     /// Each epoch's key commitment, from the accepted entry that started it.
     commits: BTreeMap<u64, Hash>,
-    /// Entries the device refuses after checking them against the log (an
-    /// entry that made a record a member when the log holds another record
-    /// for that version, F3), with the reason. Skipped like any bad entry.
+    /// Entries the device refuses after checking them against the log, with
+    /// the reason (SEAL-52): skipped like any bad entry.
     rejected: BTreeMap<u64, String>,
+    /// Accepted entries that made a record a member: (seq, record, the log
+    /// index the entry claims for it). The device checks each against the
+    /// log before keeping the view.
+    claims: Vec<(u64, IdentityRecord, u64)>,
     /// The entry that brought in each member's current record.
     record_seq: BTreeMap<[u8; 32], u64>,
     /// A version 2 entry was accepted: older-format entries are refused from
@@ -661,6 +664,7 @@ impl SpaceView {
             candidates: BTreeMap::new(),
             commits: BTreeMap::new(),
             rejected: BTreeMap::new(),
+            claims: Vec::new(),
             record_seq: BTreeMap::new(),
             saw_v2: false,
             policy: None,
@@ -682,20 +686,21 @@ impl SpaceView {
         v
     }
 
-    /// A fresh view of the same space that also refuses entry `seq`, to be
-    /// replayed from the start. Keys received so far are kept (each still
-    /// has to match a commitment).
-    pub fn rebuilt_rejecting(&self, seq: u64, reason: &str) -> SpaceView {
-        let mut v = SpaceView::new(self.id);
-        v.candidates = self.candidates.clone();
-        v.rejected = self.rejected.clone();
-        v.rejected.insert(seq, reason.to_string());
-        v
+    /// Refuse entry `seq` when it is applied (to a view that hasn't reached
+    /// it yet).
+    pub fn reject(&mut self, seq: u64, reason: &str) {
+        self.rejected.insert(seq, reason.to_string());
     }
 
     /// Entries refused after checking them against the log.
     pub fn rejected_count(&self) -> usize {
         self.rejected.len()
+    }
+
+    /// Records made members by accepted entries from `seq` on, with the
+    /// log index each entry names for its record.
+    pub fn claims_since(&self, seq: u64) -> impl Iterator<Item = &(u64, IdentityRecord, u64)> {
+        self.claims.iter().filter(move |c| c.0 >= seq)
     }
 
     /// The entry that brought in the record a member is shown with.
@@ -1116,6 +1121,10 @@ impl SpaceView {
                 Ok(policy::Action::Create)
             }
             Op::AddMember { member, role, .. } => {
+                // A personal space is only ever its owner's (REV-01).
+                if self.personal {
+                    return Err(bad("a personal space can't be shared"));
+                }
                 member.verify().map_err(|_| bad("member identity does not verify"))?;
                 if h.epoch != cur || h.wraps.len() != 1 {
                     return Err(bad("adding a member must wrap the current keys to them alone"));
@@ -1296,6 +1305,7 @@ impl SpaceView {
                 }
                 self.log_indices.insert(member.identity.sign_pk, log_index);
                 self.record_seq.insert(member.identity.sign_pk, seq);
+                self.claims.push((seq, member.clone(), log_index));
                 self.identities.insert(member.identity.sign_pk, member.clone());
                 self.members.push((member.identity, role));
             }
@@ -1331,6 +1341,7 @@ impl SpaceView {
                 }
                 self.log_indices.insert(new.identity.sign_pk, log_index);
                 self.record_seq.insert(new.identity.sign_pk, seq);
+                self.claims.push((seq, new.clone(), log_index));
                 self.identities.insert(new.identity.sign_pk, new);
             }
             Op::Rekey { .. } => {}

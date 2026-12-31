@@ -214,7 +214,7 @@ fn space_summary(s: &Session, v: &SpaceView) -> p::Space {
     p::Space {
         id: hex::encode(v.id),
         name: v.name.clone(),
-        personal: v.personal,
+        personal: s.is_personal(&v.id),
         your_role: v.role_of(&me).map(role).unwrap_or(p::Role::Viewer),
         member_count: v.members.len(),
     }
@@ -764,7 +764,7 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
                         break;
                     }
                 }
-                out.push(p::Crumb { id: None, name: if v.personal { "My files".into() } else { v.name.clone() } });
+                out.push(p::Crumb { id: None, name: if s.is_personal(&v.id) { "My files".into() } else { v.name.clone() } });
                 out.reverse();
                 Ok(Reply::Path(out))
             })
