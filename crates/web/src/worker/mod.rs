@@ -465,6 +465,10 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
             let Some(device) = load_device(&user).await else { return Ok(Reply::Account(None)) };
             match Session::resume_sealed(t, config()?, &device, sealed).await {
                 Ok(s) => Ok(Reply::Account(Some(opened(s, false).await?))),
+                // Only a record that can't open, or a session that ended, is
+                // dropped: a bad connection keeps it for the next try.
+                Err(core::ClientError::Network(_)) => Err(p::ClientError::Offline),
+                Err(core::ClientError::Server { status, .. }) if status >= 500 => Err(p::ClientError::Offline),
                 Err(_) => {
                     let _ = store::delete("reload").await;
                     Ok(Reply::Account(None))
