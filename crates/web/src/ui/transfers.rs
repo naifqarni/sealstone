@@ -515,12 +515,8 @@ mod tests {
 
     #[test]
     fn overall_counts_bytes_not_files_and_skips_cancelled() {
-        let rows = vec![
-            row(100, 1.0, State::Done, 0.0),
-            row(300, 0.5, State::Running, 50.0),
-            row(1000, 0.0, State::Cancelled, 0.0),
-            row(0, 0.0, State::Waiting, 0.0),
-        ];
+        let rows =
+            vec![row(100, 1.0, State::Done, 0.0), row(300, 0.5, State::Running, 50.0), row(1000, 0.0, State::Cancelled, 0.0), row(0, 0.0, State::Waiting, 0.0)];
         let (p, left) = overall(&rows);
         // 100 + 150 of 100 + 300 + 1 (an empty file still counts a little).
         assert!((p - 250.0 / 401.0).abs() < 1e-9);

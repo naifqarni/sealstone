@@ -172,9 +172,14 @@ fn pump() {
             }
             Some(Job::Turn(tx)) => match tx.send(Turn(())) {
                 Ok(()) => return,
-                // Its transfer is gone: the turn passes straight on (the
-                // returned Turn was dropped, which released the queue).
-                Err(_) => continue,
+                // Its transfer is gone: the turn passes straight on. The
+                // Turn that came back must not run its Drop (a deferred
+                // release would free the queue for whichever job is next).
+                Err(t) => {
+                    std::mem::forget(t);
+                    QUEUE.with(|q| q.borrow_mut().busy = false);
+                    continue;
+                }
             },
         }
     }
@@ -200,17 +205,25 @@ async fn turn() -> Turn {
     let (tx, rx) = futures_channel::oneshot::channel();
     QUEUE.with(|q| q.borrow_mut().waiting.push_back(Job::Turn(tx)));
     pump();
-    // The sender only goes away inside pump after a send, so this resolves.
-    // (unwrap_or_else: a Turn made eagerly would be dropped, releasing the
-    // queue while this one still holds it.)
+    // The sender is only ever consumed by a send in pump, so this resolves.
+    // (Never make a spare Turn here: dropping it would free the queue
+    // while another job holds it.)
     match rx.await {
         Ok(t) => t,
-        Err(_) => Turn(()),
+        Err(_) => unreachable!("turn sender dropped without a send"),
     }
 }
 
+/// Tickets the page hands out are below this; the worker numbers transfers
+/// the page gave no ticket (previews) from here, so logout reaches them too.
+const OWN_TICKETS: u32 = 0x8000_0000;
+
+thread_local! {
+    static OWN_NEXT: std::cell::Cell<u32> = const { std::cell::Cell::new(OWN_TICKETS) };
+}
+
 fn cancel(ticket: u32) {
-    if ticket == 0 {
+    if ticket == 0 || ticket >= OWN_TICKETS {
         return;
     }
     TRANSFERS.with(|t| match t.borrow_mut().entry(ticket) {
@@ -227,9 +240,12 @@ fn cancel(ticket: u32) {
 
 fn cancel_all() {
     TRANSFERS.with(|t| {
-        for c in t.borrow().values().flatten() {
+        let mut t = t.borrow_mut();
+        for c in t.values().flatten() {
             c.abort();
         }
+        // Early cancels for tickets that never started (or had finished).
+        t.retain(|_, c| c.is_some());
     });
 }
 
@@ -242,11 +258,17 @@ struct Ticket {
 impl Ticket {
     fn new(ticket: u32) -> Result<Self, p::ClientError> {
         let ctl = web_sys::AbortController::new().map_err(|_| p::ClientError::Other("abort".into()))?;
+        let ticket = if ticket == 0 || ticket >= OWN_TICKETS {
+            OWN_NEXT.with(|n| {
+                let v = n.get();
+                n.set(v.wrapping_add(1).max(OWN_TICKETS));
+                v
+            })
+        } else {
+            ticket
+        };
         let early = TRANSFERS.with(|t| {
             let mut t = t.borrow_mut();
-            if ticket == 0 {
-                return false;
-            }
             let early = matches!(t.get(&ticket), Some(None));
             t.insert(ticket, Some(ctl.clone()));
             early
@@ -270,9 +292,7 @@ impl Ticket {
 
 impl Drop for Ticket {
     fn drop(&mut self) {
-        if self.ticket != 0 {
-            TRANSFERS.with(|t| t.borrow_mut().remove(&self.ticket));
-        }
+        TRANSFERS.with(|t| t.borrow_mut().remove(&self.ticket));
     }
 }
 
