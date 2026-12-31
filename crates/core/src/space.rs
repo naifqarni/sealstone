@@ -607,8 +607,10 @@ pub struct SpaceView {
     pub id: SpaceId,
     pub name: String,
     pub personal: bool,
-    /// Username of the account that made the space.
-    pub creator: Option<String>,
+    /// The signing key that made the space (its Create entry's author).
+    /// Use this, not the username in the Create op, to tell whose a space
+    /// is: the creator writes that username themselves.
+    pub creator: Option<[u8; 32]>,
     pub members: Vec<(PublicIdentity, Role)>,
     pub epoch: u64,
     pub next_seq: u64,
@@ -994,7 +996,7 @@ impl SpaceView {
         .map_err(|r| Skip::Bad(format!("not allowed: {r:?}")))?;
         // Content checks happen before anything is committed.
         if let Op::Content(c) = &op {
-            self.check_content(c, h)?;
+            self.check_content_mut(c, h)?;
         }
         if let Op::Rename { name } | Op::Create { name, .. } = &op {
             check_name(name).map_err(|e| Skip::Bad(e.to_string()))?;
@@ -1097,7 +1099,7 @@ impl SpaceView {
         }
         .map_err(|r| Skip::Bad(format!("not allowed: {r:?}")))?;
         if let Op::Content(c) = &op {
-            self.check_content(c, h)?;
+            self.check_content_mut(c, h)?;
         }
         if let Op::Rename { name } | Op::Create { name, .. } = &op {
             check_name(name).map_err(|e| Skip::Bad(e.to_string()))?;
@@ -1332,26 +1334,68 @@ impl SpaceView {
                     return bad("bad link name or place");
                 }
             }
-            ContentOp::Batch(ops) => {
-                if ops.is_empty() || ops.len() > MAX_BATCH {
-                    return bad("a batch holds 1 to 4096 changes");
-                }
-                // Checked in order on a scratch copy of the tree, so each
-                // change sees the ones before it.
-                let mut scratch = SpaceView::new(self.id);
-                scratch.personal = self.personal;
-                scratch.nodes = self.nodes.clone();
-                for op in ops {
-                    if matches!(op, ContentOp::Batch(_)) {
-                        return bad("batches don't nest");
-                    }
-                    scratch.check_content(op, h)?;
-                    scratch.commit_content(op.clone(), h.seq, h.author);
-                }
-            }
+            // Checked with the tree changing as it goes: check_content_mut.
+            ContentOp::Batch(_) => return bad("batch checked elsewhere"),
         }
         let _ = h;
         Ok(())
+    }
+
+    /// Like check_content, and a batch is checked change by change on the
+    /// tree itself, each seeing the ones before, then put back as it was:
+    /// only the nodes it touches are saved (not a copy of the whole tree).
+    fn check_content_mut(&mut self, c: &ContentOp, h: &EntryHeader) -> Result<(), Skip> {
+        let ContentOp::Batch(ops) = c else { return self.check_content(c, h) };
+        if ops.is_empty() || ops.len() > MAX_BATCH {
+            return Err(Skip::Bad("a batch holds 1 to 4096 changes".into()));
+        }
+        let mut undo: Vec<(NodeId, Option<Node>)> = Vec::new();
+        let mut result = Ok(());
+        for op in ops {
+            if matches!(op, ContentOp::Batch(_)) {
+                result = Err(Skip::Bad("batches don't nest".into()));
+                break;
+            }
+            if let Err(e) = self.check_content(op, h) {
+                result = Err(e);
+                break;
+            }
+            let touched: Vec<NodeId> = match op {
+                ContentOp::Purge { id } => {
+                    let mut doomed = vec![*id];
+                    let mut i = 0;
+                    while i < doomed.len() {
+                        let d = doomed[i];
+                        doomed.extend(self.nodes.values().filter(|n| n.parent == Some(d)).map(|n| n.id));
+                        i += 1;
+                    }
+                    doomed
+                }
+                ContentOp::NewFolder { id, .. }
+                | ContentOp::PutFile { id, .. }
+                | ContentOp::Rename { id, .. }
+                | ContentOp::Move { id, .. }
+                | ContentOp::Trash { id }
+                | ContentOp::Restore { id }
+                | ContentOp::Link { id, .. } => vec![*id],
+                ContentOp::Batch(_) => vec![],
+            };
+            for t in touched {
+                undo.push((t, self.nodes.get(&t).cloned()));
+            }
+            self.commit_content(op.clone(), h.seq, h.author);
+        }
+        for (id, old) in undo.into_iter().rev() {
+            match old {
+                Some(n) => {
+                    self.nodes.insert(id, n);
+                }
+                None => {
+                    self.nodes.remove(&id);
+                }
+            }
+        }
+        result
     }
 
     fn commit(&mut self, account: &ReaderKeys, h: &EntryHeader, op: Op) {
@@ -1360,7 +1404,7 @@ impl SpaceView {
             Op::Create { name, owner, personal } => {
                 self.name = name;
                 self.personal = personal;
-                self.creator = Some(owner.identity.username.clone());
+                self.creator = Some(h.author);
                 self.identities.insert(owner.identity.sign_pk, owner.clone());
                 self.record_seq.insert(owner.identity.sign_pk, seq);
                 self.members = vec![(owner.identity, Role::Owner)];

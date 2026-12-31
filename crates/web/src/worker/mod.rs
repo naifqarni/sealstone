@@ -424,7 +424,9 @@ fn shared_info(s: &Session, v: &SpaceView) -> p::Shared {
     let me = s.account.signing.public();
     p::Shared {
         people: v.members.iter().filter(|(m, _)| m.sign_pk != me).count(),
-        by: v.creator.clone().unwrap_or_default(),
+        // Who shared it: an owner from the checked member list (never the
+        // name the creator wrote into the space themselves).
+        by: v.members.iter().find(|(_, r)| *r == Role::Owner).map(|(m, _)| m.username.clone()).unwrap_or_default(),
         role: v.role_of(&me).map(role).unwrap_or(p::Role::Viewer),
         broken: false,
     }
@@ -462,16 +464,16 @@ fn broken_item(id: String, space: String, name: String) -> p::Item {
 /// How a link shows: the item in its space, with who has it. None if that
 /// item is in the trash or gone.
 fn link_item(s: &Session, link: &sealstone_core::space::Node, sid: &[u8; 32], node: &[u8; 16]) -> Option<p::Item> {
-    match s.space(sid) {
-        Some(v) if !is_broken(sid) && v.access_ended_at.is_none() => {
-            let n = v.nodes.get(node)?;
-            if v.is_hidden(node) {
-                return None;
-            }
-            Some(p::Item { shared: Some(shared_info(s, v)), ..item(s, v, n) })
+    if let Some(v) = s.space(sid).filter(|v| !is_broken(sid) && v.access_ended_at.is_none() && made_by_me(s, v)) {
+        match v.nodes.get(node) {
+            Some(_) if v.is_hidden(node) => return None,
+            Some(n) => return Some(p::Item { shared: Some(shared_info(s, v)), ..item(s, v, n) }),
+            None => {}
         }
-        _ => Some(broken_item(hex::encode(node), hex::encode(sid), link.name.clone())),
     }
+    // Its space failed its checks, isn't ours, or the item is gone: marked,
+    // and standing for the link itself, so it can be deleted.
+    Some(broken_item(hex::encode(link.id), hex::encode(s.personal_space), link.name.clone()))
 }
 
 /// A space shown as one item: its single top item (what sharing an item
@@ -496,8 +498,10 @@ fn space_item(s: &Session, v: &SpaceView) -> Option<p::Item> {
     }
 }
 
+/// Made by this account: its Create entry was signed with one of our keys
+/// (a username can be written by anyone; a signature can't).
 fn made_by_me(s: &Session, v: &SpaceView) -> bool {
-    v.creator.as_deref() == Some(s.account.username.as_str())
+    v.creator.is_some_and(|k| s.is_my_key(&k))
 }
 
 /// Items of My files' top that have no link: your own spaces, made before
@@ -1305,7 +1309,7 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
                 if s.is_personal(&sid) {
                     // Shared items inside go to the trash with it, for everyone.
                     for (_, sp, top) in links_under(s, &nid) {
-                        if s.space(&sp).is_some_and(|v| v.nodes.get(&top).is_some_and(|n| !n.trashed)) {
+                        if s.space(&sp).is_some_and(|v| made_by_me(s, v) && v.nodes.get(&top).is_some_and(|n| !n.trashed)) {
                             let _ = s.trash(t, &sp, top).await;
                         }
                     }
@@ -1334,7 +1338,7 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
                         if lv.is_some_and(|lv| lv.is_hidden(&l.id) && !lv.nodes.get(&l.id).is_some_and(|x| x.trashed)) {
                             continue; // in a trashed folder: that folder is what shows
                         }
-                        if let Some(sv) = s.space(&sp) {
+                        if let Some(sv) = s.space(&sp).filter(|sv| made_by_me(s, sv)) {
                             if let Some(n) = sv.nodes.get(&top).filter(|n| n.trashed) {
                                 items.push(p::Item { shared: Some(shared_info(s, sv)), ..item(s, sv, n) });
                             }
@@ -1360,8 +1364,11 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
                 }
                 s.restore(t, &sid, nid).await.map_err(map_err)?;
                 if s.is_personal(&sid) {
+                    let me_pk = s.account.signing.public();
                     for (_, sp, top) in links_under(s, &nid) {
-                        if s.space(&sp).is_some_and(|v| v.nodes.get(&top).is_some_and(|n| n.trashed)) {
+                        // Only what this account put in the trash (the cascade did), not
+                        // what someone else deleted on purpose.
+                        if s.space(&sp).is_some_and(|v| v.nodes.get(&top).is_some_and(|n| n.trashed && n.changed_by == me_pk)) {
                             let _ = s.restore(t, &sp, top).await;
                         }
                     }
@@ -1378,6 +1385,9 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
                 s.purge(t, &sid, nid).await.map_err(map_err)?;
                 // Deleting a folder for good deletes the shared items in it too.
                 for (_, sp, top) in inside {
+                    if !s.space(&sp).is_some_and(|v| made_by_me(s, v)) {
+                        continue;
+                    }
                     let Some(n) = s.space(&sp).and_then(|v| v.nodes.get(&top)).cloned() else { continue };
                     if !n.trashed && s.trash(t, &sp, top).await.is_err() {
                         continue;

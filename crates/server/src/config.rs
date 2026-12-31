@@ -124,6 +124,8 @@ pub mod limits {
     pub const MAX_ENTRY_BODY: usize = sealstone_core::space::MAX_ENTRY_BYTES + 4096;
     pub const MAX_BUNDLE: usize = 16 * 1024;
     pub const MAX_SMALL_BODY: usize = 64 * 1024;
+    /// A chunk-copy request: at most 256 ids of 33 bytes, plus framing.
+    pub const MAX_COPY_BODY: usize = 16 * 1024;
     pub const MAX_ENTRIES_PAGE: i64 = 1000;
     /// Bytes of entries in one page (at least one entry is always sent).
     pub const MAX_ENTRIES_PAGE_BYTES: i64 = 16 << 20;

@@ -2115,6 +2115,11 @@ impl Session {
     /// be added to it). Anyone can mark a space they make as personal and
     /// list us in the server's access list; this is what the screens must
     /// use, never the flag alone (REV-01).
+    /// Whether a signing key is one of this account's, current or earlier.
+    pub fn is_my_key(&self, pk: &[u8; 32]) -> bool {
+        self.reader().is_mine(pk)
+    }
+
     pub fn is_personal(&self, id: &SpaceId) -> bool {
         self.space(id).is_some_and(|v| {
             v.personal

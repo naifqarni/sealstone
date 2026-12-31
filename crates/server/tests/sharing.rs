@@ -68,7 +68,7 @@ async fn share_a_folder_in_place() {
 
     // The new space holds the folder, with both versions, and no trashed file.
     let s = sara.space(&sid).unwrap();
-    assert_eq!(s.creator.as_deref(), Some("sara"));
+    assert_eq!(s.creator, Some(sara.account.sign_pk()));
     let roots: Vec<_> = s.children(None).collect();
     assert_eq!(roots.len(), 1);
     assert_eq!(roots[0].id, top);
@@ -130,7 +130,7 @@ async fn share_a_single_file() {
 async fn blob_copy_contract() {
     let srv = TestServer::start().await;
     let (sd, mut sara) = user(&srv, "sara").await;
-    let (ad, mut ali) = user(&srv, "ali").await;
+    let (ad, ali) = user(&srv, "ali").await;
     let (md, _m) = user(&srv, "mallory").await;
     srv.wait_witnessed().await;
     let src = sara.create_space(&sd, "Source").await.unwrap();

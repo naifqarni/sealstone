@@ -124,7 +124,12 @@ pub async fn copy(
     // Not a member of the source: the same answer as for a space that doesn't exist.
     acl::role(&state.db, &req.from, s.account_id).await?;
     let mut copied = 0u64;
-    for api::Blob32(blob) in req.blobs {
+    for (i, api::Blob32(blob)) in req.blobs.into_iter().enumerate() {
+        // Each chunk costs a write, as its own upload would (the request's
+        // own token was the first).
+        if i > 0 {
+            limits::check(&state.limits.writes_per_account, &s.account_id)?;
+        }
         let src: Option<(i64,)> =
             sqlx::query_as("SELECT size FROM blobs WHERE space_id = $1 AND blob_id = $2").bind(&req.from[..]).bind(&blob[..]).fetch_optional(&state.db).await?;
         let Some((size,)) = src else { return Err(ApiError::NotFound) };

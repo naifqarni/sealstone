@@ -70,7 +70,7 @@ pub fn router(state: AppState) -> Router {
         .route_layer(small)
         // Larger bodies, set per route.
         .route("/spaces/{space}/entries", get(spaces::entries).post(spaces::append).layer(DefaultBodyLimit::max(limits::MAX_ENTRY_BODY)))
-        .route("/spaces/{space}/blobs/copy", post(blobs::copy))
+        .route("/spaces/{space}/blobs/copy", post(blobs::copy).layer(DefaultBodyLimit::max(limits::MAX_COPY_BODY)))
         .route("/spaces/{space}/blobs/{blob}", put(blobs::put).get(blobs::get).delete(blobs::delete).layer(DefaultBodyLimit::max(limits::MAX_BLOB)))
         .route("/log/checkpoint", get(log::checkpoint))
         .layer(middleware::from_fn_with_state(state.clone(), session::csrf_layer))
