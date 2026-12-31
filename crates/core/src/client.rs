@@ -1776,7 +1776,10 @@ impl Session {
                     let idx = self.spaces[id].view.log_indices.get(&m.sign_pk).copied();
                     if let (Some(r), Some(i)) = (shown, idx) {
                         let leaf = LogLeaf::Identity(r.clone()).leaf_hash();
-                        self.prove(t, &[(i, leaf)]).await?;
+                        // A proof that doesn't fit means the log holds
+                        // something else there: then nothing is pinned, and
+                        // the record is judged against the log below (F3).
+                        let _ = self.prove(t, &[(i, leaf)]).await;
                         if self.proven.get(&i) == Some(&leaf) {
                             self.contacts.insert(m.username.clone(), r);
                         }
@@ -1788,11 +1791,11 @@ impl Session {
             let stale = if rec.identity == m {
                 false
             } else if m.version >= rec.identity.version {
-                return Err(ClientError::KeyChanged { username: m.username });
+                return self.reject_member_record(t, id, m).await;
             } else {
                 let old = self.lookup_version(t, &m.username, m.version).await?;
                 if old.identity != m {
-                    return Err(ClientError::KeyChanged { username: m.username });
+                    return self.reject_member_record(t, id, m).await;
                 }
                 !same_keys
             };
@@ -1803,6 +1806,33 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    /// A member is shown with a record the log doesn't hold for that
+    /// version (signed by the account, never logged). Every device can tell
+    /// from the log, so the entry that brought it in is refused and the
+    /// space replayed without it (F3): the person stays a member with the
+    /// keys they had before, and the author shows in the problems. Before,
+    /// the whole space stopped for everyone. The first entry, or too many
+    /// such entries, still stop it.
+    async fn reject_member_record<T: Transport>(&mut self, t: &T, id: &SpaceId, m: PublicIdentity) -> Result<()> {
+        const MAX_REJECTED: usize = 16;
+        let view = &self.spaces[id].view;
+        let seq = match view.record_seq(&m.sign_pk) {
+            Some(seq) if seq > 0 && view.rejected_count() < MAX_REJECTED => seq,
+            _ => return Err(ClientError::KeyChanged { username: m.username }),
+        };
+        let fresh = SpaceSync {
+            view: view.rebuilt_rejecting(seq, "this entry makes someone a member with keys that aren't the ones in the log"),
+            log_indices: Vec::new(),
+            checked_members: BTreeMap::new(),
+            stale: Vec::new(),
+            checked_root: None,
+            synced: None,
+        };
+        self.spaces.insert(*id, fresh);
+        Box::pin(self.fetch_space(t, id)).await?;
+        Box::pin(self.check_members(t, id)).await
     }
 
     pub fn space(&self, id: &SpaceId) -> Option<&SpaceView> {

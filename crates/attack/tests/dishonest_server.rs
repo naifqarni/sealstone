@@ -353,6 +353,58 @@ fn seal50_stale_checkpoint_hides_a_removal_from_a_writer() {
     });
 }
 
+/// SEAL-52 (formal F3): any editor, against an honest server, logs a normal
+/// key change and then a ReplaceMember to a second, unlogged record with
+/// the same version and keys. Every member's member check then fails on
+/// each sync, so nobody can write and the owner can't remove them.
+#[test]
+fn seal52_unlogged_successor_does_not_brick_the_space() {
+    run(async {
+        use sealstone_core::identity::{Account, AccountSecrets, Authority, sign_change, sign_version};
+        let (srv, cfg) = new_server();
+        let (sd, ad) = (device(&srv), device(&srv));
+        let (mut sara, _) = signup(&sd, &cfg, "sara").await;
+        let (mut ali, _) = signup(&ad, &cfg, "ali").await;
+        let fin = sara.create_space(&sd, "Finance").await.unwrap();
+        sara.share(&sd, &fin, "ali", Role::Editor).await.unwrap();
+        ali.sync_all(&ad).await.unwrap();
+        sara.sync_all(&sd).await.unwrap();
+        // Ali (an ordinary editor running his own client) logs a normal
+        // key change, as /identity/rotate would accept it.
+        let v0 = ali.account.record.clone();
+        let fs = AccountSecrets::generate();
+        let mut id = v0.identity.clone();
+        id.version += 1;
+        id.prev = v0.hash();
+        id.sign_pk = fs.sign_pk();
+        id.kem_pk = fs.kem_pk();
+        let v1 = sign_version(id.clone(), &fs, |m| Authority::Account(sign_change(&ali.account.signing, m))).unwrap();
+        srv.borrow_mut().new_version("ali", v1.clone(), vec![]).unwrap();
+        // A second, unlogged version 1 with the same keys.
+        id.created_at += 1;
+        let fork = sign_version(id, &fs, |m| Authority::Account(sign_change(&ali.account.signing, m))).unwrap();
+        assert_ne!(fork, v1);
+        let fork_acct = Account::from_secrets(fork.clone(), &fs).unwrap();
+        let v = ali.space(&fin).unwrap();
+        let ring = v.keyring().unwrap();
+        let old = v0.identity.sign_pk;
+        let after: Vec<_> = v.members.iter().map(|(p, _)| if p.sign_pk == old { fork.identity.clone() } else { p.clone() }).collect();
+        let refs: Vec<_> = after.iter().collect();
+        let (e, _) = v.writer(&fork_acct, &ring).replace_member(&old, &[], &fork, 0, &refs).unwrap();
+        let req = sealstone_core::api::AppendEntry { entry: e.encode(), acl: None };
+        let _: Vec<u8> =
+            sealstone_core::client::Transport::post(&ad, &format!("/spaces/{}/entries", hex::encode(fin)), sealstone_core::fixed::encode(&req)).await.unwrap();
+        // The honest server took it (author = Ali's current key).
+        let r = sara.sync_all(&sd).await;
+        eprintln!("sara sync: {:?}", r.as_ref().err());
+        let r2 = sara.upload(&sd, &fin, None, "x.txt", "text/plain", 1, b"x").await;
+        eprintln!("sara upload: {:?}", r2.as_ref().err());
+        let r3 = sara.remove_member(&sd, &fin, "ali").await;
+        eprintln!("sara remove ali: {:?}", r3.as_ref().err());
+        assert!(r.is_ok() && r2.is_ok() && r3.is_ok(), "one editor made the space unusable for its owner");
+    });
+}
+
 /// SEAL-17: an entry the witnesses never confirm is not applied, and the
 /// writer is told the change may not have been saved.
 #[test]

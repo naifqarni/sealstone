@@ -606,6 +606,12 @@ pub struct SpaceView {
     candidates: BTreeMap<u64, Vec<KeyBytes>>,
     /// Each epoch's key commitment, from the accepted entry that started it.
     commits: BTreeMap<u64, Hash>,
+    /// Entries the device refuses after checking them against the log (an
+    /// entry that made a record a member when the log holds another record
+    /// for that version, F3), with the reason. Skipped like any bad entry.
+    rejected: BTreeMap<u64, String>,
+    /// The entry that brought in each member's current record.
+    record_seq: BTreeMap<[u8; 32], u64>,
     /// A version 2 entry was accepted: older-format entries are refused from
     /// then on (their rules end access when a key is missing).
     saw_v2: bool,
@@ -654,6 +660,8 @@ impl SpaceView {
             verified: BTreeMap::new(),
             candidates: BTreeMap::new(),
             commits: BTreeMap::new(),
+            rejected: BTreeMap::new(),
+            record_seq: BTreeMap::new(),
             saw_v2: false,
             policy: None,
             ids: Interner::default(),
@@ -669,8 +677,30 @@ impl SpaceView {
     pub fn restart(&self) -> SpaceView {
         let mut v = SpaceView::new(self.id);
         v.candidates = self.candidates.clone();
+        v.rejected = self.rejected.clone();
         v.keep_reading = true;
         v
+    }
+
+    /// A fresh view of the same space that also refuses entry `seq`, to be
+    /// replayed from the start. Keys received so far are kept (each still
+    /// has to match a commitment).
+    pub fn rebuilt_rejecting(&self, seq: u64, reason: &str) -> SpaceView {
+        let mut v = SpaceView::new(self.id);
+        v.candidates = self.candidates.clone();
+        v.rejected = self.rejected.clone();
+        v.rejected.insert(seq, reason.to_string());
+        v
+    }
+
+    /// Entries refused after checking them against the log.
+    pub fn rejected_count(&self) -> usize {
+        self.rejected.len()
+    }
+
+    /// The entry that brought in the record a member is shown with.
+    pub fn record_seq(&self, sign_pk: &[u8; 32]) -> Option<u64> {
+        self.record_seq.get(sign_pk).copied()
     }
 
     /// Ends a replay from [`SpaceView::restart`]. True if an accepted entry
@@ -846,7 +876,9 @@ impl SpaceView {
             }
             return Ok(());
         }
-        let checked = if h.version == 1 {
+        let checked = if let Some(reason) = self.rejected.get(&seq) {
+            Err(Skip::Bad(reason.clone()))
+        } else if h.version == 1 {
             if self.saw_v2 { Err(Skip::Bad("an older-format entry after newer ones".into())) } else { self.check_and_apply(account, &e) }
         } else {
             self.check_and_apply_v2(account, &e)
@@ -1254,6 +1286,7 @@ impl SpaceView {
                 self.name = name;
                 self.personal = personal;
                 self.identities.insert(owner.identity.sign_pk, owner.clone());
+                self.record_seq.insert(owner.identity.sign_pk, seq);
                 self.members = vec![(owner.identity, Role::Owner)];
             }
             Op::AddMember { member, role, log_index } => {
@@ -1262,6 +1295,7 @@ impl SpaceView {
                     self.readded = true;
                 }
                 self.log_indices.insert(member.identity.sign_pk, log_index);
+                self.record_seq.insert(member.identity.sign_pk, seq);
                 self.identities.insert(member.identity.sign_pk, member.clone());
                 self.members.push((member.identity, role));
             }
@@ -1296,6 +1330,7 @@ impl SpaceView {
                     }
                 }
                 self.log_indices.insert(new.identity.sign_pk, log_index);
+                self.record_seq.insert(new.identity.sign_pk, seq);
                 self.identities.insert(new.identity.sign_pk, new);
             }
             Op::Rekey { .. } => {}
