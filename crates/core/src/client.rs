@@ -621,8 +621,9 @@ impl Session {
                 id.devices.clear();
             }
             id.devices.retain(|d| d.device_id != device.device_id);
+            // Room for this browser first: it must never be the one dropped (REV-16).
+            id.devices.truncate(crate::identity::MAX_DEVICES - 1);
             id.devices.push(device.public());
-            id.devices.truncate(crate::identity::MAX_DEVICES);
         });
         let rkey = code.signing_key(username)?;
         let record = crate::identity::sign_version(id, &keys.current, |m| Authority::Recovery(crate::identity::sign_change(&rkey, m)))?;
