@@ -191,6 +191,37 @@ async function unthrottle(cdp) {
   ok(true, 'Cancel all stops the running upload');
   await unthrottle(cdp);
 
+  // 8. A folder, and several ticked items, download as one zip whose files
+  // have the same bytes (checked with Python's zipfile).
+  const tree = path.join(dir, 'Reports');
+  fs.mkdirSync(path.join(tree, 'q4'), { recursive: true });
+  const parts = { 'Reports/summary.txt': 3000, 'Reports/q4/sheet.bin': 5 * 1024 * 1024, 'Reports/q4/big part.bin': 14 * 1024 * 1024 };
+  for (const [rel, n] of Object.entries(parts)) fs.writeFileSync(path.join(dir, rel), crypto.randomBytes(n));
+  const n8 = await doneCount(p);
+  await p.setInputFiles('input[type=file][webkitdirectory]', tree);
+  await waitDone(p, n8 + 3);
+  await p.waitForTimeout(1500);
+  const unzip = (zipPath, prefix) => JSON.parse(require('child_process').execFileSync('python3', ['-I', '-c', `
+import sys, zipfile, hashlib, json
+z = zipfile.ZipFile(sys.argv[1]); bad = z.testzip()
+print(json.dumps({'bad': bad, 'files': {i.filename: hashlib.sha256(z.read(i)).hexdigest() for i in z.infolist() if not i.is_dir()}, 'dirs': [i.filename for i in z.infolist() if i.is_dir()]}))
+`, zipPath]).toString());
+  await p.click('.transfers-head button[aria-label="Hide transfers"]');
+  const [z1] = await Promise.all([p.waitForEvent('download', { timeout: 60000 }), pickDownload(p, 'Reports')]);
+  const zp = await z1.path();
+  ok(z1.suggestedFilename() === 'Reports.zip', 'a folder downloads as Reports.zip (' + z1.suggestedFilename() + ')');
+  const got = unzip(zp);
+  ok(got.bad === null, 'the zip reads back with every CRC right');
+  ok(Object.keys(parts).every(k => got.files[k] === sha(path.join(dir, k))), 'every file in the zip has the same bytes, in its folder: ' + Object.keys(got.files).join(', '));
+  ok(z1.url().includes('/dl/'), 'a zip over 16 MiB streams to disk as it arrives');
+  await p.waitForSelector('.transfer.done:has-text("Reports.zip")', { timeout: 30000 });
+  // Several ticked items: one zip.
+  for (const n of ['a.txt', 'b.txt', 'Reports']) await p.click(`input[type=checkbox][aria-label="Select ${n}"]`);
+  const [z2] = await Promise.all([p.waitForEvent('download', { timeout: 60000 }), p.click('.bulk button:has-text("Download")')]);
+  const got2 = unzip(await z2.path());
+  ok(got2.bad === null && got2.files['a.txt'] === sha(small[0]) && got2.files['b.txt'] === sha(small[1]) && got2.files['Reports/q4/sheet.bin'] === sha(path.join(dir, 'Reports/q4/sheet.bin')),
+    'three ticked items come as one zip with the same bytes (' + z2.suggestedFilename() + ')');
+
   ok(p.errors.filter(e => !/net::ERR|Failed to fetch|NetworkError|aborted/i.test(e)).length === 0, 'no page errors: ' + p.errors.join(' | ').slice(0, 300));
   await b.close();
   fs.rmSync(dir, { recursive: true, force: true });

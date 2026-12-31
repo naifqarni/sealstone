@@ -316,6 +316,19 @@ pub enum Cmd {
         node: Id,
         ticket: u32,
     },
+    /// What a zip of these items (files, and folders with everything in
+    /// them) would hold: `Reply::ZipPlan`.
+    ZipPlan {
+        space: Id,
+        nodes: Vec<Id>,
+    },
+    /// The items as one zip, like `Download` (a Blob, or streamed to the
+    /// port next to the message). Every file is checked as in `Download`.
+    DownloadZip {
+        space: Id,
+        nodes: Vec<Id>,
+        ticket: u32,
+    },
     /// Stops a transfer: its requests are aborted and it answers Cancelled.
     /// Handled at once, never queued.
     Cancel {
@@ -444,6 +457,11 @@ pub enum Reply {
     Item(Item),
     /// Decrypted bytes travel next to the message, as a transferred buffer.
     Bytes,
+    /// Files in the zip, and its exact size in bytes.
+    ZipPlan {
+        files: u64,
+        size: u64,
+    },
     Integrity(Integrity),
     Members(Vec<Member>),
 }

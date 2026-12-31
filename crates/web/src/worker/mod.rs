@@ -5,6 +5,7 @@
 mod live;
 mod store;
 mod transport;
+pub mod zip;
 
 use crate::protocol::{self as p, Cmd, Event, Reply, Request};
 use js_sys::{Array, Object, Reflect, Uint8Array};
@@ -121,7 +122,7 @@ pub fn start() {
         let Some(req) = p::decode::<Request>(&bytes.to_vec()) else { return };
         let mut file = Reflect::get(&data, &"f".into()).unwrap_or(JsValue::UNDEFINED);
         // A download's stream port comes as the message's transferred port.
-        if matches!(req.cmd, Cmd::Download { .. }) {
+        if matches!(req.cmd, Cmd::Download { .. } | Cmd::DownloadZip { .. }) {
             if let Some(port) = e.ports().get(0).dyn_into::<web_sys::MessagePort>().ok() {
                 file = port.into();
             }
@@ -131,7 +132,7 @@ pub fn start() {
                 cancel(ticket);
                 post(&Event::Answer { id: req.id, result: Ok(Reply::Done) }, None);
             }
-            Cmd::Upload { .. } | Cmd::Download { .. } => {
+            Cmd::Upload { .. } | Cmd::Download { .. } | Cmd::DownloadZip { .. } => {
                 wasm_bindgen_futures::spawn_local(async move {
                     let id = req.id;
                     let (result, extra) = handle(id, req.cmd, file).await;
@@ -423,6 +424,14 @@ async fn handle(id: u32, cmd: Cmd, file: JsValue) -> Out {
                 Err(e) => (Err(e), None),
             },
         },
+        Cmd::DownloadZip { space, nodes, ticket } => {
+            let port = file.dyn_into::<web_sys::MessagePort>().ok();
+            match download_zip(id, ticket, &space, &nodes, port).await {
+                Ok(Some(blob)) => (Ok(Reply::Bytes), Some(blob.into())),
+                Ok(None) => (Ok(Reply::Done), None),
+                Err(e) => (Err(e), None),
+            }
+        }
         Cmd::Upload { space, parent, name, mime, modified, ticket } => (upload(id, ticket, &space, parent, &name, &mime, modified, file).await, None),
         other => (run(&t, other).await, None),
     }
@@ -1185,7 +1194,14 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
             })
             .await
         }
-        Cmd::Download { .. } | Cmd::Upload { .. } | Cmd::Cancel { .. } => Err(p::ClientError::Other("routed elsewhere".into())),
+        Cmd::ZipPlan { space, nodes } => {
+            let sid = id32(&space)?;
+            let ids = nodes.iter().map(|n| id16(n)).collect::<Result<Vec<_>, _>>()?;
+            let entries = with_session(async |s| zip_entries(s, &sid, &ids)).await?;
+            let list: Vec<zip::Entry> = entries.into_iter().map(|(e, _)| e).collect();
+            Ok(Reply::ZipPlan { files: list.iter().filter(|e| !e.folder).count() as u64, size: zip::size(&list) })
+        }
+        Cmd::Download { .. } | Cmd::DownloadZip { .. } | Cmd::Upload { .. } | Cmd::Cancel { .. } => Err(p::ClientError::Other("routed elsewhere".into())),
     }
 }
 
@@ -1220,17 +1236,19 @@ async fn version_of(tk: &Ticket, space: &str, node: &str) -> Result<([u8; 32], s
 /// `sink` once it has passed its checks, in order; then runs the
 /// whole-file check. Every chunk is checked by the decryptor (hash, AEAD,
 /// size) exactly as in Session::download; only the fetching runs ahead.
+/// Progress is reported as (`base` + bytes so far) / `total`.
 async fn fetch_checked(
     t: &Fetch,
     id: u32,
     sid: &[u8; 32],
     version: &sealstone_core::space::FileVersion,
+    (base, total): (u64, u64),
     mut sink: impl AsyncFnMut(Vec<u8>) -> Result<(), p::ClientError>,
 ) -> Result<(), p::ClientError> {
     use futures_util::stream::{self, StreamExt, TryStreamExt};
     let mut dec = sealstone_core::content::Decryptor::new(version).map_err(|e| map_err(e.into()))?;
-    let size = version.size.max(1) as f64;
-    let mut got = 0f64;
+    let size = total.max(1) as f64;
+    let mut got = base as f64;
     let blobs: Vec<[u8; 32]> = version.chunks.iter().map(|c| c.blob).collect();
     let mut fetched = stream::iter(blobs.iter().map(|b| {
         let path = blob_path(sid, b);
@@ -1255,7 +1273,7 @@ async fn download(id: u32, ticket: u32, space: &str, node: &str) -> Result<web_s
     // Checked chunks are kept as Blob parts, never as one big buffer, so
     // the browser may keep a large file on disk instead of in memory.
     let parts = Array::new();
-    let r = fetch_checked(&t, id, &sid, &version, async |chunk| {
+    let r = fetch_checked(&t, id, &sid, &version, (0, version.size), async |chunk| {
         parts.push(&Uint8Array::from(chunk.as_slice()));
         Ok(())
     })
@@ -1356,7 +1374,7 @@ async fn download_stream(id: u32, ticket: u32, space: &str, node: &str, port: we
         let (sid, version) = version_of(&tk, space, node).await?;
         // The browser may first ask where to save: wait for it a while.
         let mut first = true;
-        let r = fetch_checked(&t, id, &sid, &version, async |chunk| {
+        let r = fetch_checked(&t, id, &sid, &version, (0, version.size), async |chunk| {
             pipe.wanted(&tk, if first { 300_000 } else { 120_000 }).await?;
             first = false;
             let buf = Uint8Array::from(chunk.as_slice()).buffer();
@@ -1370,6 +1388,153 @@ async fn download_stream(id: u32, ticket: u32, space: &str, node: &str, port: we
     }
     .await;
     pipe.send(&pipe_msg(if r.is_ok() { "end" } else { "error" }), &Array::new());
+    r
+}
+
+/// Most entries one zip may hold.
+const ZIP_MAX_ENTRIES: usize = 20_000;
+
+/// The zip's entries: each picked file, and each picked folder with all it
+/// holds (trashed items left out), named by their path below the folder
+/// the items were picked in. Names were checked when they were logged
+/// (no slashes, no "." or ".."), so a path can't climb out of the archive.
+fn zip_entries(s: &Session, sid: &[u8; 32], picked: &[[u8; 16]]) -> Result<Vec<(zip::Entry, Option<sealstone_core::space::FileVersion>)>, p::ClientError> {
+    let v = s.space(sid).ok_or(p::ClientError::NotAllowed)?;
+    let mut out = Vec::new();
+    let mut used = std::collections::HashSet::new();
+    let mut todo: Vec<([u8; 16], String, usize)> = picked.iter().rev().map(|id| (*id, String::new(), 0)).collect();
+    while let Some((id, dir, depth)) = todo.pop() {
+        if out.len() >= ZIP_MAX_ENTRIES {
+            return Err(p::ClientError::Refused { code: "too_many_files".into(), message: String::new() });
+        }
+        let n = v.nodes.get(&id).ok_or(p::ClientError::Other("not found".into()))?;
+        if v.is_hidden(&n.id) || depth > 64 {
+            continue;
+        }
+        let path = zip::unique(format!("{dir}{}", n.name), &mut used);
+        match &n.kind {
+            NodeKind::File(vs) => {
+                let Some(last) = vs.last() else { continue };
+                let ver = last.version.clone();
+                out.push((zip::Entry { path, size: ver.size, folder: false, modified: ver.modified }, Some(ver)));
+            }
+            _ => {
+                out.push((zip::Entry { path: path.clone(), size: 0, folder: true, modified: 0 }, None));
+                let mut kids: Vec<&sealstone_core::space::Node> = v.children(Some(n.id)).collect();
+                kids.sort_by(|a, b| a.name.cmp(&b.name));
+                for k in kids.into_iter().rev() {
+                    todo.push((k.id, format!("{path}/"), depth + 1));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Where a download's bytes go: the service worker's stream, or Blob parts.
+enum Sink<'a> {
+    Pipe { pipe: &'a Pipe, tk: &'a Ticket, first: bool, buf: Vec<u8> },
+    Parts(Array),
+}
+
+impl Sink<'_> {
+    /// Small pieces (zip headers) are gathered and sent with the next
+    /// chunk, so each stream message is about one chunk.
+    async fn write(&mut self, bytes: &[u8]) -> Result<(), p::ClientError> {
+        match self {
+            Sink::Parts(parts) => {
+                parts.push(&Uint8Array::from(bytes));
+                Ok(())
+            }
+            Sink::Pipe { buf, .. } => {
+                buf.extend_from_slice(bytes);
+                if buf.len() >= 1 << 20 { self.flush().await } else { Ok(()) }
+            }
+        }
+    }
+
+    async fn flush(&mut self) -> Result<(), p::ClientError> {
+        let Sink::Pipe { pipe, tk, first, buf } = self else { return Ok(()) };
+        if buf.is_empty() {
+            return Ok(());
+        }
+        // The browser may first ask where to save: wait for it a while.
+        pipe.wanted(tk, if *first { 300_000 } else { 120_000 }).await?;
+        *first = false;
+        let b = Uint8Array::from(buf.as_slice()).buffer();
+        buf.clear();
+        let m = pipe_msg("chunk");
+        let _ = Reflect::set(&m, &"b".into(), &b);
+        pipe.send(&m, &Array::of1(&b));
+        Ok(())
+    }
+}
+
+/// Several items as one zip. Each file is fetched and checked exactly as
+/// a single download; the stream's end is sent only after the last file's
+/// whole-file check, and any failure fails the whole download.
+async fn download_zip(
+    id: u32,
+    ticket: u32,
+    space: &str,
+    nodes: &[String],
+    port: Option<web_sys::MessagePort>,
+) -> Result<Option<web_sys::Blob>, p::ClientError> {
+    let pipe = port.map(Pipe::new);
+    let r = async {
+        let tk = Ticket::new(ticket)?;
+        let t = Fetch::with_signal(tk.signal());
+        let sid = id32(space)?;
+        let ids = nodes.iter().map(|n| id16(n)).collect::<Result<Vec<_>, _>>()?;
+        let list = {
+            let _turn = turn().await;
+            tk.check(Ok(()))?;
+            with_session(async |s| zip_entries(s, &sid, &ids)).await?
+        };
+        let (entries, versions): (Vec<zip::Entry>, Vec<_>) = list.into_iter().unzip();
+        let total = zip::size(&entries);
+        let mut w = zip::Writer::new(entries);
+        let mut sink = match &pipe {
+            Some(pipe) => Sink::Pipe { pipe, tk: &tk, first: true, buf: Vec::new() },
+            None => Sink::Parts(Array::new()),
+        };
+        let mut done = 0u64;
+        let r = async {
+            for (i, ver) in versions.iter().enumerate() {
+                let head = w.begin(i);
+                done += head.len() as u64;
+                sink.write(&head).await?;
+                let mut crc = zip::Crc::new();
+                if let Some(ver) = ver {
+                    fetch_checked(&t, id, &sid, ver, (done, total), async |chunk| {
+                        crc.update(&chunk);
+                        sink.write(&chunk).await
+                    })
+                    .await?;
+                    done += ver.size;
+                }
+                let tail = w.end(i, crc.finish());
+                done += tail.len() as u64;
+                sink.write(&tail).await?;
+            }
+            sink.write(&w.finish()).await?;
+            sink.flush().await
+        }
+        .await;
+        tk.check(r)?;
+        Ok(match sink {
+            Sink::Parts(parts) => {
+                let opts = web_sys::BlobPropertyBag::new();
+                opts.set_type("application/zip");
+                Some(web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &opts).map_err(|_| p::ClientError::Other("blob".into()))?)
+            }
+            Sink::Pipe { .. } => None,
+        })
+    }
+    .await;
+    if let Some(pipe) = &pipe {
+        pipe.send(&pipe_msg(if r.is_ok() { "end" } else { "error" }), &Array::new());
+    }
     r
 }
 

@@ -697,21 +697,16 @@ fn BulkBar() -> impl IntoView {
     let i = use_i18n();
     let toasts = expect_context::<Toasts>();
     let n = move || crate::i18n::digits(i.lang.get(), &ctx.selected.with(Vec::len).to_string());
-    let any_file = move || {
-        let sel = ctx.selected.get();
-        ctx.visible.with(|v| v.iter().any(|it| !it.is_folder() && sel.contains(&it.id)))
-    };
+    let n_picked = move || ctx.selected.with(Vec::len);
     let app2 = app.clone();
     view! {
         <div class="bulk" role="toolbar" aria-label=move || i.f(K::SelectedCount, &[&n()])>
             <span class="bulk-count" aria-live="polite">{move || i.f(K::SelectedCount, &[&n()])}</span>
             <div class="bulk-actions">
-                <Show when=any_file>
-                    <button class="ghost small" on:click={let app = app.clone(); move |_| {
-                        for it in picked_items(ctx).into_iter().filter(|it| !it.is_folder()) {
-                            download(app.clone(), i, toasts, it);
-                        }
-                    }}><I icon=Icon::Download/><span class="btn-label">{tr(K::Download)}</span></button>
+                <Show when=move || (n_picked() > 0)>
+                    <button class="ghost small" on:click={let app = app.clone(); move |_| download_many(app.clone(), i, toasts, picked_items(ctx))}>
+                        <I icon=Icon::Download/><span class="btn-label">{tr(K::Download)}</span>
+                    </button>
                 </Show>
                 <Show when=move || ctx.can_write.get()>
                     <button class="ghost small" on:click=move |_| ctx.dialog.set(Dialog::Move(picked_items(ctx)))>
@@ -815,7 +810,7 @@ fn Row(item: Item) -> impl IntoView {
         let app = app.clone();
         move |_: leptos::ev::MouseEvent| {
             menu.set(false);
-            download(app.clone(), i, toasts, it.clone());
+            download_many(app.clone(), i, toasts, vec![it.clone()]);
         }
     };
     let set = move |d: Dialog| {
@@ -881,7 +876,7 @@ fn Row(item: Item) -> impl IntoView {
                             {if folder { view! { <I icon=Icon::Open/> } } else { view! { <I icon=Icon::Eye/> } }}
                             {if folder { tr(K::Open) } else { tr(K::Preview) }}
                         </button>
-                        {(!folder).then(|| view! { <button role="menuitem" on:click=dl.clone()><I icon=Icon::Download/>{tr(K::Download)}</button> })}
+                        <button role="menuitem" on:click=dl.clone()><I icon=Icon::Download/>{tr(K::Download)}</button>
                         {ctx.can_write.get_untracked().then(|| view! {
                             <button role="menuitem" on:click=move |_| set(Dialog::Rename(r.clone()))><I icon=Icon::Pencil/>{tr(K::Rename)}</button>
                             <button role="menuitem" on:click=move |_| set(Dialog::Move(vec![m.clone()]))><I icon=Icon::Move/>{tr(K::Move)}</button>
@@ -924,6 +919,48 @@ fn download(app: AppState, i: I18n, toasts: Toasts, item: Item) {
 /// Full-size viewer, as in mature drives: the file large in the middle,
 /// previous and next with the arrow keys, details beside it. Files that
 /// can't be shown safely get a card with Download instead.
+/// Several items, or a folder, as one zip in the transfers panel (a single
+/// file downloads as itself). Every file in it is checked as in download().
+pub(crate) fn download_many(app: AppState, i: I18n, toasts: Toasts, items: Vec<Item>) {
+    let Some(first) = items.first().cloned() else { return };
+    if items.len() == 1 && !first.is_folder() {
+        return download(app, i, toasts, first);
+    }
+    let space = first.space.clone();
+    let ids: Vec<String> = items.iter().filter(|it| it.space == space).map(|it| it.id.clone()).collect();
+    let name = if items.len() == 1 {
+        format!("{}.zip", first.name)
+    } else {
+        let day: String = String::from(js_sys::Date::new_0().to_iso_string()).chars().take(10).collect();
+        format!("Sealstone {day}.zip")
+    };
+    leptos::task::spawn_local(async move {
+        let size = match app.client().zip_plan(&space, &ids).await {
+            Ok((_, size)) => size,
+            Err(e) => return report(i, toasts, &e),
+        };
+        let (space, ids) = (Rc::new(space), Rc::new(ids));
+        let zip_name = name.clone();
+        let run: Run = Rc::new(move |progress, ticket| {
+            let (app, space, ids, name) = (app.clone(), space.clone(), ids.clone(), zip_name.clone());
+            Box::pin(async move {
+                if size >= crate::client::stream::STREAM_MIN && crate::client::stream::supported() {
+                    if let Some((id, port)) = crate::client::stream::open(&name, size).await {
+                        crate::client::stream::start(&id);
+                        return app.client().download_zip(&space, &ids, Some(port), progress, ticket).await.map(|_| ());
+                    }
+                }
+                let blob = app.client().download_zip(&space, &ids, None, progress, ticket).await?;
+                if let Some(blob) = blob {
+                    save_blob(&blob, &name);
+                }
+                Ok(())
+            })
+        });
+        transfers().add(Dir::Down, name, size, run);
+    });
+}
+
 #[component]
 fn FilePreview(item: Item) -> impl IntoView {
     let ctx = expect_context::<Ctx>();

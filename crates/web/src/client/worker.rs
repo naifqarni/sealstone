@@ -250,6 +250,26 @@ impl DriveClient for WorkerClient {
         let (r, _) = self.send_full(cmd, None, Some(port), Some(progress)).await;
         expect!(r, Reply::Done => ())
     }
+    async fn zip_plan(&self, space: &str, nodes: &[String]) -> Result<(u64, u64)> {
+        expect!(self.send(Cmd::ZipPlan { space: space.into(), nodes: nodes.to_vec() }).await, Reply::ZipPlan { files, size } => (files, size))
+    }
+    async fn download_zip(
+        &self,
+        space: &str,
+        nodes: &[String],
+        port: Option<web_sys::MessagePort>,
+        progress: Rc<dyn Fn(f64)>,
+        ticket: u32,
+    ) -> Result<Option<web_sys::Blob>> {
+        let streamed = port.is_some();
+        let cmd = Cmd::DownloadZip { space: space.into(), nodes: nodes.to_vec(), ticket };
+        let (r, extra) = self.send_full(cmd, None, port, Some(progress)).await;
+        match r? {
+            Reply::Done if streamed => Ok(None),
+            Reply::Bytes => extra.and_then(|b| b.dyn_into::<web_sys::Blob>().ok()).map(Some).ok_or(ClientError::Other("no data".into())),
+            _ => unexpected(),
+        }
+    }
     fn cancel(&self, ticket: u32) {
         if ticket == 0 {
             return;
