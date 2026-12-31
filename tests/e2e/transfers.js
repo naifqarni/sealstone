@@ -222,6 +222,16 @@ print(json.dumps({'bad': bad, 'files': {i.filename: hashlib.sha256(z.read(i)).he
   ok(got2.bad === null && got2.files['a.txt'] === sha(small[0]) && got2.files['b.txt'] === sha(small[1]) && got2.files['Reports/q4/sheet.bin'] === sha(path.join(dir, 'Reports/q4/sheet.bin')),
     'three ticked items come as one zip with the same bytes (' + z2.suggestedFilename() + ')');
 
+  // 9. On a phone, the panel folds to its header once all finished well.
+  await p.setViewportSize({ width: 390, height: 844 });
+  await p.click('.transfers-head button[aria-label="Hide transfers"]').catch(() => {});
+  const n9 = await doneCount(p);
+  await p.setInputFiles('input[type=file]:not([webkitdirectory])', [file('p1.txt', 1000), file('p2.txt', 1000)]);
+  await waitDone(p, n9 + 2);
+  await p.waitForSelector('.transfers.folded', { timeout: 5000 }).catch(() => {});
+  ok(await p.locator('.transfers.folded').count() === 1, 'on a phone the panel folds to its header once every transfer finished');
+  await p.setViewportSize({ width: 1280, height: 800 });
+
   ok(p.errors.filter(e => !/net::ERR|Failed to fetch|NetworkError|aborted/i.test(e)).length === 0, 'no page errors: ' + p.errors.join(' | ').slice(0, 300));
   await b.close();
   fs.rmSync(dir, { recursive: true, force: true });

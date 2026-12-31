@@ -167,6 +167,17 @@ impl Transfers {
         }
     }
 
+    /// On a phone the open panel covers most of the list, so once every
+    /// transfer has finished without a problem it folds to its header line
+    /// (as Proton and Google Drive do). A failure keeps it open.
+    fn fold_when_finished(&self) {
+        let settled = self.rows.try_with_untracked(|v| !v.is_empty() && v.iter().all(|r| matches!(r.state, State::Done | State::Cancelled))).unwrap_or(false);
+        let phone = web_sys::window().and_then(|w| w.match_media("(max-width: 640px)").ok().flatten()).is_some_and(|m| m.matches());
+        if settled && phone {
+            self.expanded.set(false);
+        }
+    }
+
     fn start(&self, id: u64) {
         let ticket = TICKET.with(|t| {
             let n = t.get();
@@ -213,6 +224,7 @@ impl Transfers {
                 }
             }
             me.pump();
+            me.fold_when_finished();
         });
     }
 
