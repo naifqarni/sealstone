@@ -183,6 +183,23 @@ impl DeviceState {
         n.as_slice().try_into().map_err(|_| Error::Malformed("claim nonce"))
     }
 
+    /// Seals the reload key (REV-05) under this device's secret and the
+    /// session's reload secret, which exists only while the session does:
+    /// a copied browser profile opens nothing once the session ends, and
+    /// the server's secret alone opens nothing either.
+    pub fn seal_reload(&self, session_secret: &[u8; 32], reload_key: &[u8; 32]) -> Vec<u8> {
+        crypto::seal(&self.reload_seal_key(session_secret), reload_key, &self.device_id)
+    }
+
+    pub fn open_reload(&self, session_secret: &[u8; 32], sealed: &[u8]) -> Result<[u8; 32], Error> {
+        let k = crypto::open(&self.reload_seal_key(session_secret), sealed, &self.device_id)?;
+        k.as_slice().try_into().map_err(|_| Error::Malformed("reload key"))
+    }
+
+    fn reload_seal_key(&self, session_secret: &[u8; 32]) -> crypto::SecretKey {
+        crypto::hkdf(&self.secret, session_secret, "sealstone/v1/reload-seal", &[self.username.as_bytes(), &self.device_id])
+    }
+
     /// The public half, as listed in the account's identity.
     pub fn public(&self) -> DeviceKey {
         DeviceKey { device_id: self.device_id, kem_pk: self.kem().public().to_vec() }

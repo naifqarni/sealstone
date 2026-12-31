@@ -486,6 +486,21 @@ impl Session {
         *self.password_key.as_bytes()
     }
 
+    /// [`Session::reload_key`] sealed for this browser and this session
+    /// only (REV-05): keep this, never the key itself.
+    pub async fn sealed_reload_key<T: Transport>(&self, t: &T) -> Result<Vec<u8>> {
+        let s: api::ReloadSecret = fetch(t, "/session/reload-secret").await?;
+        Ok(self.device.seal_reload(&s.secret, &self.reload_key()))
+    }
+
+    /// [`Session::resume`] from what [`Session::sealed_reload_key`] gave.
+    /// Fails once the session has ended.
+    pub async fn resume_sealed<T: Transport>(t: &T, config: ClientConfig, device: &DeviceState, sealed: &[u8]) -> Result<Session> {
+        let s: api::ReloadSecret = fetch(t, "/session/reload-secret").await?;
+        let key = device.open_reload(&s.secret, sealed)?;
+        Self::resume(t, config, device, &key).await
+    }
+
     /// Reopens the account after a reload, from the saved device state and
     /// [`Session::reload_key`], using the session cookie.
     pub async fn resume<T: Transport>(t: &T, config: ClientConfig, device: &DeviceState, reload_key: &[u8; 32]) -> Result<Session> {
