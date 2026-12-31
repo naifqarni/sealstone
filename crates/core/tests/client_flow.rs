@@ -891,7 +891,10 @@ fn devices_reload_password_change_and_recovery() {
         // A new code from a signed-in device: the old one stops working.
         let mut rs = r.session;
         assert!(rs.new_recovery_code(&d3, PW3, &code).await.is_err(), "a device alone can't change the code");
+        let keys_before = rs.account.record.identity.sign_pk;
         let code_b = rs.new_recovery_code(&d3, PW3, &r.recovery_code.display()).await.unwrap();
+        // REV-08: the account keys are replaced as well.
+        assert_ne!(rs.account.record.identity.sign_pk, keys_before);
         assert!(Session::recover(&device(&srv), cfg.clone(), "sara", &r.recovery_code.display(), PW2, "x", true).await.is_err());
         let r = Signup { session: rs, recovery_code: code_b, device: r.device };
         // Keeping the other devices: they get the new keys.
@@ -980,7 +983,10 @@ fn memory_between_sign_ins() {
         }
         let mut s3 = ready(Session::login(&d, cfg.clone(), "sara", PW, Some(&laptop)).await);
         s3.import_trust(&forked).unwrap();
-        assert!(s3.sync_all(&d).await.is_err());
+        // Only that space is marked; the others (and sign-in) carry on.
+        s3.sync_all(&d).await.unwrap();
+        assert!(s3.space_error(&fin).is_some());
+        assert!(s3.sync_space(&d, &fin).await.is_err());
     });
 }
 

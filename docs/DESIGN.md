@@ -20,7 +20,9 @@ metadata listed in section 9. Witnesses are run by independent parties. Two
 different histories each need `quorum` (q) cosignatures out of n
 witnesses, so they share at least 2q - n of them: the design stops a split
 view as long as fewer than 2q - n witnesses collude with the server
-(`TrustPolicy::colluders_tolerated` gives 2q - n - 1). Policies with q at or
+(`TrustPolicy::colluders_tolerated` gives 2q - n - 1, and at most
+audit_quorum - 1: plain witnesses don't check the map, so a lying map needs
+only audit_quorum colluding auditors, with no fork). Policies with q at or
 below n/2 are refused, since honest witnesses alone could cosign both. With
 one witness, or 2 of 3, a single colluding witness is enough (formal
 analysis F1, SEAL-51). Writes need a checkpoint witnessed in the last

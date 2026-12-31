@@ -152,6 +152,20 @@ strings! {
     Close => "Close", "إغلاق";
     ViewOnly => "View only", "عرض فقط";
     Loading => "Loading…", "جارٍ التحميل…";
+    // Shared screens (lists, previews, menus).
+    LoadFailed => "This couldn't be loaded", "تعذّر تحميل هذا";
+    EmptyViewOnly => "You can view this space but not add to it.", "يمكنك عرض هذه المساحة دون الإضافة إليها.";
+    NotFoundBody => "The link may be old, or the folder was moved or deleted.", "ربما الرابط قديم، أو نُقل المجلد أو حُذف.";
+    TryAgain => "Try again", "حاول مجددًا";
+    Opening => "Opening Sealstone…", "جارٍ فتح Sealstone…";
+    Offline => "You're offline. Changes will fail until the connection is back.", "أنت غير متصل. ستفشل التغييرات حتى يعود الاتصال.";
+    UploadFolderShort => "Folder", "مجلد";
+    TrashEmptyBody => "When you or anyone in this space deletes something, it waits here until it is restored or deleted for good.", "عندما تحذف أنت أو أي عضو في هذه المساحة شيئًا، ينتظر هنا حتى يُستعاد أو يُحذف نهائيًا.";
+    Preview => "Preview", "معاينة";
+    Details => "Details", "التفاصيل";
+    Type => "Type", "النوع";
+    Previous => "Previous", "السابق";
+    Next => "Next", "التالي";
     Decrypting => "Decrypting…", "جارٍ فك التشفير…";
     Back => "Back", "رجوع";
     Menu => "Menu", "القائمة";

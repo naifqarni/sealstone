@@ -475,7 +475,7 @@ mod tests {
 
     #[test]
     fn one_identity_per_username() {
-        let (_, _, rp) = crate::identity::tests::test_recovery();
+        let (rs, _, rp) = crate::identity::tests::test_recovery();
         let d = crate::identity::tests::test_device(1);
         let (a, sa) = crate::identity::Account::create("sara", 1, &rp, d.clone()).unwrap();
         let (b, _) = crate::identity::Account::create("sara", 2, &rp, d.clone()).unwrap();
@@ -497,6 +497,16 @@ mod tests {
         assert_eq!(m.apply(1, &LogLeaf::Identity(forged)), Err(Misbehavior::BadIdentityChange { index: 1 }));
         m.apply(1, &LogLeaf::Identity(v1.clone())).unwrap();
         assert_eq!(m.identity("sara"), Some(&v1));
-        assert!(m.apply(2, &LogLeaf::Identity(v1)).is_err());
+        assert!(m.apply(2, &LogLeaf::Identity(v1.clone())).is_err());
+        // A recovery-signed version that keeps the account keys is refused in
+        // replay too, so a server never starts on such a log (SEAL-77).
+        let (_, _, rp2) = crate::identity::tests::test_recovery();
+        let mut id2 = v1.identity.clone();
+        id2.version = 2;
+        id2.prev = v1.hash();
+        id2.recovery_sign_pk = rp2.sign_pk;
+        id2.recovery_kem_pk = rp2.kem_pk.clone();
+        let keep = crate::identity::sign_version(id2, &sa, |m| crate::identity::Authority::Recovery(crate::identity::sign_change(&rs, m))).unwrap();
+        assert_eq!(m.apply(2, &LogLeaf::Identity(keep)), Err(Misbehavior::BadIdentityChange { index: 2 }));
     }
 }
