@@ -613,5 +613,6 @@ fn nobody_can_be_added_to_a_personal_space() {
     let ev = log.view(&eve);
     assert_eq!(ev.members.len(), 1);
     assert_eq!(ev.problems.len(), 1);
-    assert!(log.view(&bob).access_ended_at.is_some(), "bob never gets in");
+    let bv = log.view(&bob);
+    assert!(bv.members.iter().all(|(p, _)| p.sign_pk != bob.sign_pk()), "bob is never a member");
 }
