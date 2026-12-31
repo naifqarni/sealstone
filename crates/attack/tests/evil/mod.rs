@@ -294,7 +294,7 @@ impl Server {
     /// A new identity version: must follow the last one (the map checks
     /// the same rules and the auditors replay them), then it is logged.
     /// Devices not in it lose their bundles and sessions.
-    fn new_version(&mut self, user: &str, record: IdentityRecord, bundles: Vec<api::DeviceBundle>) -> Result<u64> {
+    pub fn new_version(&mut self, user: &str, record: IdentityRecord, bundles: Vec<api::DeviceBundle>) -> Result<u64> {
         let u = &self.users[user];
         sealstone_core::identity::check_successor(&u.identity, &record).map_err(|_| err(400, "bad_identity"))?;
         let listed: Vec<api::DeviceId> = record.identity.devices.iter().map(|d| d.device_id).collect();
