@@ -210,11 +210,15 @@ impl Store for SqliteStore {
         if changed != 1 {
             return Ok(false);
         }
-        tx.execute(
-            "INSERT INTO history (origin, size, root, timestamp) VALUES (?1, ?2, ?3, ?4)",
-            params![origin, to_i64(new.size)?, new.root.as_slice(), to_i64(new.timestamp)?],
-        )
-        .map_err(e)?;
+        // A refresh of the same tree only moves the timestamp: the history
+        // keeps one row per tree, not one per refresh.
+        if old_size != Some(new.size) {
+            tx.execute(
+                "INSERT INTO history (origin, size, root, timestamp) VALUES (?1, ?2, ?3, ?4)",
+                params![origin, to_i64(new.size)?, new.root.as_slice(), to_i64(new.timestamp)?],
+            )
+            .map_err(e)?;
+        }
         tx.commit().map_err(e)?;
         Ok(true)
     }
@@ -296,11 +300,15 @@ impl Store for SqliteStore {
         if changed != 1 {
             return Ok(false);
         }
-        tx.execute(
-            "INSERT INTO history (origin, size, root, timestamp) VALUES (?1, ?2, ?3, ?4)",
-            params![origin, size, new.root.as_slice(), to_i64(new.timestamp)?],
-        )
-        .map_err(e)?;
+        // A refresh of the same tree only moves the timestamp: the history
+        // keeps one row per tree, not one per refresh.
+        if old_size != Some(new.size) {
+            tx.execute(
+                "INSERT INTO history (origin, size, root, timestamp) VALUES (?1, ?2, ?3, ?4)",
+                params![origin, size, new.root.as_slice(), to_i64(new.timestamp)?],
+            )
+            .map_err(e)?;
+        }
         tx.commit().map_err(e)?;
         Ok(true)
     }

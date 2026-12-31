@@ -4,13 +4,17 @@ on:
     branches: [main]
   pull_request:
     paths: ["crates/web/**", "crates/core/**", "Cargo.lock", ".github/workflows/web.yml"]
+permissions:
+  contents: read
+
 jobs:
   web:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12
         with:
+          toolchain: stable
           targets: wasm32-unknown-unknown
       - name: Unit tests
         run: cargo test -p sealstone-web --lib
