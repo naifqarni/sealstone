@@ -379,8 +379,14 @@ impl TrustPolicy {
     /// overlap in at least 2q - n witnesses, and an honest witness cosigns
     /// only one history). 0 means any one colluding witness is enough, as
     /// with a single witness or 2 of 3.
+    ///
+    /// Plain witnesses never check the map, so a lying map needs only
+    /// `audit_quorum` colluding auditors and no fork: the answer is also at
+    /// most `audit_quorum - 1` (0 with no auditors, when the server alone
+    /// can lie about the map) (REV-06).
     pub fn colluders_tolerated(&self) -> usize {
-        (2 * self.quorum).saturating_sub(self.witness_names().len() + 1)
+        let split = (2 * self.quorum).saturating_sub(self.witness_names().len() + 1);
+        split.min(self.audit_quorum.saturating_sub(1))
     }
 
     /// Requires `audit_quorum` of the named auditing witnesses to cosign.

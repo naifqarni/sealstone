@@ -79,9 +79,20 @@ async function download(p, name) {
   // Sara approves the new browser from her signed-in one with the code it shows.
   const code = (await phone.locator('.bigcode span').allInnerTexts()).join('');
   ok(code.length === 26, 'the new browser shows a 26-character approval code');
-  await sara.goto(L.BASE + '/approve');
-  await sara.fill('#approve-code', code);
+  // Opened from an approval link: the code is filled, but the request is not picked for her.
+  await sara.goto(L.BASE + '/approve#' + code);
+  await sara.waitForSelector('.requests .pick', { timeout: 30000 });
+  await sara.waitForTimeout(800);
+  ok(await sara.locator('.requests li.on').count() === 0, 'an approval link never picks the request by itself');
+  await sara.click('.requests .pick');
+  ok((await sara.inputValue('#approve-code')) === code, 'the approval link fills in the code');
   await sara.click('button[type=submit]:has-text("Approve")');
+  await sara.waitForSelector('.modal .confirm-dialog', { timeout: 10000 });
+  await sara.keyboard.press('Enter');
+  await sara.waitForTimeout(500);
+  ok(!(await sara.locator('h2:has-text("is approved")').count()), 'Enter alone does not approve');
+  if (!(await sara.locator('.modal .confirm-dialog').count())) await sara.click('button[type=submit]:has-text("Approve")');
+  await sara.click('.modal .confirm-dialog button.primary');
   await phone.waitForSelector('a:has-text("Finance")', { timeout: 60000 });
   await phone.click('a:has-text("Finance")');
   await h1(phone, 'Finance');

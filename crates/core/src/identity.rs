@@ -155,6 +155,29 @@ impl IdentityRecord {
 ///   keys, or by the previous recovery key, which may change anything but
 ///   must also replace the recovery keys (the code has been typed in);
 /// * a device leaving means new account keys (it held the old ones).
+/// A version signed with the recovery code that also brought new account
+/// keys: whoever used the code holds those keys, so other people's devices
+/// wait for an owner before trusting them (SEAL-42). A recovery-signed
+/// version that keeps the account keys (a new recovery code) gives nobody
+/// keys they didn't have, and doesn't count.
+pub fn recovery_took_keys(prev: &PublicIdentity, next: &IdentityRecord) -> bool {
+    matches!(next.authority, Authority::Recovery(_)) && (next.identity.sign_pk != prev.sign_pk || next.identity.kem_pk != prev.kem_pk)
+}
+
+/// [`recovery_took_keys`] for any step of a chain starting after `from`.
+/// Every recovery-signed step takes new keys ([`check_successor`]), so this
+/// is "any step was signed by the recovery key".
+pub fn chain_recovered<'a>(from: &PublicIdentity, chain: impl IntoIterator<Item = &'a IdentityRecord>) -> bool {
+    let mut at = from;
+    for r in chain {
+        if recovery_took_keys(at, r) {
+            return true;
+        }
+        at = &r.identity;
+    }
+    false
+}
+
 pub fn check_successor(prev: &IdentityRecord, next: &IdentityRecord) -> Result<(), Error> {
     next.verify()?;
     let (p, n) = (&prev.identity, &next.identity);
@@ -178,6 +201,13 @@ pub fn check_successor(prev: &IdentityRecord, next: &IdentityRecord) -> Result<(
             crypto::verify(&p.recovery_sign_pk, ID_CHANGE_LABEL, &msg, sig)?;
             if n.recovery_sign_pk == p.recovery_sign_pk || n.recovery_kem_pk == p.recovery_kem_pk {
                 return Err(Error::Invalid("recovery must set a new recovery code"));
+            }
+            // And new account keys: whoever signs with the recovery key could
+            // open the recovery bundle and holds the old ones. Without this, a
+            // recovery could keep the keys and rotate them later with an
+            // account signature, which is never held for owners (SEAL-77).
+            if n.sign_pk == p.sign_pk || n.kem_pk == p.kem_pk {
+                return Err(Error::Invalid("recovery must set new account keys"));
             }
         }
     }
@@ -408,7 +438,16 @@ pub(crate) mod tests {
         });
         assert!(check_successor(&v2, &sign_version(id3.clone(), &s2, |m| Authority::Account(sign_change(&s2.signing(), m))).unwrap()).is_err());
         // The recovery key can, and must.
-        check_successor(&v2, &sign_version(id3, &s2, |m| Authority::Recovery(sign_change(&rs, m))).unwrap()).unwrap();
+        // ... only together with new account keys (SEAL-77).
+        assert!(check_successor(&v2, &sign_version(id3.clone(), &s2, |m| Authority::Recovery(sign_change(&rs, m))).unwrap()).is_err());
+        let s3 = AccountSecrets::generate();
+        let mut id3k = id3.clone();
+        id3k.sign_pk = s3.sign_pk();
+        id3k.kem_pk = s3.kem_pk();
+        let v3 = sign_version(id3k, &s3, |m| Authority::Recovery(sign_change(&rs, m))).unwrap();
+        check_successor(&v2, &v3).unwrap();
+        assert!(chain_recovered(&v2.identity, [&v3]));
+        assert!(!chain_recovered(&v1.identity, [&v2]));
         let id3b = next(&v2, &|_| {});
         assert!(check_successor(&v2, &sign_version(id3b, &s2, |m| Authority::Recovery(sign_change(&rs, m))).unwrap()).is_err());
     }
