@@ -10,12 +10,18 @@ use wasm_bindgen_futures::JsFuture;
 
 pub struct Fetch {
     base: String,
+    /// Aborts this transport's requests (a cancelled transfer).
+    signal: Option<web_sys::AbortSignal>,
 }
 
 impl Fetch {
     pub fn new() -> Self {
         let scope: web_sys::WorkerGlobalScope = js_sys::global().unchecked_into();
-        Self { base: format!("{}/api/v1", scope.location().origin()) }
+        Self { base: format!("{}/api/v1", scope.location().origin()), signal: None }
+    }
+
+    pub fn with_signal(signal: web_sys::AbortSignal) -> Self {
+        Self { signal: Some(signal), ..Self::new() }
     }
 
     /// Sends, and when the server says "slow down" (429) waits as long as it
@@ -47,6 +53,12 @@ impl Fetch {
         init.set_credentials(web_sys::RequestCredentials::SameOrigin);
         init.set_redirect(web_sys::RequestRedirect::Error);
         init.set_cache(web_sys::RequestCache::NoStore);
+        if let Some(sig) = &self.signal {
+            if sig.aborted() {
+                return Err((ClientError::Network("aborted".into()), None));
+            }
+            init.set_signal(Some(sig));
+        }
         let headers = web_sys::Headers::new().map_err(|_| (ClientError::Network("headers".into()), None))?;
         if method != "GET" {
             let _ = headers.set("X-Sealstone", "1");

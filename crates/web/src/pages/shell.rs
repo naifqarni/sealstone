@@ -62,9 +62,10 @@ pub fn Shell(children: Children) -> impl IntoView {
         };
         let count = s.member_count;
         view! {
-            <A href=href attr:class=move || if active() { "nav-item active" } else { "nav-item" }>
-                {if s.personal { view! { <I icon=Icon::Lock/> }.into_any() } else { view! { <I icon=Icon::People/> }.into_any() }}
-                <span class="nav-label">{if s.personal { i.t(K::MyFiles).to_string() } else { s.name.clone() }}</span>
+            <A href=href attr:class=move || format!("nav-item{}{}", if active() { " active" } else { "" }, if s.broken { " broken" } else { "" })
+                attr:title=s.broken.then(|| i.t(K::BrokenSpaceHint))>
+                {if s.broken { view! { <I icon=Icon::Alert/> }.into_any() } else if s.personal { view! { <I icon=Icon::Lock/> }.into_any() } else { view! { <I icon=Icon::People/> }.into_any() }}
+                <span class="nav-label">{if s.broken { i.t(K::BrokenSpace).to_string() } else if s.personal { i.t(K::MyFiles).to_string() } else { s.name.clone() }}</span>
                 {(!s.personal && s.your_role == Role::Viewer).then(|| view! { <span class="tag">{tr(K::ViewOnly)}</span> })}
                 {(!s.personal && count > 1).then(|| view! { <span class="count">{move || crate::i18n::digits(i.lang.get(), &count.to_string())}</span> })}
             </A>
@@ -134,6 +135,24 @@ pub fn Shell(children: Children) -> impl IntoView {
                         ("/settings#held", i.f(K::HeldBanner, &[&num(n.held)]))
                     } else if n.new_devices > 0 {
                         ("/settings#devices", i.t(K::NewDeviceBanner).to_string())
+                    } else if n.lost_spaces > 0 {
+                        // Shown once per space; a click dismisses it (REV-17).
+                        let text = match (n.lost_spaces, n.first_lost.as_deref()) {
+                            (1, Some(name)) => i.f(K::LostSpaceBannerOne, &[name]),
+                            (1, None) => i.t(K::LostSpaceBannerUnnamed).to_string(),
+                            (k, _) => i.f(K::LostSpacesBanner, &[&num(k)]),
+                        };
+                        let app = app_kc.clone();
+                        return Some(view! {
+                            <button class="banner warn" on:click=move |_| {
+                                let app = app.clone();
+                                leptos::task::spawn_local(async move {
+                                    app.client().clear_lost_spaces().await;
+                                    app.changes.update(|c| *c += 1);
+                                });
+                            }><I icon=Icon::Alert/><span>{text}</span></button>
+                        }
+                        .into_any());
                     } else if n.key_changes == 1 {
                         ("/settings#key-changes", i.f(K::KeyChangesBannerOne, &[n.first_changed.as_deref().unwrap_or_default()]))
                     } else if n.key_changes > 0 {
@@ -143,7 +162,8 @@ pub fn Shell(children: Children) -> impl IntoView {
                     };
                     Some(view! {
                         <A href=href attr:class="banner warn"><I icon=Icon::Alert/><span>{text}</span></A>
-                    })
+                    }
+                    .into_any())
                 }}
                 {children()}
             </div>

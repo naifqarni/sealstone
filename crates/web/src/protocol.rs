@@ -53,6 +53,9 @@ pub struct Space {
     pub personal: bool,
     pub your_role: Role,
     pub member_count: usize,
+    /// The space failed its security checks: shown, but marked, and never opened as if fine.
+    #[serde(default)]
+    pub broken: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,6 +155,9 @@ pub enum ClientError {
     /// the refusal came from the server (whose words are never shown).
     #[error("{message}")]
     Refused { code: String, message: String },
+    /// The person stopped this upload or download.
+    #[error("cancelled")]
+    Cancelled,
     #[error("{0}")]
     Other(String),
 }
@@ -236,6 +242,7 @@ pub enum Cmd {
     /// Contacts whose keys changed since you last looked.
     KeyChanges,
     ClearKeyChanges,
+    ClearLostSpaces,
     /// Members who used their recovery code, held out of your spaces until
     /// you check their new safety number.
     Held,
@@ -289,16 +296,27 @@ pub enum Cmd {
         name: String,
     },
     /// The file itself travels next to the message, as a browser File.
+    /// Transfers run beside the one-at-a-time queue (only their start and
+    /// end take a turn), so the rest of the app keeps working meanwhile.
+    /// `ticket` names the transfer for `Cancel`; 0 means none.
     Upload {
         space: Id,
         parent: Option<Id>,
         name: String,
         mime: String,
         modified: u64,
+        ticket: u32,
     },
+    /// Answered with `Reply::Bytes` and the checked file as a Blob.
     Download {
         space: Id,
         node: Id,
+        ticket: u32,
+    },
+    /// Stops a transfer: its requests are aborted and it answers Cancelled.
+    /// Handled at once, never queued.
+    Cancel {
+        ticket: u32,
     },
     Rename {
         space: Id,
@@ -383,6 +401,12 @@ pub struct Notices {
     /// The first person in each list, for a one-person banner.
     pub first_changed: Option<String>,
     pub first_held: Option<String>,
+    /// Spaces this browser could open that the server no longer lists
+    /// (removed, or withheld), not yet dismissed; and the first one's name.
+    #[serde(default)]
+    pub lost_spaces: usize,
+    #[serde(default)]
+    pub first_lost: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

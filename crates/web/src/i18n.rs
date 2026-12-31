@@ -109,6 +109,32 @@ strings! {
     Uploaded => "Encrypted and uploaded", "تم التشفير والرفع";
     FilesCount => "{} files", "{} ملفات";
     Download => "Download", "تنزيل";
+    // Transfers panel (ui/transfers.rs)
+    Transfers => "Transfers", "عمليات النقل";
+    TrUploadingOf => "Uploading {} of {}", "جارٍ رفع {} من {}";
+    TrDownloadingOf => "Downloading {} of {}", "جارٍ تنزيل {} من {}";
+    TrTransferringOf => "Transferring {} of {}", "جارٍ نقل {} من {}";
+    TrAllDone => "All transfers finished", "اكتملت كل عمليات النقل";
+    TrSomeFailed => "{} didn't finish", "لم يكتمل {}";
+    TrWaiting => "Waiting", "في الانتظار";
+    TrStarting => "Checking…", "جارٍ التحقق…";
+    TrSizeOf => "{} of {}", "{} من {}";
+    TrPerSec => "{}/s", "{}/ث";
+    TrLeft => "{} left", "متبقٍ {}";
+    TrSecs => "{} s", "{} ث";
+    TrMins => "{} min", "{} د";
+    TrHours => "{} h", "{} س";
+    TrUploaded => "Encrypted and uploaded", "شُفّر ورُفع";
+    TrDownloaded => "Checked and downloaded", "تم التحقق منه وتنزيله";
+    TrCancelled => "Cancelled", "أُلغي";
+    TrRetry => "Try again", "أعد المحاولة";
+    TrRetryAll => "Try all again", "أعد محاولة الكل";
+    TrCancelAll => "Cancel all", "إلغاء الكل";
+    TrCancelAllAsk => "Stop every transfer that hasn't finished?", "إيقاف كل عمليات النقل غير المكتملة؟";
+    TrKeepGoing => "Keep going", "متابعة";
+    TrCollapse => "Hide transfers", "إخفاء عمليات النقل";
+    TrExpand => "Show transfers", "إظهار عمليات النقل";
+    TrClear => "Clear finished", "مسح المكتملة";
     Rename => "Rename", "إعادة تسمية";
     Move => "Move", "نقل";
     Delete => "Delete", "حذف";
@@ -142,6 +168,8 @@ strings! {
     NoPreviewBody => "Files of this type stay closed in the browser, so nothing inside them can run in this page.", "تبقى ملفات هذا النوع مغلقة في المتصفح، فلا يعمل شيء بداخلها في هذه الصفحة.";
     ModifiedBy => "By", "بواسطة";
     DecryptedHere => "Decrypted in this browser only", "فُكّ تشفيره في هذا المتصفح فقط";
+    BrokenSpace => "Failed its security check", "لم تجتز فحص الأمان";
+    BrokenSpaceHint => "This space's history didn't check out, so its files stay closed. Open it to see why.", "لم يجتز سجل هذه المساحة الفحص، لذا تبقى ملفاتها مغلقة. افتحها لترى السبب.";
     TryAgain => "Try again", "حاول مجددًا";
     Opening => "Opening Sealstone…", "جارٍ فتح Sealstone…";
     Offline => "You're offline. Changes will fail until the connection is back.", "أنت غير متصل. ستفشل التغييرات حتى يعود الاتصال.";
@@ -208,6 +236,9 @@ strings! {
     HeldBanner => "{} people used their recovery code and are suspended until you check them", "استخدم {} أشخاص رمز الاسترداد وهم موقوفون حتى تتحقق منهم";
     NewDeviceBanner => "A new device was added to your account. Check it", "أُضيف جهاز جديد إلى حسابك. تحقق منه";
     NewTag => "New", "جديد";
+    LostSpaceBannerOne => "A space you could open is no longer listed: {}. If nobody removed you, the server may be withholding it. Dismiss", "لم تعد مساحة كنت تفتحها ظاهرة: {}. إذا لم يُزِلك أحد، فقد يكون الخادم يحجبها. تجاهل";
+    LostSpaceBannerUnnamed => "A space you could open on this browser is no longer listed. If nobody removed you, the server may be withholding it. Dismiss", "لم تعد مساحة كنت تفتحها على هذا المتصفح ظاهرة. إذا لم يُزِلك أحد، فقد يكون الخادم يحجبها. تجاهل";
+    LostSpacesBanner => "{} spaces you could open are no longer listed. If nobody removed you, the server may be withholding them. Dismiss", "لم تعد {} مساحات كنت تفتحها ظاهرة. إذا لم يُزِلك أحد، فقد يكون الخادم يحجبها. تجاهل";
     NewDeviceNote => "Added from another of your devices just now. If it isn't yours, remove it.", "أُضيف للتو من جهاز آخر لك. إذا لم يكن لك، أزله.";
     HeldTitle => "Suspended until you check them", "موقوفون حتى تتحقق منهم";
     HeldHelp => "These people used their recovery code, so they have new keys. They're suspended from the space and can't see new files until you compare the safety number with them, in person or on a call, and let them back in.", "استخدم هؤلاء رمز الاسترداد، فلديهم مفاتيح جديدة. أوقفوا من المساحة ولن يروا الملفات الجديدة حتى تقارن رقم الأمان معهم، شخصيًا أو في مكالمة، وتعيدهم.";
@@ -430,6 +461,7 @@ pub fn err_key(e: &crate::client::ClientError) -> K {
         Impersonation => K::AlarmIdentity,
         AccountChanged(_) => K::ErrAccountChanged,
         Refused { code, .. } => code_key(code),
+        Cancelled => K::TrCancelled,
         Other(_) => K::ErrOther,
     }
 }

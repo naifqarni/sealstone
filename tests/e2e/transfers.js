@@ -1,0 +1,134 @@
+// The transfers panel against a local stack (tests/e2e/stack.sh): several
+// uploads at once, the rest of the app working while a big file moves,
+// cancel and try again, a download that is checked and saved with the same
+// bytes, a failed download offline that works on Try again, and the
+// browser's "leave this page?" while a transfer runs.
+// Run: start tests/e2e/stack.sh, then NO_PROXY=127.0.0.1 node tests/e2e/transfers.js
+const L = require('./lib');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const crypto = require('crypto');
+const R = Date.now().toString(36).slice(-5);
+let failed = 0;
+const ok = (c, m) => { console.log((c ? 'ok   ' : 'FAIL ') + m); if (!c) failed++; };
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sealstone-tr-'));
+function file(name, size) {
+  const f = path.join(dir, name);
+  fs.writeFileSync(f, crypto.randomBytes(size));
+  return f;
+}
+const sha = f => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
+const rowsText = p => p.locator('.transfers').innerText();
+const doneCount = p => p.locator('.transfer.done').count();
+const waitDone = (p, n, timeout = 120000) => p.waitForFunction(n => document.querySelectorAll('.transfer.done').length >= n, n, { timeout });
+// Opens a row's menu and picks Download, scrolling it clear of the panel
+// first, as a person would.
+async function pickDownload(p, name) {
+  await p.locator(`button[aria-label="More · ${name}"]`).evaluate(e => e.scrollIntoView({ block: 'center' }));
+  await p.click(`button[aria-label="More · ${name}"]`);
+  return p.click('[role=menuitem]:has-text("Download")');
+}
+const listed = async (p, name) => (await p.locator(`button[aria-label="More · ${name}"]`).count()) > 0;
+
+async function throttle(p, kbps) {
+  const cdp = await p.context().newCDPSession(p);
+  await cdp.send('Network.enable');
+  await cdp.send('Network.emulateNetworkConditions', {
+    offline: false, latency: 20,
+    downloadThroughput: kbps * 1024 / 8, uploadThroughput: kbps * 1024 / 8,
+  });
+  return cdp;
+}
+async function unthrottle(cdp) {
+  await cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+}
+
+(async () => {
+  const b = await L.browser();
+  const p = await L.page(b);
+  await L.signupFull(p, 'tr' + R);
+  await p.waitForSelector('input[type=file]', { state: 'attached', timeout: 30000 });
+
+  // 1. Several files at once: one row each, all finish.
+  const small = [file('a.txt', 2000), file('b.txt', 3000), file('c.bin', 6 * 1024 * 1024), file('d.bin', 9 * 1024 * 1024)];
+  await p.setInputFiles('input[type=file]:not([webkitdirectory])', small);
+  await p.waitForSelector('.transfers', { timeout: 10000 });
+  ok((await p.locator('.transfer').count()) === 4, 'four files make four rows in the panel');
+  ok(/Uploading \d of 4/.test(await rowsText(p)), 'the panel says "Uploading n of 4"');
+  await waitDone(p, 4);
+  ok(/All transfers finished/.test(await rowsText(p)), 'the panel says all transfers finished');
+  ok((await p.locator('.transfer.done').first().innerText()).includes('Encrypted and uploaded'), 'a finished upload says "Encrypted and uploaded"');
+  await p.waitForTimeout(1500);
+  ok(await listed(p, 'd.bin') && await listed(p, 'a.txt'), 'the uploaded files are listed');
+
+  // 2. The app keeps working while a big file uploads (slow line).
+  const big = file('big.bin', 24 * 1024 * 1024);
+  let cdp = await throttle(p, 16 * 1024); // 16 Mbit/s: about 12 s for 24 MiB
+  await p.setInputFiles('input[type=file]:not([webkitdirectory])', big);
+  await p.waitForFunction(() => /MB of/.test(document.querySelector('.transfers')?.innerText || ''), null, { timeout: 30000 });
+  ok(/\/s · .* left/.test(await rowsText(p)), 'a running upload shows speed and time left');
+  const t0 = Date.now();
+  await p.click('button:has-text("New folder")');
+  await p.fill('#item-name', 'made-while-uploading');
+  await p.keyboard.press('Enter');
+  await p.waitForSelector('button[aria-label="More · made-while-uploading"]', { timeout: 30000 });
+  const stillRunning = (await p.locator('.transfer:not(.done)').count()) > 0;
+  ok(stillRunning, `a folder was made in ${Date.now() - t0} ms while the upload kept running`);
+
+  // 3. Cancel, then Try again.
+  await p.click('button[aria-label="Cancel · big.bin"]');
+  await p.waitForSelector('.transfer.cancelled', { timeout: 15000 });
+  ok(true, 'Cancel stops the upload and the row says Cancelled');
+  await unthrottle(cdp);
+  await p.waitForTimeout(1500);
+  ok(!(await listed(p, 'big.bin')), 'a cancelled upload is not listed');
+  const before = await doneCount(p);
+  await p.click('button[aria-label="Try again · big.bin"]');
+  await waitDone(p, before + 1);
+  await p.waitForTimeout(1500);
+  ok(await listed(p, 'big.bin'), 'Try again uploads it after all');
+
+  // 4. Download: checked, saved with the same bytes, row says so.
+  const [dl] = await Promise.all([p.waitForEvent('download', { timeout: 60000 }), pickDownload(p, 'big.bin')]);
+  const saved = await dl.path();
+  ok(sha(saved) === sha(big), 'the downloaded file has the same bytes (24 MiB)');
+  await p.waitForSelector('.transfer.done:has-text("Checked and downloaded")', { timeout: 10000 });
+  ok(true, 'a finished download says "Checked and downloaded"');
+
+  // 5. Offline: the download fails with a clear reason; Try again works.
+  await p.context().setOffline(true);
+  await pickDownload(p, 'c.bin');
+  await p.waitForSelector('.transfer.failed', { timeout: 30000 });
+  ok((await p.locator('.transfer.failed').innerText()).includes("Can't reach the server"), 'offline, the row says it can\'t reach the server');
+  await p.context().setOffline(false);
+  const [dl2] = await Promise.all([p.waitForEvent('download', { timeout: 60000 }), p.click('button[aria-label="Try again · c.bin"]')]);
+  ok(sha(await dl2.path()) === sha(small[2]), 'Try again downloads it with the same bytes');
+
+  // 6. Clear finished rows; the panel goes away.
+  await p.click('.transfers-head button[aria-label="Close"]');
+  ok((await p.locator('.transfers').count()) === 0, 'closing the panel clears finished transfers');
+
+  // 7. Leaving while a transfer runs asks first; Cancel all stops it.
+  cdp = await throttle(p, 4 * 1024);
+  await p.setInputFiles('input[type=file]:not([webkitdirectory])', big);
+  await p.waitForSelector('.transfers', { timeout: 10000 });
+  await p.waitForTimeout(500);
+  let asked = false;
+  p.once('dialog', async d => { asked = d.type() === 'beforeunload'; await d.dismiss(); });
+  await p.close({ runBeforeUnload: true });
+  await p.waitForTimeout(1000);
+  ok(asked, 'closing the tab during a transfer asks first');
+  await p.click('.transfers-head button[aria-label="Cancel all"]');
+  await p.click('.transfers-ask button:has-text("Cancel all")');
+  await p.waitForSelector('.transfer.cancelled', { timeout: 15000 });
+  ok(true, 'Cancel all stops the running upload');
+  await unthrottle(cdp);
+
+  ok(p.errors.filter(e => !/net::ERR|Failed to fetch|NetworkError|aborted/i.test(e)).length === 0, 'no page errors: ' + p.errors.join(' | ').slice(0, 300));
+  await b.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+  console.log(failed ? `${failed} FAILED` : 'all passed');
+  process.exit(failed ? 1 : 0);
+})().catch(e => { console.error(e); process.exit(1); });
