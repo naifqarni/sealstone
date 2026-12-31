@@ -646,3 +646,22 @@ pub fn human_size(lang: crate::i18n::Lang, n: u64) -> String {
         crate::i18n::Lang::Ar => format!("{} {unit_ar}", crate::i18n::digits(lang, &num)),
     }
 }
+
+#[cfg(test)]
+mod css_tests {
+    /// Three threads add blocks to one stylesheet; a lost closing brace
+    /// silently nests everything after it inside a media query.
+    #[test]
+    fn stylesheet_braces_balance() {
+        let css = include_str!("../../style/main.css");
+        let mut depth = 0i32;
+        for (n, line) in css.lines().enumerate() {
+            depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
+            assert!(depth >= 0, "extra closing brace at main.css line {}", n + 1);
+            if line.starts_with("@media") || line.starts_with("/* ----") {
+                assert_eq!(depth - line.matches('{').count() as i32, 0, "main.css line {} starts inside an unclosed block", n + 1);
+            }
+        }
+        assert_eq!(depth, 0, "main.css has an unclosed block");
+    }
+}

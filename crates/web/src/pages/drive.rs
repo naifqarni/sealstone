@@ -1213,7 +1213,8 @@ fn move_to_trash(app: AppState, ctx: Ctx, i: I18n, toasts: Toasts, items: Vec<It
             }
         }
         if !done.is_empty() {
-            if ctx.open_file.get_untracked().is_some_and(|f| done.iter().any(|d| d.id == f.id)) {
+            // The page may be gone by now (the person moved on): use try_*.
+            if ctx.open_file.try_get_untracked().flatten().is_some_and(|f| done.iter().any(|d| d.id == f.id)) {
                 ctx.open_file.try_set(None);
             }
             ctx.selected.try_update(|s| s.retain(|id| !done.iter().any(|d| d.id == *id)));

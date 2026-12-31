@@ -16,6 +16,15 @@ fn role_key(r: Role) -> K {
     }
 }
 
+/// What each role may do, in one line under the role picker.
+fn role_help(r: Role) -> K {
+    match r {
+        Role::Owner => K::OwnerHelp,
+        Role::Editor => K::EditorHelp,
+        Role::Viewer => K::ViewerHelp,
+    }
+}
+
 fn role_code(r: Role) -> &'static str {
     match r {
         Role::Owner => "owner",
@@ -113,6 +122,19 @@ pub fn People(space: Space, on_close: Callback<()>) -> impl IntoView {
     };
 
     let removing = RwSignal::new(None::<Member>);
+    // The question appears under the list: bring it into view and put focus
+    // on Cancel, the safe answer.
+    let confirm_box = NodeRef::<leptos::html::Div>::new();
+    Effect::new(move |_| {
+        if let Some(el) = confirm_box.get() {
+            el.scroll_into_view();
+            if let Some(b) = el.query_selector("button.secondary").ok().flatten() {
+                if let Ok(b) = wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(b) {
+                    let _ = b.focus();
+                }
+            }
+        }
+    });
     let do_remove = {
         let app = app.clone();
         let sid = sid.clone();
@@ -160,8 +182,9 @@ pub fn People(space: Space, on_close: Callback<()>) -> impl IntoView {
                     <label for="add-who" class="label">{tr(K::AddPerson)}</label>
                     <div class="hstack">
                         <input id="add-who" dir="ltr" autocomplete="off" spellcheck="false" autocapitalize="off"
+                            placeholder=move || i.t(K::UsernamePlaceholder) aria-describedby="add-who-hint"
                             prop:value=move || who.get() on:input=move |e| { who.set(event_target_value(&e)); found.set(None); }/>
-                        <select aria-label=move || i.t(K::People) on:change=move |e| role.set(role_from(&event_target_value(&e)))>
+                        <select aria-label=move || i.t(K::Role) on:change=move |e| role.set(role_from(&event_target_value(&e)))>
                             <option value="editor" selected=true>{tr(K::Editor)}</option>
                             <option value="viewer">{tr(K::Viewer)}</option>
                             <option value="owner">{tr(K::Owner)}</option>
@@ -170,6 +193,7 @@ pub fn People(space: Space, on_close: Callback<()>) -> impl IntoView {
                             {move || if busy.get() && found.get().is_none() { view! { <Spinner/> }.into_any() } else { i.t(K::Add).into_any() }}
                         </button>
                     </div>
+                    <p class="hint" id="add-who-hint">{move || i.t(role_help(role.get()))}</p>
                     <Show when=move || add_err.get().is_some()>
                         <p class="error-text" role="alert">{move || add_err.get().unwrap_or_default()}</p>
                     </Show>
@@ -199,9 +223,9 @@ pub fn People(space: Space, on_close: Callback<()>) -> impl IntoView {
                 </form>
             })}
             {(!owner).then(|| view! { <p class="muted small">{tr(K::OnlyOwners)}</p> })}
-            <Suspense fallback=|| view! { <div class="center pad"><Spinner/></div> }>
+            <Suspense fallback=|| view! { <crate::ui::SkeletonRows rows=2/> }>
                 {move || members.get().map(|r| match r {
-                    Err(e) => view! { <p class="error-text">{err_text(i, &e)}</p> }.into_any(),
+                    Err(e) => view! { <crate::ui::ErrorState text=err_text(i, &e) retry=Callback::new(move |_| reload.update(|n| *n += 1))/> }.into_any(),
                     Ok(list) => view! {
                         <ul class="member-list">
                             {list.into_iter().map(|m| {
@@ -220,7 +244,7 @@ pub fn People(space: Space, on_close: Callback<()>) -> impl IntoView {
                                         </div>
                                         {if owner && !m.you {
                                             view! {
-                                                <select aria-label={let n = n2.clone(); move || format!("{} · {}", i.t(K::People), n)}
+                                                <select aria-label={let n = n2.clone(); move || format!("{} · {}", i.t(K::Role), n)}
                                                     on:change={let n = n2.clone(); move |e| set_role.with_value(|f| f(n.clone(), role_from(&event_target_value(&e))))}>
                                                     {[Role::Owner, Role::Editor, Role::Viewer].into_iter().map(|r| view! {
                                                         <option value=role_code(r) selected=r == m.role>{tr(role_key(r))}</option>
@@ -240,7 +264,7 @@ pub fn People(space: Space, on_close: Callback<()>) -> impl IntoView {
                 })}
             </Suspense>
             {move || removing.get().map(|m| view! {
-                <div class="confirm" role="alertdialog" aria-labelledby="rm-title">
+                <div class="confirm" role="alertdialog" aria-labelledby="rm-title" node_ref=confirm_box>
                     <p class="strong" id="rm-title">{i.f(K::RemoveTitle, &[&m.username])}</p>
                     <p class="muted">{tr(K::RemoveBody)}</p>
                     <div class="actions">
