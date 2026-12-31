@@ -297,7 +297,10 @@ impl Writer {
 /// Makes a path unique among those already used (a folder and a file, or
 /// two picked items, can share a name): "a.txt" becomes "a (2).txt".
 pub fn unique(path: String, used: &mut std::collections::HashSet<String>) -> String {
-    if used.insert(path.clone()) {
+    // Compared without case: Windows and macOS file systems treat
+    // "Report.pdf" and "report.pdf" as one file, so one would overwrite
+    // the other when unzipped. The shown name keeps its case.
+    if used.insert(path.to_lowercase()) {
         return path;
     }
     let (dir, file) = match path.rfind('/') {
@@ -310,11 +313,23 @@ pub fn unique(path: String, used: &mut std::collections::HashSet<String>) -> Str
     };
     for n in 2.. {
         let p = format!("{dir}{stem} ({n}){ext}");
-        if used.insert(p.clone()) {
+        if used.insert(p.to_lowercase()) {
             return p;
         }
     }
     unreachable!()
+}
+
+/// A node name made safe for every extractor: the characters Windows
+/// refuses in names (< > : " | ? * \\) become "_", and so do trailing dots
+/// and spaces, which Windows drops. Only the name inside the zip changes.
+pub fn safe_name(name: &str) -> String {
+    let mut s: String = name.chars().map(|c| if matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\') { '_' } else { c }).collect();
+    let keep = s.trim_end_matches(['.', ' ']).len();
+    let cut = s.len() - keep;
+    s.truncate(keep);
+    s.extend(std::iter::repeat_n('_', cut));
+    s
 }
 
 #[cfg(test)]
@@ -424,5 +439,18 @@ mod tests {
         assert_eq!(unique("d/x".into(), &mut used), "d/x (2)");
         assert_eq!(unique(".env".into(), &mut used), ".env");
         assert_eq!(unique(".env".into(), &mut used), ".env (2)");
+        assert_eq!(unique("Report.PDF".into(), &mut used), "Report.PDF");
+        assert_eq!(unique("report.pdf".into(), &mut used), "report (2).pdf");
+        assert_eq!(unique("REPORT (2).pdf".into(), &mut used), "REPORT (2) (2).pdf");
+    }
+
+    #[test]
+    fn safe_names() {
+        assert_eq!(safe_name("a:b"), "a_b");
+        assert_eq!(safe_name("<x>|\"y\"?*\\"), "_x___y____");
+        assert_eq!(safe_name("notes. "), "notes__");
+        assert_eq!(safe_name("..."), "___");
+        assert_eq!(safe_name("ok.txt"), "ok.txt");
+        assert_eq!(safe_name("ملف.txt"), "ملف.txt");
     }
 }

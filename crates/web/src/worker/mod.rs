@@ -122,10 +122,10 @@ pub fn start() {
         let Some(req) = p::decode::<Request>(&bytes.to_vec()) else { return };
         let mut file = Reflect::get(&data, &"f".into()).unwrap_or(JsValue::UNDEFINED);
         // A download's stream port comes as the message's transferred port.
-        if matches!(req.cmd, Cmd::Download { .. } | Cmd::DownloadZip { .. }) {
-            if let Some(port) = e.ports().get(0).dyn_into::<web_sys::MessagePort>().ok() {
-                file = port.into();
-            }
+        if matches!(req.cmd, Cmd::Download { .. } | Cmd::DownloadZip { .. })
+            && let Ok(port) = e.ports().get(0).dyn_into::<web_sys::MessagePort>()
+        {
+            file = port.into();
         }
         match req.cmd {
             Cmd::Cancel { ticket } => {
@@ -1408,10 +1408,14 @@ fn zip_entries(s: &Session, sid: &[u8; 32], picked: &[[u8; 16]]) -> Result<Vec<(
             return Err(p::ClientError::Refused { code: "too_many_files".into(), message: String::new() });
         }
         let n = v.nodes.get(&id).ok_or(p::ClientError::Other("not found".into()))?;
-        if v.is_hidden(&n.id) || depth > 64 {
+        if v.is_hidden(&n.id) {
             continue;
         }
-        let path = zip::unique(format!("{dir}{}", n.name), &mut used);
+        if depth > 64 {
+            // Refused rather than skipped, so a zip is never quietly short.
+            return Err(p::ClientError::Refused { code: "too_many_files".into(), message: "folders are nested too deep".into() });
+        }
+        let path = zip::unique(format!("{dir}{}", zip::safe_name(&n.name)), &mut used);
         match &n.kind {
             NodeKind::File(vs) => {
                 let Some(last) = vs.last() else { continue };
