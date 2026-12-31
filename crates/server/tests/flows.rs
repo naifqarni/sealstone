@@ -90,6 +90,21 @@ async fn devices_reload_password_change_and_recovery() {
     let key = s.reload_key();
     let again = Session::resume(&d, cfg.clone(), &laptop, &key).await.unwrap();
     assert_eq!(again.username(), "sara");
+    // What the browser keeps is sealed to this session (REV-05): it opens
+    // while the session lasts, and not once it has ended.
+    let sealed = again.sealed_reload_key(&d).await.unwrap();
+    assert!(!sealed.windows(32).any(|w| w == key));
+    let back = Session::resume_sealed(&d, cfg.clone(), &laptop, &sealed).await.unwrap();
+    assert_eq!(back.username(), "sara");
+    {
+        let d3 = srv.device();
+        let mut s3 = ready(Session::login(&d3, cfg.clone(), "sara", PW, Some(&laptop)).await);
+        s3.sync_all(&d3).await.unwrap();
+        let sealed3 = s3.sealed_reload_key(&d3).await.unwrap();
+        assert!(Session::resume_sealed(&d3, cfg.clone(), &laptop, &sealed).await.is_err(), "another session's record");
+        s3.logout(&d3).await.unwrap();
+        assert!(Session::resume_sealed(&d3, cfg.clone(), &laptop, &sealed3).await.is_err(), "after sign-out");
+    }
     // Another browser's cookie doesn't open this device's bundle.
     let d2 = srv.device();
     let Login::NeedsApproval(mut pending) = Session::login(&d2, cfg.clone(), "sara", PW, None).await.unwrap() else { panic!("new browser must need approval") };

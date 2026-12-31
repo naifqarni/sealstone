@@ -489,15 +489,21 @@ async fn with_session<R>(f: impl AsyncFnOnce(&mut Session) -> Result<R, p::Clien
     r
 }
 
-/// Saves what reopens the account after a page reload (with the session
-/// cookie and this device's sealed keys).
+/// Saves what reopens the account after a page reload: the reload key,
+/// sealed under this device's secret and a secret the server gives only
+/// while this session lasts, so a copied browser profile opens nothing once
+/// the session ends (REV-05). The key itself is never stored.
 async fn save_reload(s: &Session) {
     let key = s.reload_key();
+    let Ok(sealed) = s.sealed_reload_key(&Fetch::new()).await else {
+        // Without it a reload just asks for the password again.
+        let _ = store::delete("reload").await;
+        return;
+    };
     let mut rec = s.username().as_bytes().to_vec();
     rec.push(0);
-    rec.extend_from_slice(&key);
+    rec.extend_from_slice(&sealed);
     let _ = store::put("reload", &rec).await;
-    rec.iter_mut().for_each(|b| *b = 0);
     STATE.with(|st| st.borrow_mut().reload_key = Some(key));
 }
 
@@ -620,10 +626,14 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
             let Ok(Some(rec)) = store::get("reload").await else { return Ok(Reply::Account(None)) };
             let Some(split) = rec.iter().position(|&b| b == 0) else { return Ok(Reply::Account(None)) };
             let user = String::from_utf8_lossy(&rec[..split]).into_owned();
-            let Ok(key) = <[u8; 32]>::try_from(&rec[split + 1..]) else { return Ok(Reply::Account(None)) };
+            let sealed = &rec[split + 1..];
             let Some(device) = load_device(&user).await else { return Ok(Reply::Account(None)) };
-            match Session::resume(t, config()?, &device, &key).await {
+            match Session::resume_sealed(t, config()?, &device, sealed).await {
                 Ok(s) => Ok(Reply::Account(Some(opened(s, false).await?))),
+                // Only a record that can't open, or a session that ended, is
+                // dropped: a bad connection keeps it for the next try.
+                Err(core::ClientError::Network(_)) => Err(p::ClientError::Offline),
+                Err(core::ClientError::Server { status, .. }) if status >= 500 => Err(p::ClientError::Offline),
                 Err(_) => {
                     let _ = store::delete("reload").await;
                     Ok(Reply::Account(None))
