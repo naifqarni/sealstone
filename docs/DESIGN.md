@@ -150,7 +150,10 @@ Every signature and KDF use carries a `sealstone/v1/...` label.
   the member was an owner.
   The owner's device also suspends the member at once (removes the old
   keys, which the recovery bundle opens too; SEAL-44); `let_back_in`
-  re-adds the new keys with the old role. Limits: until some owner's
+  re-adds the new keys with the old role. Like any re-add, it hands over
+  every epoch key, including those from while the person was out, because
+  newcomers get the full keyring: letting someone back in shows them what
+  was added while they were suspended. Limits: until some owner's
   device syncs, new files still reach the old keys; the held card lives in
   that owner's session only (other owners see a plain removal).
 * A device removed and later added back replays the space with the keys

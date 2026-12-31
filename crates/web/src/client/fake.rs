@@ -580,7 +580,7 @@ impl DriveClient for FakeClient {
 
     async fn integrity(&self, space: &str) -> Result<Integrity> {
         self.role(space)?;
-        Ok(Integrity { ok: true, witnesses_signed: 3, witnesses_total: 3, checked: now(), pending: 0, refused: vec![] })
+        Ok(Integrity { ok: true, witnesses_signed: 3, witnesses_total: 3, checked: now(), pending: 0, refused: vec![], single_witness: false })
     }
 
     async fn members(&self, space: &str) -> Result<Vec<Member>> {

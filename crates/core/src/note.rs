@@ -389,6 +389,13 @@ impl TrustPolicy {
         split.min(self.audit_quorum.saturating_sub(1))
     }
 
+    /// True when one colluding witness, with the server, can hide changes
+    /// (for example a single auditing witness). Say so wherever the policy
+    /// is shown.
+    pub fn single_point_of_trust(&self) -> bool {
+        self.colluders_tolerated() == 0
+    }
+
     /// Requires `audit_quorum` of the named auditing witnesses to cosign.
     pub fn with_auditors(mut self, auditors: Vec<String>, audit_quorum: usize) -> Result<Self, Error> {
         self.auditors = auditors;
@@ -405,6 +412,11 @@ impl TrustPolicy {
         }
         if self.audit_quorum > self.auditors.len() {
             return Err(Error::Invalid("audit quorum is not satisfiable"));
+        }
+        // One auditor and the server can pass a false map (REV-06): when two
+        // or more are named, require at least two of them.
+        if self.auditors.len() >= 2 && self.audit_quorum == 1 {
+            return Err(Error::Invalid("with two or more auditors, at least two must cosign"));
         }
         if self.log.kind != VerifierKind::Ed25519 {
             return Err(Error::Invalid("the log key must be a note signing key"));
@@ -624,6 +636,12 @@ mod tests {
         assert!(strict.verify(&n.to_string(), now).is_ok());
         assert!(policy.clone().with_auditors(vec!["nobody.example".into()], 1).is_err());
         assert!(policy.clone().with_auditors(vec!["w2.example".into()], 2).is_err());
+        // One auditor: allowed, but marked as a single point of trust.
+        assert!(strict.single_point_of_trust());
+        // Two or more auditors need at least two cosigning (REV-06).
+        assert!(policy.clone().with_auditors(vec!["w1.example".into(), "w2.example".into()], 1).is_err());
+        let two = policy.clone().with_auditors(vec!["w1.example".into(), "w2.example".into()], 2).unwrap();
+        assert_eq!(two.audit_quorum, 2);
     }
 
     #[test]
