@@ -4,7 +4,7 @@ use crate::app::use_app;
 use crate::client::{Role, Space};
 use crate::i18n::{K, err_text, tr, use_i18n};
 use crate::ui::icons::{I, Icon};
-use crate::ui::{Field, Modal, Spinner, Toasts};
+use crate::ui::{Field, Modal, Spinner, Toasts, dismissable, menu_keys};
 use leptos::prelude::*;
 use leptos_router::components::A;
 use leptos_router::hooks::{use_location, use_navigate};
@@ -42,8 +42,17 @@ pub fn Shell(children: Children) -> impl IntoView {
         }
     };
     let (so1, so2) = (sign_out.clone(), sign_out.clone());
-    let close_menus = window_event_listener(leptos::ev::click, move |_| out_menu.set(false));
-    on_cleanup(move || close_menus.remove());
+    let out_wrap = NodeRef::<leptos::html::Div>::new();
+    dismissable(out_menu, out_wrap);
+    // Say so when the connection drops, instead of letting changes fail
+    // one by one.
+    let online = RwSignal::new(web_sys::window().map(|w| w.navigator().on_line()).unwrap_or(true));
+    let on_up = window_event_listener(leptos::ev::online, move |_| online.set(true));
+    let on_down = window_event_listener(leptos::ev::offline, move |_| online.set(false));
+    on_cleanup(move || {
+        on_up.remove();
+        on_down.remove();
+    });
     let link = move |s: Space| {
         let href = format!("/s/{}", s.id);
         let h2 = href.clone();
@@ -94,13 +103,13 @@ pub fn Shell(children: Children) -> impl IntoView {
                         <span class="nav-label" dir="ltr">{username}</span>
                         <I icon=Icon::Gear/>
                     </A>
-                    <div class="menu-wrap up">
+                    <div class="menu-wrap up" node_ref=out_wrap>
                         <button class="nav-item" aria-haspopup="menu" aria-expanded=move || out_menu.get().to_string()
-                            on:click=move |e| { e.stop_propagation(); out_menu.update(|o| *o = !*o) }>
+                            on:click=move |_| out_menu.update(|o| *o = !*o)>
                             <I icon=Icon::SignOut/><span class="nav-label">{tr(K::SignOut)}</span>
                         </button>
                         <Show when=move || out_menu.get()>
-                            <div class="menu" role="menu">
+                            <div class="menu" role="menu" on:keydown=menu_keys>
                                 <button role="menuitem" on:click={let f = so1.clone(); move |_| f(false)}><I icon=Icon::SignOut/>{tr(K::SignOut)}</button>
                                 <button role="menuitem" class="danger" on:click={let f = so2.clone(); move |_| f(true)}><I icon=Icon::Trash/>{tr(K::SignOutForget)}</button>
                             </div>
@@ -109,6 +118,9 @@ pub fn Shell(children: Children) -> impl IntoView {
                 </div>
             </nav>
             <div class="main">
+                <Show when=move || !online.get()>
+                    <div class="banner offline" role="status"><I icon=Icon::Offline/><span>{tr(K::Offline)}</span></div>
+                </Show>
                 <button class="ghost icon-only menu-button" on:click=move |_| nav_open.set(true) aria-label=move || i.t(K::Menu)>
                     <I icon=Icon::Menu/>
                 </button>
