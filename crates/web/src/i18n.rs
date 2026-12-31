@@ -168,6 +168,8 @@ strings! {
     NoPreviewBody => "Files of this type stay closed in the browser, so nothing inside them can run in this page.", "تبقى ملفات هذا النوع مغلقة في المتصفح، فلا يعمل شيء بداخلها في هذه الصفحة.";
     ModifiedBy => "By", "بواسطة";
     DecryptedHere => "Decrypted in this browser only", "فُكّ تشفيره في هذا المتصفح فقط";
+    BrokenSpace => "Failed its security check", "لم تجتز فحص الأمان";
+    BrokenSpaceHint => "This space's history didn't check out, so its files stay closed. Open it to see why.", "لم يجتز سجل هذه المساحة الفحص، لذا تبقى ملفاتها مغلقة. افتحها لترى السبب.";
     TryAgain => "Try again", "حاول مجددًا";
     Opening => "Opening Sealstone…", "جارٍ فتح Sealstone…";
     Offline => "You're offline. Changes will fail until the connection is back.", "أنت غير متصل. ستفشل التغييرات حتى يعود الاتصال.";
