@@ -5,6 +5,7 @@
 // Run against tests/e2e/stack.sh: NO_PROXY=127.0.0.1 node tests/e2e/rotation.js
 // (adapted from the web thread's key-rotation-flow.js, with assertions).
 const { chromium } = require('playwright');
+const { shareFolder } = require('./lib');
 const BASE = process.env.SEALSTONE_URL || 'http://127.0.0.1:8080';
 let failed = 0;
 const ok = (c, m) => { console.log((c ? 'ok   ' : 'FAIL ') + m); if (!c) failed++; };
@@ -38,13 +39,9 @@ const PW = 'quiet lantern orbit seventy';
   var q = await (await mk()).newPage(); watch(q, 'B');
   const codeB = await signup(q, B); step('signed up ' + B);
   // A shares a space with B
-  await p.click('.nav-empty'); await p.fill('#space-name', T('Finance','المالية')); await p.click('.modal button[type=submit]');
-  await p.waitForSelector('.toolbar-actions'); await p.waitForTimeout(800);
+  await shareFolder(p, T('Finance','المالية'), B);
   await p.setInputFiles('input[type=file]', [{ name: 'q4-report.txt', mimeType: 'text/plain', buffer: Buffer.from('Q4 numbers') }]);
-  await p.waitForSelector('.row:has-text("q4-report")', {timeout: 60000});
-  await p.click('.toolbar-actions button.secondary >> nth=0'); await p.waitForSelector('.people');
-  await p.fill('#add-who', B); await p.click('.add-person button[type=submit]'); await p.waitForSelector('.found', {timeout: 30000});
-  await p.click('.found .actions .primary'); await p.waitForTimeout(2500); await p.keyboard.press('Escape'); step('shared with ' + B);
+  await p.waitForSelector('.row:has-text("q4-report")', {timeout: 60000}); step('shared with ' + B);
   // A's second browser
   const r = await (await mk()).newPage(); watch(r, 'A2');
   await r.goto(BASE+'/signin'); await r.waitForSelector('#username');
@@ -69,7 +66,7 @@ const PW = 'quiet lantern orbit seventy';
   await q.waitForSelector('.banner.warn', {timeout: 30000}).then(() => ok(true, 'the contact is told about the key change')).catch(() => ok(false, 'the contact is told about the key change'));
   await shot(q, '04-b-banner');
   // B can still read the space after the move to new keys
-  await q.click(`.nav-item:has-text("${T('Finance','المالية')}")`);
+  await q.goto(BASE+'/shared'); await q.click(`.row-main:has-text("${T('Finance','المالية')}")`, {timeout: 30000});
   await q.waitForSelector('.row:has-text("q4-report")', {timeout: 30000}); await q.click('.row-main:has-text("q4-report")'); await q.waitForSelector('.preview pre', {timeout: 30000});
   ok((await q.textContent('.preview pre')).includes('Q4'), 'the contact still reads the shared file after the move to new keys'); await q.click('.preview header button');
   if (await q.$('.banner.warn')) { await q.click('.banner.warn'); await q.waitForSelector('#key-changes', {timeout: 30000}); await shot(q, '05-b-key-changes');
@@ -96,12 +93,12 @@ const PW = 'quiet lantern orbit seventy';
   await q.fill('#group', groups[parseInt(body.match(/\d+/)[0])-1]); await q.click('.recovery form button[type=submit]');
   await q.waitForSelector('.drive', {timeout: 30000});
   await p.goto(BASE+'/'); await p.waitForSelector('.drive', {timeout: 30000});
-  await p.click(`.nav-item:has-text("${T('Finance','المالية')}")`); await p.waitForSelector('.row:has-text("q4-report")', {timeout: 30000});
+  await p.click(`.row-main:has-text("${T('Finance','المالية')}")`); await p.waitForSelector('.row:has-text("q4-report")', {timeout: 30000});
   await p.setInputFiles('input[type=file]', [{ name: 'after.txt', mimeType: 'text/plain', buffer: Buffer.from('after recovery') }]);
   await p.waitForSelector('.row:has-text("after.txt")', {timeout: 60000}); step('A uploaded after B recovered');
   // Before the owner lets her back in, the recovered member can't read what's new.
-  await q.goto(BASE+'/'); await q.waitForSelector('.drive', {timeout: 30000}); await q.waitForTimeout(3000);
-  const fin = await q.$(`.nav-item:has-text("${T('Finance','المالية')}")`);
+  await q.goto(BASE+'/shared'); await q.waitForSelector('.drive', {timeout: 30000}); await q.waitForTimeout(3000);
+  const fin = await q.$(`.row-main:has-text("${T('Finance','المالية')}")`);
   let sees = false;
   if (fin) { await fin.click(); await q.waitForTimeout(4000); sees = !!(await q.$('.row:has-text("after.txt")')); }
   ok(!sees, 'a recovered member is held out of the shared space until an owner lets her back in');
@@ -109,8 +106,8 @@ const PW = 'quiet lantern orbit seventy';
   await shot(p, '08-a-held-banner');
   await p.goto(BASE+'/settings#held'); await p.waitForSelector('#held', {timeout: 30000}); await shot(p, '09-held-card');
   await p.click('#held button.secondary'); await p.waitForSelector('#held', {state: 'detached', timeout: 90000}); step('A let B back in');
-  await q.goto(BASE+'/'); await q.waitForSelector('.drive', {timeout: 30000});
-  await q.click(`.nav-item:has-text("${T('Finance','المالية')}")`); await q.waitForSelector('.row:has-text("after.txt")', {timeout: 30000});
+  await q.goto(BASE+'/shared'); await q.waitForSelector('.drive', {timeout: 30000});
+  await q.click(`.row-main:has-text("${T('Finance','المالية')}")`); await q.waitForSelector('.row:has-text("after.txt")', {timeout: 30000});
   await q.click('.row-main:has-text("after.txt")'); await q.waitForSelector('.preview pre', {timeout: 30000});
   ok((await q.textContent('.preview pre')).includes('after recovery'), 'after being let back in, the member reads the new file');
   ok(errs.length === 0, 'no console errors (' + errs.slice(0, 4).join(' | ') + ')');

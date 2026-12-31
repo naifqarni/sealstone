@@ -609,6 +609,29 @@ pub struct AppendResult {
     pub log_index: u64,
 }
 
+/// `POST /spaces/{id}/blobs/copy`: copies chunks the caller may read in
+/// `from` into this space (which the caller may write), so a file can move
+/// between spaces without its encrypted bytes travelling twice. It gives no
+/// one anything they couldn't do by downloading and uploading the chunks.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct CopyBlobs {
+    #[serde(with = "fixed")]
+    pub from: [u8; 32],
+    pub blobs: Vec<Blob32>,
+}
+
+/// Most chunks one copy request may name.
+pub const MAX_COPY_BLOBS: usize = 256;
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Blob32(#[serde(with = "fixed")] pub [u8; 32]);
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct CopyBlobsResult {
+    /// Chunks newly stored here (the rest were here already).
+    pub copied: u64,
+}
+
 // ---------------------------------------------------------------------------
 // Transparency log reads
 // ---------------------------------------------------------------------------

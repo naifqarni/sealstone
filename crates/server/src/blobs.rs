@@ -10,11 +10,21 @@ use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 
 use crate::acl::{self, Role};
+use crate::body::Pc;
 use crate::error::{ApiError, ApiResult};
 use crate::limits;
 use crate::session::Device;
 use crate::state::AppState;
+use sealstone_core::api;
 use sealstone_core::content::MAX_BLOB_BYTES as MAX_BLOB;
+
+/// Locks are taken space first, then account, as an append takes them: the
+/// other order (account, then the space row the new blob row refers to)
+/// deadlocks against an append to the same space.
+async fn lock_space(tx: &mut sqlx::PgConnection, space: &[u8; 32]) -> ApiResult<()> {
+    sqlx::query("SELECT 1 FROM spaces WHERE id = $1 FOR KEY SHARE").bind(&space[..]).fetch_optional(&mut *tx).await?;
+    Ok(())
+}
 
 /// PUT /api/v1/spaces/{space}/blobs/{blob}
 pub async fn put(State(state): State<AppState>, Device(s): Device, Path((space_hex, blob_hex)): Path<(String, String)>, body: Body) -> ApiResult<StatusCode> {
@@ -53,6 +63,7 @@ pub async fn put(State(state): State<AppState>, Device(s): Device, Path((space_h
 
     // Reserve quota on the space's billing account first, atomically.
     let mut tx = state.db.begin().await?;
+    lock_space(&mut tx, &space).await?;
     let reserved: Option<(i64,)> = sqlx::query_as(
         "UPDATE accounts SET storage_used = storage_used + $2
           WHERE id = (SELECT billing_account FROM spaces WHERE id = $1)
@@ -84,6 +95,73 @@ pub async fn put(State(state): State<AppState>, Device(s): Device, Path((space_h
     state.blobs.put(&space, &blob, Bytes::from(buf)).await?;
     tx.commit().await?;
     Ok(StatusCode::CREATED)
+}
+
+/// POST /api/v1/spaces/{space}/blobs/copy
+///
+/// Copies chunks from a space the caller can read into one they can write,
+/// so a file moves between spaces (sharing an item makes a space for it)
+/// without its ciphertext travelling twice. Same rules as downloading each
+/// chunk and uploading it again: read access to `from`, write access here,
+/// and the quota of this space's billing account pays.
+pub async fn copy(
+    State(state): State<AppState>,
+    Device(s): Device,
+    Path(space_hex): Path<String>,
+    Pc(req): Pc<api::CopyBlobs>,
+) -> ApiResult<Pc<api::CopyBlobsResult>> {
+    let space = acl::parse_id(&space_hex)?;
+    limits::check(&state.limits.writes_per_account, &s.account_id)?;
+    if req.blobs.is_empty() || req.blobs.len() > api::MAX_COPY_BLOBS {
+        return Err(ApiError::BadRequest("name 1 to 256 chunks"));
+    }
+    if req.from == space {
+        return Err(ApiError::BadRequest("copy from another space"));
+    }
+    if !acl::can_write(acl::role(&state.db, &space, s.account_id).await?) {
+        return Err(ApiError::Forbidden);
+    }
+    // Not a member of the source: the same answer as for a space that doesn't exist.
+    acl::role(&state.db, &req.from, s.account_id).await?;
+    let mut copied = 0u64;
+    for api::Blob32(blob) in req.blobs {
+        let src: Option<(i64,)> =
+            sqlx::query_as("SELECT size FROM blobs WHERE space_id = $1 AND blob_id = $2").bind(&req.from[..]).bind(&blob[..]).fetch_optional(&state.db).await?;
+        let Some((size,)) = src else { return Err(ApiError::NotFound) };
+        let mut tx = state.db.begin().await?;
+        lock_space(&mut tx, &space).await?;
+        let reserved: Option<(i64,)> = sqlx::query_as(
+            "UPDATE accounts SET storage_used = storage_used + $2
+              WHERE id = (SELECT billing_account FROM spaces WHERE id = $1)
+                AND storage_used + $2 <= storage_quota
+            RETURNING id",
+        )
+        .bind(&space[..])
+        .bind(size)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if reserved.is_none() {
+            return Err(ApiError::QuotaExceeded);
+        }
+        let inserted = sqlx::query("INSERT INTO blobs (space_id, blob_id, size, uploader) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING")
+            .bind(&space[..])
+            .bind(&blob[..])
+            .bind(size)
+            .bind(s.account_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if inserted == 0 {
+            // Already here: nothing to copy or charge.
+            tx.rollback().await?;
+            continue;
+        }
+        // As in put: the object exists before its row is committed.
+        state.blobs.copy(&req.from, &space, &blob).await?;
+        tx.commit().await?;
+        copied += 1;
+    }
+    Ok(Pc(api::CopyBlobsResult { copied }))
 }
 
 /// GET /api/v1/spaces/{space}/blobs/{blob}

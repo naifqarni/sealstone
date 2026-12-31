@@ -4,6 +4,7 @@ pub mod device;
 pub mod drive;
 pub mod settings;
 pub mod share;
+pub mod shared;
 pub mod shell;
 pub mod trash;
 

@@ -13,6 +13,8 @@ struct Node {
     parent: Option<Id>,
     bytes: Vec<u8>,
     trashed: bool,
+    /// In My files: stands for a shared item (`item.space`, `item.id`).
+    link: bool,
 }
 
 struct SpaceRec {
@@ -419,11 +421,95 @@ impl DriveClient for FakeClient {
         Ok(sp)
     }
 
+    async fn shared_with_me(&self) -> Result<Vec<Item>> {
+        self.wait().await;
+        let me = self.me()?;
+        let st = self.st.borrow();
+        let mut out = vec![];
+        for s in st.spaces.iter().filter(|s| !s.space.personal) {
+            let Some((_, role)) = s.members.iter().find(|(u, _)| *u == me) else { continue };
+            let by = s.members.iter().find(|(_, r)| *r == Role::Owner).map(|(u, _)| u.clone()).unwrap_or_default();
+            if by == me {
+                continue;
+            }
+            let info = Shared { people: s.members.len() - 1, by, role: *role, broken: false };
+            let tops: Vec<&Node> = s.nodes.values().filter(|n| n.parent.is_none()).collect();
+            match tops.as_slice() {
+                [] => {}
+                [one] if one.trashed => {}
+                [one] => out.push(Item { shared: Some(info), ..one.item.clone() }),
+                _ => out.push(Item {
+                    id: String::new(),
+                    space: s.space.id.clone(),
+                    name: s.space.name.clone(),
+                    kind: ItemKind::Folder,
+                    modified: 0,
+                    modified_by: String::new(),
+                    shared: Some(info),
+                }),
+            }
+        }
+        Ok(out)
+    }
+
+    async fn share_item(&self, item: &Item, username: &str, role: Role) -> Result<Space> {
+        self.wait().await;
+        let me = self.me()?;
+        if username == me || !self.st.borrow().accounts.contains_key(username) {
+            return Err(ClientError::UnknownPerson);
+        }
+        let sid = self.id();
+        let mut st = self.st.borrow_mut();
+        let personal = st.spaces.iter_mut().find(|s| s.space.id == item.space && s.space.personal).ok_or(ClientError::NotAllowed)?;
+        // The item and everything in it move to a space of their own.
+        let mut ids = vec![item.id.clone()];
+        let mut i = 0;
+        while i < ids.len() {
+            let d = ids[i].clone();
+            ids.extend(personal.nodes.values().filter(|n| n.parent.as_deref() == Some(d.as_str())).map(|n| n.item.id.clone()));
+            i += 1;
+        }
+        let mut moved = BTreeMap::new();
+        let mut parent = None;
+        for id in ids {
+            if let Some(mut n) = personal.nodes.remove(&id) {
+                if n.link {
+                    return Err(ClientError::NotAllowed);
+                }
+                n.item.space = sid.clone();
+                if id == item.id {
+                    parent = n.parent.take();
+                }
+                moved.insert(id, n);
+            }
+        }
+        let mut link_item = item.clone();
+        link_item.space = sid.clone();
+        personal.nodes.insert(item.id.clone(), Node { item: link_item, parent, bytes: vec![], trashed: false, link: true });
+        let sp = Space { id: sid, name: item.name.clone(), personal: false, your_role: Role::Owner, member_count: 2, broken: false };
+        st.spaces.push(SpaceRec { space: sp.clone(), members: vec![(me, Role::Owner), (username.into(), role)], nodes: moved });
+        Ok(sp)
+    }
+
     async fn list(&self, space: &str, folder: Option<&str>) -> Result<Vec<Item>> {
         self.wait().await;
         self.role(space)?;
-        let mut v =
-            self.with_space(space, |s| s.nodes.values().filter(|n| n.parent.as_deref() == folder && !n.trashed).map(|n| n.item.clone()).collect::<Vec<_>>())?;
+        let raw = self.with_space(space, |s| s.nodes.values().filter(|n| n.parent.as_deref() == folder && !n.trashed).cloned().collect::<Vec<_>>())?;
+        let me = self.me()?;
+        let mut v = vec![];
+        for n in raw {
+            if !n.link {
+                v.push(n.item);
+                continue;
+            }
+            // A link shows the shared item as it is in its space.
+            let st = self.st.borrow();
+            let Some(sp) = st.spaces.iter().find(|s| s.space.id == n.item.space) else { continue };
+            let Some(top) = sp.nodes.get(&n.item.id).filter(|t| !t.trashed) else { continue };
+            let mut it = top.item.clone();
+            it.shared = Some(Shared { people: sp.members.iter().filter(|(u, _)| *u != me).count(), by: me.clone(), role: Role::Owner, broken: false });
+            v.push(it);
+        }
         v.sort_by(|a, b| b.is_folder().cmp(&a.is_folder()).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
         Ok(v)
     }
@@ -435,10 +521,17 @@ impl DriveClient for FakeClient {
             let mut cur = folder.map(String::from);
             while let Some(id) = cur {
                 let Some(n) = s.nodes.get(&id) else { break };
-                out.push(Crumb { id: Some(id.clone()), name: n.item.name.clone() });
+                out.push(Crumb { id: Some(id.clone()), name: n.item.name.clone(), space: None, shared_root: false });
                 cur = n.parent.clone();
             }
-            out.push(Crumb { id: None, name: s.space.name.clone() });
+            if s.space.personal {
+                out.push(Crumb { id: None, name: s.space.name.clone(), space: None, shared_root: false });
+            } else if s.nodes.values().filter(|n| n.parent.is_none()).count() == 1 {
+                // A shared item: its path starts in My files or Shared with me.
+                out.push(Crumb { id: None, name: "Shared with me".into(), space: None, shared_root: true });
+            } else {
+                out.push(Crumb { id: None, name: s.space.name.clone(), space: None, shared_root: false });
+            }
             out.reverse();
             out
         })
@@ -453,8 +546,8 @@ impl DriveClient for FakeClient {
             if s.nodes.values().any(|n| !n.trashed && n.parent.as_deref() == parent && n.item.name == name) {
                 return Err(ClientError::NameTaken);
             }
-            let item = Item { id: id.clone(), space: space.into(), name: name.into(), kind: ItemKind::Folder, modified: now(), modified_by: me };
-            s.nodes.insert(id, Node { item: item.clone(), parent: parent.map(String::from), bytes: vec![], trashed: false });
+            let item = Item { id: id.clone(), space: space.into(), name: name.into(), kind: ItemKind::Folder, modified: now(), modified_by: me, shared: None };
+            s.nodes.insert(id, Node { item: item.clone(), parent: parent.map(String::from), bytes: vec![], trashed: false, link: false });
             Ok(item)
         })?
     }
@@ -478,8 +571,9 @@ impl DriveClient for FakeClient {
                 kind: ItemKind::File { size: bytes.len() as u64, mime: mime.into() },
                 modified: now(),
                 modified_by: me,
+                shared: None,
             };
-            s.nodes.insert(id, Node { item: item.clone(), parent: parent.map(String::from), bytes, trashed: false });
+            s.nodes.insert(id, Node { item: item.clone(), parent: parent.map(String::from), bytes, trashed: false, link: false });
             item
         })
     }
@@ -508,6 +602,16 @@ impl DriveClient for FakeClient {
 
     async fn move_to(&self, item: &Item, folder: Option<&str>) -> Result<()> {
         self.wait().await;
+        // A shared item in My files moves by its link.
+        {
+            let mut st = self.st.borrow_mut();
+            for s in st.spaces.iter_mut().filter(|s| s.space.personal) {
+                if let Some(n) = s.nodes.get_mut(&item.id).filter(|n| n.link && n.item.space == item.space) {
+                    n.parent = folder.map(String::from);
+                    return Ok(());
+                }
+            }
+        }
         self.can_write(&item.space)?;
         self.with_space(&item.space, |s| {
             // Refuse moving a folder into itself or below itself.

@@ -2286,6 +2286,109 @@ impl Session {
         Ok(())
     }
 
+    // ----- sharing an item ---------------------------------------------------
+
+    /// Sends a batch (or a single change) of content changes.
+    pub async fn content_batch<T: Transport>(&mut self, t: &T, id: &SpaceId, ops: Vec<ContentOp>) -> Result<()> {
+        for op in space::into_batches(ops) {
+            self.content(t, id, op).await?;
+        }
+        Ok(())
+    }
+
+    /// Copies chunks this account may read in `from` into `to` on the
+    /// server, without downloading them.
+    pub async fn copy_blobs<T: Transport>(&self, t: &T, from: &SpaceId, to: &SpaceId, blobs: &BTreeSet<Hash>) -> Result<()> {
+        let all: Vec<api::Blob32> = blobs.iter().map(|b| api::Blob32(*b)).collect();
+        for part in all.chunks(api::MAX_COPY_BLOBS) {
+            let _: api::CopyBlobsResult = call(t, &format!("/spaces/{}/blobs/copy", hex(to)), &api::CopyBlobs { from: *from, blobs: part.to_vec() }).await?;
+        }
+        Ok(())
+    }
+
+    /// Shares an item of the personal space: it becomes the one item of a
+    /// new space (only this account in it, for now), and a link takes its
+    /// place, so it stays where it was. File keys and chunks are reused, so
+    /// nothing is encrypted or uploaded again; the new space has its own
+    /// keys and history, which is what members get. Items in its trash stay
+    /// in the personal space's trash. Returns the new space and the item's
+    /// id there.
+    pub async fn share_item<T: Transport>(&mut self, t: &T, personal: &SpaceId, node: NodeId) -> Result<(SpaceId, NodeId)> {
+        if !self.is_personal(personal) {
+            return Err(ClientError::NotAllowed { code: "not_personal", message: "Only items in your own files can be shared this way." });
+        }
+        self.sync_space(t, personal).await?;
+        let v = &self.spaces[personal].view;
+        let n = v.nodes.get(&node).filter(|_| !v.is_hidden(&node)).ok_or(ClientError::NotFound)?.clone();
+        if matches!(n.kind, NodeKind::Link { .. }) {
+            return Err(ClientError::NotAllowed { code: "already_shared", message: "This is already shared." });
+        }
+        let holds_shared = |_| ClientError::NotAllowed { code: "holds_shared", message: "Something inside is already shared." };
+        let plan = space::copy_plan(v, node, None, &n.name, false).map_err(holds_shared)?;
+
+        // Trashed items inside it stay behind, in the trash, at the top
+        // (where restoring something whose folder is gone puts it anyway).
+        let mut keep: Vec<space::CopyPlan> = Vec::new();
+        let mut taken = BTreeSet::new();
+        if n.parent.is_none() {
+            taken.insert(n.name.to_lowercase());
+        }
+        let mut stack = vec![node];
+        while let Some(f) = stack.pop() {
+            for c in v.children(Some(f)) {
+                if c.trashed {
+                    let name = space::free_name(v, None, &c.name, &taken);
+                    let mut p = space::copy_plan(v, c.id, None, &name, true).map_err(holds_shared)?;
+                    p.ops.push(ContentOp::Trash { id: p.top });
+                    keep.push(p);
+                } else if c.kind == NodeKind::Folder {
+                    stack.push(c.id);
+                }
+            }
+        }
+
+        // 1. The new space, its content, its chunks.
+        let (e, _) = space::create_space(&self.account, &n.name, false)?;
+        let sid = e.header.space;
+        let _: api::AppendResult = call(t, &format!("/spaces/{}/entries", hex(&sid)), &api::AppendEntry { entry: e.encode(), acl: None }).await?;
+        self.sync_space(t, &sid).await?;
+        let filled = async {
+            self.copy_blobs(t, personal, &sid, &plan.blobs).await?;
+            self.content_batch(t, &sid, plan.ops.clone()).await
+        }
+        .await;
+        if let Err(e) = filled {
+            // Best effort: the empty space shows nowhere; its chunks cost space.
+            for b in &plan.blobs {
+                let _ = t.delete(&format!("/spaces/{}/blobs/{}", hex(&sid), hex(b))).await;
+            }
+            return Err(e);
+        }
+
+        // 2. In one change, the item goes and the link comes in its place.
+        let link: NodeId = crypto::random();
+        self.content(
+            t,
+            personal,
+            ContentOp::Batch(vec![
+                ContentOp::Trash { id: node },
+                ContentOp::Link { id: link, parent: n.parent.map(Parent), name: n.name.clone(), space: sid, node: plan.top },
+            ]),
+        )
+        .await?;
+
+        // 3. Its trashed items back in the trash, then the old copy gone.
+        let mut rest: Vec<ContentOp> = keep.into_iter().flat_map(|p| p.ops).collect();
+        rest.push(ContentOp::Purge { id: node });
+        let before = self.spaces[personal].view.live_blobs();
+        self.content_batch(t, personal, rest).await?;
+        let after = self.spaces[personal].view.live_blobs();
+        for b in before.difference(&after) {
+            let _ = t.delete(&format!("/spaces/{}/blobs/{}", hex(personal), hex(b))).await;
+        }
+        Ok((sid, plan.top))
+    }
+
     // ----- files ----------------------------------------------------------
 
     /// Starts an upload of `size` bytes; feed chunks of [`CHUNK_SIZE`] to

@@ -1,10 +1,10 @@
-//! The signed-in frame: sidebar with spaces, and the main area.
+//! The signed-in frame: sidebar (My files, Shared with me), and the main area.
 
 use crate::app::use_app;
 use crate::client::{Role, Space};
-use crate::i18n::{K, err_text, tr, use_i18n};
+use crate::i18n::{K, tr, use_i18n};
 use crate::ui::icons::{I, Icon};
-use crate::ui::{Field, Modal, Spinner, Toasts, dismissable, menu_keys};
+use crate::ui::{Spinner, dismissable, menu_keys};
 use leptos::prelude::*;
 use leptos_router::components::A;
 use leptos_router::hooks::{use_location, use_navigate};
@@ -15,7 +15,6 @@ pub fn Shell(children: Children) -> impl IntoView {
     let app_kc = app.clone();
     let i = use_i18n();
     let nav_open = RwSignal::new(false);
-    let new_space = RwSignal::new(false);
     let spaces = app.spaces;
     let location = use_location();
     // Close the drawer after moving to another page.
@@ -78,22 +77,13 @@ pub fn Shell(children: Children) -> impl IntoView {
                 <A href="/" attr:class="brand"><I icon=Icon::Seal class="brand-mark"/><span translate="no">"Sealstone"</span></A>
                 <Suspense fallback=|| view! { <div class="nav-loading"><Spinner/></div> }>
                     {move || spaces.get().map(|list| {
-                        let (mine, shared): (Vec<_>, Vec<_>) = list.into_iter().partition(|s| s.personal);
-                        let empty = shared.is_empty();
+                        let shared_active = move || location.pathname.get() == "/shared";
                         view! {
-                            <div class="nav-group">{mine.into_iter().map(link).collect_view()}</div>
-                            <div class="nav-heading">
-                                <span>{tr(K::SharedSpaces)}</span>
-                                <button class="ghost icon-only small" on:click=move |_| new_space.set(true)
-                                    aria-label=move || i.t(K::NewSpace) title=move || i.t(K::NewSpace)><I icon=Icon::Plus/></button>
-                            </div>
                             <div class="nav-group">
-                                {shared.into_iter().map(link).collect_view()}
-                                {empty.then(|| view! {
-                                    <button class="nav-empty" on:click=move |_| new_space.set(true)>
-                                        <I icon=Icon::Plus/><span>{tr(K::NewSpace)}</span>
-                                    </button>
-                                })}
+                                {list.into_iter().filter(|s| s.personal).map(link).collect_view()}
+                                <A href="/shared" attr:class=move || if shared_active() { "nav-item active" } else { "nav-item" }>
+                                    <I icon=Icon::People/><span class="nav-label">{tr(K::SharedWithMe)}</span>
+                                </A>
                             </div>
                         }
                     })}
@@ -167,60 +157,6 @@ pub fn Shell(children: Children) -> impl IntoView {
                 }}
                 {children()}
             </div>
-            <NewSpaceDialog open=new_space/>
         </div>
-    }
-}
-
-#[component]
-fn NewSpaceDialog(open: RwSignal<bool>) -> impl IntoView {
-    let app = use_app();
-    let i = use_i18n();
-    let name = RwSignal::new(String::new());
-    let error = RwSignal::new(None::<String>);
-    let busy = RwSignal::new(false);
-    let navigate = use_navigate();
-    let toasts = expect_context::<Toasts>();
-    Effect::new(move |_| {
-        if open.get() {
-            name.set(String::new());
-            error.set(None);
-            busy.set(false);
-        }
-    });
-    let submit = move |ev: leptos::ev::SubmitEvent| {
-        ev.prevent_default();
-        let n = name.get_untracked().trim().to_string();
-        if n.is_empty() || busy.get_untracked() {
-            return;
-        }
-        busy.set(true);
-        let app = app.clone();
-        let navigate = navigate.clone();
-        leptos::task::spawn_local(async move {
-            match app.client().create_space(&n).await {
-                Ok(s) => {
-                    open.try_set(false);
-                    app.changed();
-                    navigate(&format!("/s/{}", s.id), Default::default());
-                }
-                Err(e) => {
-                    busy.try_set(false);
-                    toasts.push(err_text(i, &e), true);
-                }
-            }
-        });
-    };
-    view! {
-        <Modal open=open title=Signal::derive(move || i.t(K::NewSpace).to_string())>
-            <form on:submit=submit.clone()>
-                <p class="muted">{tr(K::NewSpaceBody)}</p>
-                <Field label=K::Name value=name id="space-name" error=Signal::derive(move || error.get())/>
-                <div class="actions">
-                    <button type="button" class="secondary" on:click=move |_| open.set(false)>{tr(K::Cancel)}</button>
-                    <button type="submit" class="primary" disabled=move || busy.get() || name.get().trim().is_empty()>{tr(K::Create)}</button>
-                </div>
-            </form>
-        </Modal>
     }
 }

@@ -73,6 +73,22 @@ pub struct Item {
     /// Seconds since the Unix epoch, 0 if unknown.
     pub modified: u64,
     pub modified_by: String,
+    /// Set when the item is shared (it is the top of a space of its own,
+    /// or a whole shared space).
+    #[serde(default)]
+    pub shared: Option<Shared>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shared {
+    /// People in it other than you.
+    pub people: usize,
+    /// Who shared it (made its space).
+    pub by: String,
+    /// Your role in it.
+    pub role: Role,
+    /// Its space failed its checks: shown, marked, never opened as fine.
+    pub broken: bool,
 }
 
 impl Item {
@@ -86,6 +102,13 @@ impl Item {
 pub struct Crumb {
     pub id: Option<Id>,
     pub name: String,
+    /// The space this step is in, when it isn't the page's own (a shared
+    /// folder's path starts in My files).
+    #[serde(default)]
+    pub space: Option<Id>,
+    /// The step is "Shared with me".
+    #[serde(default)]
+    pub shared_root: bool,
 }
 
 /// What the core last checked about the space's signed history.
@@ -285,6 +308,17 @@ pub enum Cmd {
     Spaces,
     CreateSpace {
         name: String,
+    },
+    /// Items others shared with you: `Reply::Items`.
+    SharedWithMe,
+    /// Shares an item of your own files with someone: it gets a space of
+    /// its own behind the scenes and stays where it is. Answers with that
+    /// space (`Reply::Space`); more people are added with `AddMember`.
+    ShareItem {
+        space: Id,
+        node: Id,
+        username: String,
+        role: Role,
     },
     List {
         space: Id,

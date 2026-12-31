@@ -201,6 +201,7 @@ pub fn App(client: Client) -> impl IntoView {
                     <Route path=path!("/approve") view=|| view! { <Guard><pages::device::Approve/></Guard> }/>
                     <Route path=path!("/s/:space") view=|| view! { <Guard><pages::drive::Drive/></Guard> }/>
                     <Route path=path!("/s/:space/:folder") view=|| view! { <Guard><pages::drive::Drive/></Guard> }/>
+                    <Route path=path!("/shared") view=|| view! { <Guard><pages::shared::SharedWithMe/></Guard> }/>
                     <Route path=path!("/trash/:space") view=|| view! { <Guard><pages::trash::Trash/></Guard> }/>
                     <Route path=path!("/settings") view=|| view! { <Guard><pages::settings::Settings/></Guard> }/>
                 </Routes>

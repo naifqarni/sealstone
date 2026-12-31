@@ -58,6 +58,12 @@ impl BlobStore {
         }
     }
 
+    /// Copies a stored chunk to another space (same bytes, same name).
+    pub async fn copy(&self, from: &[u8; 32], to: &[u8; 32], blob: &[u8; 32]) -> anyhow::Result<()> {
+        self.inner.copy(&self.path(from, blob), &self.path(to, blob)).await?;
+        Ok(())
+    }
+
     pub async fn delete(&self, space: &[u8; 32], blob: &[u8; 32]) -> anyhow::Result<()> {
         match self.inner.delete(&self.path(space, blob)).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),

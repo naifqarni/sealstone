@@ -407,7 +407,134 @@ fn item(s: &Session, v: &SpaceView, n: &sealstone_core::space::Node) -> p::Item 
         }
         _ => (p::ItemKind::Folder, 0, who(&n.changed_by)),
     };
-    p::Item { id: hex::encode(n.id), space: hex::encode(v.id), name: n.name.clone(), kind, modified, modified_by: by }
+    p::Item { id: hex::encode(n.id), space: hex::encode(v.id), name: n.name.clone(), kind, modified, modified_by: by, shared: None }
+}
+
+// ----- sharing in place -------------------------------------------------------
+//
+// Sharing an item gives it a space of its own; a link in My files keeps its
+// place. Spaces still show by who made them: your own appear in My files
+// (through their link, or at the top if none), others' in Shared with me.
+
+fn is_broken(sid: &[u8; 32]) -> bool {
+    STATE.with(|st| st.borrow().broken.contains_key(sid))
+}
+
+fn shared_info(s: &Session, v: &SpaceView) -> p::Shared {
+    let me = s.account.signing.public();
+    p::Shared {
+        people: v.members.iter().filter(|(m, _)| m.sign_pk != me).count(),
+        by: v.creator.clone().unwrap_or_default(),
+        role: v.role_of(&me).map(role).unwrap_or(p::Role::Viewer),
+        broken: false,
+    }
+}
+
+/// Links in My files: (link, its space, the item there).
+fn links(s: &Session) -> Vec<(sealstone_core::space::Node, [u8; 32], [u8; 16])> {
+    let Some(v) = s.space(&s.personal_space) else { return vec![] };
+    v.nodes
+        .values()
+        .filter_map(|n| match n.kind {
+            NodeKind::Link { space, node } => Some((n.clone(), space, node)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The link in My files that shows `node` of space `sid`, if any.
+fn link_to(s: &Session, sid: &[u8; 32], node: Option<&[u8; 16]>) -> Option<sealstone_core::space::Node> {
+    links(s).into_iter().find(|(_, sp, n)| sp == sid && node.is_none_or(|x| x == n)).map(|(l, _, _)| l)
+}
+
+fn broken_item(id: String, space: String, name: String) -> p::Item {
+    p::Item {
+        id,
+        space,
+        name,
+        kind: p::ItemKind::Folder,
+        modified: 0,
+        modified_by: String::new(),
+        shared: Some(p::Shared { people: 0, by: String::new(), role: p::Role::Viewer, broken: true }),
+    }
+}
+
+/// How a link shows: the item in its space, with who has it. None if that
+/// item is in the trash or gone.
+fn link_item(s: &Session, link: &sealstone_core::space::Node, sid: &[u8; 32], node: &[u8; 16]) -> Option<p::Item> {
+    match s.space(sid) {
+        Some(v) if !is_broken(sid) && v.access_ended_at.is_none() => {
+            let n = v.nodes.get(node)?;
+            if v.is_hidden(node) {
+                return None;
+            }
+            Some(p::Item { shared: Some(shared_info(s, v)), ..item(s, v, n) })
+        }
+        _ => Some(broken_item(hex::encode(node), hex::encode(sid), link.name.clone())),
+    }
+}
+
+/// A space shown as one item: its single top item (what sharing an item
+/// makes), or the space itself as a folder (id empty) if it holds several.
+/// None if it holds nothing to show.
+fn space_item(s: &Session, v: &SpaceView) -> Option<p::Item> {
+    let tops: Vec<&sealstone_core::space::Node> = v.children(None).collect();
+    let info = shared_info(s, v);
+    match tops.as_slice() {
+        [] => None,
+        [one] => (!v.is_hidden(&one.id)).then(|| p::Item { shared: Some(info), ..item(s, v, one) }),
+        _ if tops.iter().all(|n| n.trashed) => None,
+        _ => Some(p::Item {
+            id: String::new(),
+            space: hex::encode(v.id),
+            name: v.name.clone(),
+            kind: p::ItemKind::Folder,
+            modified: 0,
+            modified_by: info.by.clone(),
+            shared: Some(info),
+        }),
+    }
+}
+
+fn made_by_me(s: &Session, v: &SpaceView) -> bool {
+    v.creator.as_deref() == Some(s.account.username.as_str())
+}
+
+/// Items of My files' top that have no link: your own spaces, made before
+/// sharing in place or left by an interrupted share.
+fn own_unlinked(s: &Session) -> Vec<p::Item> {
+    let linked: std::collections::BTreeSet<[u8; 32]> = links(s).into_iter().map(|(_, sp, _)| sp).collect();
+    s.spaces()
+        .filter(|v| !s.is_personal(&v.id) && v.access_ended_at.is_none() && made_by_me(s, v) && !linked.contains(&v.id) && !is_broken(&v.id))
+        .filter_map(|v| space_item(s, v))
+        .collect()
+}
+
+/// Links under (and including) `node` in My files.
+fn links_under(s: &Session, node: &[u8; 16]) -> Vec<(sealstone_core::space::Node, [u8; 32], [u8; 16])> {
+    let Some(v) = s.space(&s.personal_space) else { return vec![] };
+    links(s)
+        .into_iter()
+        .filter(|(l, _, _)| {
+            let mut cur = Some(l.id);
+            let mut guard = 0;
+            while let Some(c) = cur {
+                if &c == node {
+                    return true;
+                }
+                cur = v.nodes.get(&c).and_then(|n| n.parent);
+                guard += 1;
+                if guard > 256 {
+                    break;
+                }
+            }
+            false
+        })
+        .collect()
+}
+
+fn sort_items(items: &mut [p::Item]) {
+    items.sort_by(|a, b| b.is_folder().cmp(&a.is_folder()).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
 }
 
 // ----- commands ---------------------------------------------------------------
@@ -981,14 +1108,66 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
             })
             .await
         }
+        Cmd::SharedWithMe => {
+            with_session(async |s| {
+                let _ = s.sync_all(t).await;
+                let failed: Vec<[u8; 32]> = s.broken_spaces().map(|(id, _)| *id).collect();
+                let linked: std::collections::BTreeSet<[u8; 32]> = links(s).into_iter().map(|(_, sp, _)| sp).collect();
+                let mut items: Vec<p::Item> = s
+                    .spaces()
+                    .filter(|v| !s.is_personal(&v.id) && v.access_ended_at.is_none() && !made_by_me(s, v) && !linked.contains(&v.id) && !is_broken(&v.id))
+                    .filter_map(|v| space_item(s, v))
+                    .collect();
+                // Ones that failed their checks are marked, not hidden (REV-02).
+                items.extend(failed.iter().filter(|id| !linked.contains(*id)).map(|id| broken_item(String::new(), hex::encode(id), String::new())));
+                sort_items(&mut items);
+                Ok(Reply::Items(items))
+            })
+            .await
+        }
+        Cmd::ShareItem { space, node, username, role: r } => {
+            with_session(async |s| {
+                let sid = id32(&space)?;
+                let nid = id16(&node)?;
+                let u = username.trim().to_lowercase();
+                // The person first: nothing moves for someone who isn't there.
+                if sealstone_core::identity::check_username(&u).is_err() || u == s.account.username {
+                    return Err(p::ClientError::UnknownPerson);
+                }
+                s.lookup(t, &u).await.map_err(|e| match e {
+                    core::ClientError::NotFound | core::ClientError::Server { status: 404, .. } => p::ClientError::UnknownPerson,
+                    core::ClientError::Check(_) => p::ClientError::KeyNotProven,
+                    e => map_err(e),
+                })?;
+                let (new, _) = s.share_item(t, &sid, nid).await.map_err(map_err)?;
+                s.share(t, &new, &u, core_role(r)).await.map_err(map_err)?;
+                let v = s.space(&new).ok_or(p::ClientError::NotAllowed)?;
+                Ok(Reply::Space(space_summary(s, v)))
+            })
+            .await
+        }
         Cmd::List { space, folder } => {
             with_session(async |s| {
                 let sid = id32(&space)?;
                 sync(t, s, &sid).await?;
                 let parent = opt16(&folder)?;
+                if s.is_personal(&sid) {
+                    // Shared items show through their links: their spaces must be current too.
+                    let _ = s.sync_all(t).await;
+                }
                 let v = s.space(&sid).ok_or(p::ClientError::NotAllowed)?;
-                let mut items: Vec<p::Item> = v.children(parent).filter(|n| !v.is_hidden(&n.id)).map(|n| item(s, v, n)).collect();
-                items.sort_by(|a, b| b.is_folder().cmp(&a.is_folder()).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+                let mut items: Vec<p::Item> = v
+                    .children(parent)
+                    .filter(|n| !v.is_hidden(&n.id))
+                    .filter_map(|n| match &n.kind {
+                        NodeKind::Link { space, node } => link_item(s, n, space, node),
+                        _ => Some(item(s, v, n)),
+                    })
+                    .collect();
+                if parent.is_none() && s.is_personal(&sid) {
+                    items.extend(own_unlinked(s));
+                }
+                sort_items(&mut items);
                 Ok(Reply::Items(items))
             })
             .await
@@ -997,19 +1176,64 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
             with_session(async |s| {
                 let sid = id32(&space)?;
                 let v = s.space(&sid).ok_or(p::ClientError::NotAllowed)?;
-                let mut out = vec![];
-                let mut cur = opt16(&folder)?;
-                let mut guard = 0;
-                while let Some(id) = cur {
-                    let Some(n) = v.nodes.get(&id) else { break };
-                    out.push(p::Crumb { id: Some(hex::encode(id)), name: n.name.clone() });
-                    cur = n.parent;
-                    guard += 1;
-                    if guard > 256 {
-                        break;
+                let crumbs = |v: &SpaceView, from: Option<[u8; 16]>, stop: Option<[u8; 16]>, space: Option<String>| {
+                    let mut out = vec![];
+                    let mut cur = from;
+                    let mut guard = 0;
+                    while let Some(id) = cur {
+                        let Some(n) = v.nodes.get(&id) else { break };
+                        out.push(p::Crumb { id: Some(hex::encode(id)), name: n.name.clone(), space: space.clone(), shared_root: false });
+                        if Some(id) == stop {
+                            return (out, true);
+                        }
+                        cur = n.parent;
+                        guard += 1;
+                        if guard > 256 {
+                            break;
+                        }
+                    }
+                    (out, false)
+                };
+                let folder = opt16(&folder)?;
+                let mine = s.personal_space;
+                let my_files = || p::Crumb { id: None, name: "My files".into(), space: Some(hex::encode(mine)), shared_root: false };
+                if s.is_personal(&sid) {
+                    let (mut out, _) = crumbs(v, folder, None, None);
+                    out.push(my_files());
+                    out.reverse();
+                    return Ok(Reply::Path(out));
+                }
+                // A shared item's path starts where it is shown: in My files
+                // through its link, or under Shared with me.
+                let single = match v.children(None).collect::<Vec<_>>().as_slice() {
+                    [one] => Some(one.id),
+                    _ => None,
+                };
+                let link = link_to(s, &sid, None);
+                let top = match (&link, &v.nodes) {
+                    (Some(l), _) => match l.kind {
+                        NodeKind::Link { node, .. } => Some(node),
+                        _ => None,
+                    },
+                    _ => single,
+                };
+                let (mut out, reached) = crumbs(v, folder, top, None);
+                if !reached {
+                    // At the space's own top (or a path that doesn't lead to the item).
+                    if top.is_none() || folder.is_none() {
+                        out.push(p::Crumb { id: None, name: v.name.clone(), space: None, shared_root: false });
                     }
                 }
-                out.push(p::Crumb { id: None, name: if s.is_personal(&v.id) { "My files".into() } else { v.name.clone() } });
+                match link {
+                    Some(l) => {
+                        let pv = s.space(&mine).ok_or(p::ClientError::NotAllowed)?;
+                        let (before, _) = crumbs(pv, l.parent, None, Some(hex::encode(mine)));
+                        out.extend(before);
+                        out.push(my_files());
+                    }
+                    None if made_by_me(s, v) => out.push(my_files()),
+                    None => out.push(p::Crumb { id: None, name: "Shared with me".into(), space: None, shared_root: true }),
+                }
                 out.reverse();
                 Ok(Reply::Path(out))
             })
@@ -1041,7 +1265,19 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
                         return Err(p::ClientError::NameTaken);
                     }
                 }
+                let link = (!s.is_personal(&sid)).then(|| link_to(s, &sid, Some(&nid))).flatten();
+                if let (Some(l), Some(pv)) = (&link, s.space(&s.personal_space)) {
+                    if pv.children(l.parent).any(|n| n.id != l.id && !pv.is_hidden(&n.id) && n.name == name) {
+                        return Err(p::ClientError::NameTaken);
+                    }
+                }
                 s.rename(t, &sid, nid, &name).await.map_err(map_err)?;
+                if let Some(l) = link {
+                    let mine = s.personal_space;
+                    let _ = s.rename(t, &mine, l.id, &name).await;
+                    // The space's own name follows, for those it is shared with.
+                    let _ = s.rename_space(t, &sid, &name).await;
+                }
                 Ok(Reply::Done)
             })
             .await
@@ -1049,7 +1285,14 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
         Cmd::Move { space, node, folder } => {
             with_session(async |s| {
                 let sid = id32(&space)?;
-                s.move_node(t, &sid, id16(&node)?, opt16(&folder)?).await.map_err(map_err)?;
+                let nid = id16(&node)?;
+                // A shared item shown in My files moves by its link.
+                if let Some(l) = (!s.is_personal(&sid)).then(|| link_to(s, &sid, Some(&nid))).flatten() {
+                    let mine = s.personal_space;
+                    s.move_node(t, &mine, l.id, opt16(&folder)?).await.map_err(map_err)?;
+                    return Ok(Reply::Done);
+                }
+                s.move_node(t, &sid, nid, opt16(&folder)?).await.map_err(map_err)?;
                 Ok(Reply::Done)
             })
             .await
@@ -1057,7 +1300,16 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
         Cmd::Trash { space, node } => {
             with_session(async |s| {
                 let sid = id32(&space)?;
-                s.trash(t, &sid, id16(&node)?).await.map_err(map_err)?;
+                let nid = id16(&node)?;
+                s.trash(t, &sid, nid).await.map_err(map_err)?;
+                if s.is_personal(&sid) {
+                    // Shared items inside go to the trash with it, for everyone.
+                    for (_, sp, top) in links_under(s, &nid) {
+                        if s.space(&sp).is_some_and(|v| v.nodes.get(&top).is_some_and(|n| !n.trashed)) {
+                            let _ = s.trash(t, &sp, top).await;
+                        }
+                    }
+                }
                 Ok(Reply::Done)
             })
             .await
@@ -1068,8 +1320,27 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
                 sync(t, s, &sid).await?;
                 let v = s.space(&sid).ok_or(p::ClientError::NotAllowed)?;
                 // Top-level trashed items: trashed, and nothing above them is.
-                let mut items: Vec<p::Item> =
-                    v.nodes.values().filter(|n| n.trashed && n.parent.is_none_or(|p| !v.is_hidden(&p))).map(|n| item(s, v, n)).collect();
+                let mut items: Vec<p::Item> = v
+                    .nodes
+                    .values()
+                    .filter(|n| n.trashed && n.parent.is_none_or(|p| !v.is_hidden(&p)) && !matches!(n.kind, NodeKind::Link { .. }))
+                    .map(|n| item(s, v, n))
+                    .collect();
+                if s.is_personal(&sid) {
+                    // Your shared items in the trash, through their links.
+                    let _ = s.sync_all(t).await;
+                    for (l, sp, top) in links(s) {
+                        let lv = s.space(&s.personal_space);
+                        if lv.is_some_and(|lv| lv.is_hidden(&l.id) && !lv.nodes.get(&l.id).is_some_and(|x| x.trashed)) {
+                            continue; // in a trashed folder: that folder is what shows
+                        }
+                        if let Some(sv) = s.space(&sp) {
+                            if let Some(n) = sv.nodes.get(&top).filter(|n| n.trashed) {
+                                items.push(p::Item { shared: Some(shared_info(s, sv)), ..item(s, sv, n) });
+                            }
+                        }
+                    }
+                }
                 items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
                 Ok(Reply::Items(items))
             })
@@ -1088,6 +1359,13 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
                     }
                 }
                 s.restore(t, &sid, nid).await.map_err(map_err)?;
+                if s.is_personal(&sid) {
+                    for (_, sp, top) in links_under(s, &nid) {
+                        if s.space(&sp).is_some_and(|v| v.nodes.get(&top).is_some_and(|n| n.trashed)) {
+                            let _ = s.restore(t, &sp, top).await;
+                        }
+                    }
+                }
                 Ok(Reply::Done)
             })
             .await
@@ -1095,7 +1373,29 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
         Cmd::Purge { space, node } => {
             with_session(async |s| {
                 let sid = id32(&space)?;
-                s.purge(t, &sid, id16(&node)?).await.map_err(map_err)?;
+                let nid = id16(&node)?;
+                let inside = if s.is_personal(&sid) { links_under(s, &nid) } else { vec![] };
+                s.purge(t, &sid, nid).await.map_err(map_err)?;
+                // Deleting a folder for good deletes the shared items in it too.
+                for (_, sp, top) in inside {
+                    let Some(n) = s.space(&sp).and_then(|v| v.nodes.get(&top)).cloned() else { continue };
+                    if !n.trashed && s.trash(t, &sp, top).await.is_err() {
+                        continue;
+                    }
+                    let _ = s.purge(t, &sp, top).await;
+                }
+                // A shared item deleted for good takes its link with it.
+                if !s.is_personal(&sid) {
+                    if let Some(l) = link_to(s, &sid, Some(&nid)) {
+                        let mine = s.personal_space;
+                        let mut ops = vec![];
+                        if !l.trashed {
+                            ops.push(sealstone_core::space::ContentOp::Trash { id: l.id });
+                        }
+                        ops.push(sealstone_core::space::ContentOp::Purge { id: l.id });
+                        s.content_batch(t, &mine, ops).await.map_err(map_err)?;
+                    }
+                }
                 Ok(Reply::Done)
             })
             .await
@@ -1399,12 +1699,15 @@ const ZIP_MAX_ENTRIES: usize = 20_000;
 /// holds (trashed items left out), named by their path below the folder
 /// the items were picked in. Names were checked when they were logged
 /// (no slashes, no "." or ".."), so a path can't climb out of the archive.
-fn zip_entries(s: &Session, sid: &[u8; 32], picked: &[[u8; 16]]) -> Result<Vec<(zip::Entry, Option<sealstone_core::space::FileVersion>)>, p::ClientError> {
-    let v = s.space(sid).ok_or(p::ClientError::NotAllowed)?;
+type ZipFile = Option<([u8; 32], sealstone_core::space::FileVersion)>;
+
+fn zip_entries(s: &Session, sid: &[u8; 32], picked: &[[u8; 16]]) -> Result<Vec<(zip::Entry, ZipFile)>, p::ClientError> {
     let mut out = Vec::new();
     let mut used = std::collections::HashSet::new();
-    let mut todo: Vec<([u8; 16], String, usize)> = picked.iter().rev().map(|id| (*id, String::new(), 0)).collect();
-    while let Some((id, dir, depth)) = todo.pop() {
+    // A shared item inside a folder (a link) is followed into its own space.
+    let mut todo: Vec<([u8; 32], [u8; 16], String, usize)> = picked.iter().rev().map(|id| (*sid, *id, String::new(), 0)).collect();
+    while let Some((sid, id, dir, depth)) = todo.pop() {
+        let v = s.space(&sid).ok_or(p::ClientError::NotAllowed)?;
         if out.len() >= ZIP_MAX_ENTRIES {
             return Err(p::ClientError::Refused { code: "too_many_files".into(), message: String::new() });
         }
@@ -1416,19 +1719,26 @@ fn zip_entries(s: &Session, sid: &[u8; 32], picked: &[[u8; 16]]) -> Result<Vec<(
             // Refused rather than skipped, so a zip is never quietly short.
             return Err(p::ClientError::Refused { code: "too_many_files".into(), message: "folders are nested too deep".into() });
         }
+        if let NodeKind::Link { space, node } = &n.kind {
+            if s.space(space).is_some_and(|t| t.nodes.contains_key(node) && !t.is_hidden(node)) {
+                todo.push((*space, *node, dir, depth + 1));
+                continue;
+            }
+            return Err(p::ClientError::NotAllowed);
+        }
         let path = zip::unique(format!("{dir}{}", zip::safe_name(&n.name)), &mut used);
         match &n.kind {
             NodeKind::File(vs) => {
                 let Some(last) = vs.last() else { continue };
                 let ver = last.version.clone();
-                out.push((zip::Entry { path, size: ver.size, folder: false, modified: ver.modified }, Some(ver)));
+                out.push((zip::Entry { path, size: ver.size, folder: false, modified: ver.modified }, Some((sid, ver))));
             }
             _ => {
                 out.push((zip::Entry { path: path.clone(), size: 0, folder: true, modified: 0 }, None));
                 let mut kids: Vec<&sealstone_core::space::Node> = v.children(Some(n.id)).collect();
                 kids.sort_by(|a, b| a.name.cmp(&b.name));
                 for k in kids.into_iter().rev() {
-                    todo.push((k.id, format!("{path}/"), depth + 1));
+                    todo.push((sid, k.id, format!("{path}/"), depth + 1));
                 }
             }
         }
@@ -1510,8 +1820,8 @@ async fn download_zip(
                 done += head.len() as u64;
                 sink.write(&head).await?;
                 let mut crc = zip::Crc::new();
-                if let Some(ver) = ver {
-                    fetch_checked(&t, id, &sid, ver, (done, total), async |chunk| {
+                if let Some((fsid, ver)) = ver {
+                    fetch_checked(&t, id, fsid, ver, (done, total), async |chunk| {
                         crc.update(&chunk);
                         sink.write(&chunk).await
                     })

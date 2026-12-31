@@ -155,7 +155,7 @@ strings! {
     Loading => "Loading…", "جارٍ التحميل…";
     // Shared screens (lists, previews, menus).
     LoadFailed => "This couldn't be loaded", "تعذّر تحميل هذا";
-    EmptyViewOnly => "You can view this space but not add to it.", "يمكنك عرض هذه المساحة دون الإضافة إليها.";
+    EmptyViewOnly => "You can view this folder but not add to it.", "يمكنك عرض هذا المجلد دون الإضافة إليه.";
     NotFoundBody => "The link may be old, or the folder was moved or deleted.", "ربما الرابط قديم، أو نُقل المجلد أو حُذف.";
     Select => "Select", "تحديد";
     SelectAll => "Select all", "تحديد الكل";
@@ -204,7 +204,16 @@ strings! {
     RefusedBody => "This device refused changes in this space's history that it couldn't verify. They're not shown, and nothing else is affected.", "رفض هذا الجهاز تغييرات في سجل هذه المساحة لم يتمكن من التحقق منها. لا تُعرض، ولا يتأثر شيء آخر.";
     RefusedItem => "Change #{} by {}", "التغيير رقم {} من {}";
 
-    PeopleIn => "People in “{}”", "الأشخاص في «{}»";
+    PeopleIn => "Share “{}”", "مشاركة «{}»";
+    SharedWithMe => "Shared with me", "تمت مشاركته معي";
+    SharedWithMeEmpty => "Files and folders people share with you show here.", "تظهر هنا الملفات والمجلدات التي يشاركها الآخرون معك.";
+    ShareFirstNote => "Only you can open “{}” now. When you add someone, it gets keys of its own and stays where it is in your files.", "لا يستطيع فتح «{}» الآن غيرك. عند إضافة شخص، يحصل على مفاتيح خاصة به ويبقى في مكانه بين ملفاتك.";
+    SharedBy => "Shared by {}", "شاركه {}";
+    SharedWithCount => "Shared with {} people", "تمت مشاركته مع {} أشخاص";
+    SharedWithOne => "Shared with 1 person", "تمت مشاركته مع شخص واحد";
+    SharedOnlyYou => "Shared, only you have it now", "مشترك، ولا يملكه الآن غيرك";
+    ErrHoldsShared => "Something inside this folder is already shared. For now, share the items separately.", "يحتوي هذا المجلد على عنصر تمت مشاركته من قبل. شارك العناصر كلًا على حدة في الوقت الحالي.";
+    ErrAlreadyShared => "This is already shared.", "تمت مشاركة هذا من قبل.";
     AddPerson => "Add someone by username", "أضف شخصًا باسم المستخدم";
     Add => "Add", "إضافة";
     Owner => "Owner", "مالك";
@@ -213,14 +222,14 @@ strings! {
     You => "You", "أنت";
     Remove => "Remove", "إزالة";
     RemoveTitle => "Remove {}?", "إزالة {}؟";
-    RemoveBody => "Their access ends now and the space gets a new key. They can't open anything added or changed from now on. Copies they already downloaded stay with them.", "ينتهي وصوله الآن وتحصل المساحة على مفتاح جديد. لن يستطيع فتح أي شيء يُضاف أو يُعدَّل من الآن. النسخ التي نزّلها سابقًا تبقى لديه.";
-    AddNote => "People you add can open everything in this space, including earlier files.", "يستطيع من تضيفهم فتح كل ما في هذه المساحة، بما في ذلك الملفات السابقة.";
+    RemoveBody => "Their access ends now and it gets a new key. They can't open anything added or changed from now on. Copies they already downloaded stay with them.", "ينتهي وصوله الآن ويحصل على مفتاح جديد. لن يستطيع فتح أي شيء يُضاف أو يُعدَّل من الآن. النسخ التي نزّلها سابقًا تبقى لديه.";
+    AddNote => "People you add can open everything in it, including earlier versions.", "يستطيع من تضيفهم فتح كل ما فيه، بما في ذلك الإصدارات السابقة.";
     IdentityProven => "Identity proven in the public log", "الهوية مثبتة في السجل العام";
     SafetyNumber => "Safety number", "رقم الأمان";
     CompareHint => "To be certain, ask {} to read the number on their Settings page. It should match.", "للتأكد، اطلب من {} قراءة الرقم في صفحة الإعدادات لديه. يجب أن يتطابق.";
-    PersonalNoShare => "“My files” is only ever yours. To work with others, create a shared space.", "«ملفاتي» لك وحدك دائمًا. للعمل مع آخرين، أنشئ مساحة مشتركة.";
+    PersonalNoShare => "“My files” is only ever yours. To work with others, share a file or folder in it.", "«ملفاتي» لك وحدك دائمًا. للعمل مع آخرين، شارك ملفًا أو مجلدًا منها.";
     OnlyOwners => "Only owners can change who's here.", "يستطيع المالكون فقط تغيير الأعضاء.";
-    LastOwner => "A space always needs an owner.", "تحتاج المساحة دائمًا إلى مالك.";
+    LastOwner => "There must always be an owner.", "يجب أن يكون هناك مالك دائمًا.";
     Members => "{} people", "{} أشخاص";
     OnePerson => "Only you", "أنت فقط";
 
@@ -279,10 +288,10 @@ strings! {
     ErrKeyChanged => "This person's security keys changed since you last worked with them. Before sharing anything, compare safety numbers with them.", "تغيّرت مفاتيح الأمان لهذا الشخص منذ آخر تعامل معه. قبل مشاركة أي شيء، قارن أرقام الأمان معه.";
     ErrSignedOut => "Your session has ended. Sign in again.", "انتهت جلستك. سجّل الدخول مجددًا.";
     ErrAlreadyMember => "They're already in this space.", "هذا الشخص موجود في المساحة بالفعل.";
-    ErrPersonalNoShare => "“My files” can't be shared. Create a shared space instead.", "لا يمكن مشاركة «ملفاتي». أنشئ مساحة مشتركة بدلًا من ذلك.";
+    ErrPersonalNoShare => "“My files” can't be shared as a whole. Share a file or folder in it instead.", "لا يمكن مشاركة «ملفاتي» كلها. شارك ملفًا أو مجلدًا منها بدلًا من ذلك.";
     ErrNoAccess => "You no longer have access to this space.", "لم يعد لديك وصول إلى هذه المساحة.";
     ErrOnlyOwners => "Only owners can do that.", "يستطيع المالكون فقط فعل ذلك.";
-    ErrViewOnly => "You can only view this space.", "يمكنك عرض هذه المساحة فقط.";
+    ErrViewOnly => "You can only view this.", "يمكنك العرض فقط.";
     ErrRemoveSelf => "You can't remove yourself. Ask another owner.", "لا يمكنك إزالة نفسك. اطلب ذلك من مالك آخر.";
     ErrBusy => "Others are changing this space right now. Try again.", "يغيّر آخرون هذه المساحة الآن. حاول مجددًا.";
     ErrPasswordLong => "That password is too long.", "كلمة المرور طويلة جدًا.";
@@ -481,6 +490,8 @@ fn code_key(code: &str) -> K {
     match code {
         "already_member" => K::ErrAlreadyMember,
         "personal_not_shareable" => K::ErrPersonalNoShare,
+        "holds_shared" => K::ErrHoldsShared,
+        "already_shared" | "not_personal" => K::ErrAlreadyShared,
         "access_ended" | "not_member" => K::ErrNoAccess,
         "owner_only" => K::ErrOnlyOwners,
         "view_only" => K::ErrViewOnly,

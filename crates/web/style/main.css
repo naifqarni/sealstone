@@ -731,3 +731,10 @@ body.viewer-open { overflow: hidden; }
 }
 .nav-item.broken, .nav-item.broken .icon { color: var(--bad); }
 .nav-item.broken:hover { background: var(--bad-soft); }
+
+/* ---- Sharing in place (thread "Share any file or folder") ---- */
+.shared-tag { display: inline-flex; align-items: center; margin-inline-start: 0.4rem; color: var(--accent); flex: none; }
+.shared-tag .icon { inline-size: 0.95rem; block-size: 0.95rem; }
+.row.broken .name-text, .row.broken .row-icon { color: var(--bad); }
+.shared-page .row-main { text-decoration: none; color: inherit; }
+.people .share-first { margin-block: 0.5rem 0; }

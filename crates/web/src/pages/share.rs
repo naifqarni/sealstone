@@ -2,7 +2,7 @@
 //! roles, remove (with an honest note about what removal can't undo).
 
 use crate::app::use_app;
-use crate::client::{ClientError, Member, Person, Role, Space};
+use crate::client::{ClientError, Item, Member, Person, Role, Space};
 use crate::i18n::{K, err_key, err_text, tr, use_i18n};
 use crate::ui::icons::{I, Icon};
 use crate::ui::{SafetyDigits, Spinner, Toasts};
@@ -41,26 +41,30 @@ fn role_from(s: &str) -> Role {
     }
 }
 
+/// Who has a shared item, or (with `item`, an item of your own files not
+/// shared yet) who to share it with: the first person added shares it.
 #[component]
-pub fn People(space: Space, on_close: Callback<()>) -> impl IntoView {
+pub fn People(space: Space, #[prop(optional)] item: Option<Item>, on_close: Callback<()>) -> impl IntoView {
     let app = use_app();
     let i = use_i18n();
     let toasts = expect_context::<Toasts>();
     let _ = on_close;
-    if space.personal {
+    // Not shared yet: nobody to list, and adding someone shares it.
+    let unshared = RwSignal::new(item.filter(|_| space.personal));
+    if space.personal && unshared.get_untracked().is_none() {
         return view! { <p class="muted">{tr(K::PersonalNoShare)}</p> }.into_any();
     }
-    let owner = space.your_role == Role::Owner;
-    let sid = space.id.clone();
+    let owner = space.personal || space.your_role == Role::Owner;
+    let sid = RwSignal::new(space.id.clone());
     let reload = RwSignal::new(0u32);
     let members = {
         let app = app.clone();
-        let sid = sid.clone();
         LocalResource::new(move || {
             let app = app.clone();
-            let sid = sid.clone();
+            let sid = sid.get();
+            let first = unshared.get().is_some();
             reload.track();
-            async move { app.client().members(&sid).await }
+            async move { if first { Ok(vec![]) } else { app.client().members(&sid).await } }
         })
     };
 
@@ -98,14 +102,20 @@ pub fn People(space: Space, on_close: Callback<()>) -> impl IntoView {
     };
     let confirm_add = {
         let app = app.clone();
-        let sid = sid.clone();
         move |_| {
             let Some(p) = found.get_untracked() else { return };
             busy.set(true);
             let app = app.clone();
-            let sid = sid.clone();
+            let sid_now = sid.get_untracked();
             leptos::task::spawn_local(async move {
-                match app.client().add_member(&sid, &p.username, role.get_untracked()).await {
+                let r = match unshared.get_untracked() {
+                    Some(it) => app.client().share_item(&it, &p.username, role.get_untracked()).await.map(|sp| {
+                        sid.try_set(sp.id);
+                        unshared.try_set(None);
+                    }),
+                    None => app.client().add_member(&sid_now, &p.username, role.get_untracked()).await,
+                };
+                match r {
                     Ok(()) => {
                         found.try_set(None);
                         who.try_set(String::new());
@@ -137,11 +147,10 @@ pub fn People(space: Space, on_close: Callback<()>) -> impl IntoView {
     });
     let do_remove = {
         let app = app.clone();
-        let sid = sid.clone();
         move |_| {
             let Some(m) = removing.get_untracked() else { return };
             let app = app.clone();
-            let sid = sid.clone();
+            let sid = sid.get_untracked();
             leptos::task::spawn_local(async move {
                 match app.client().remove_member(&sid, &m.username).await {
                     Ok(()) => {
@@ -159,10 +168,9 @@ pub fn People(space: Space, on_close: Callback<()>) -> impl IntoView {
     };
     let set_role = {
         let app = app.clone();
-        let sid = sid.clone();
         move |username: String, r: Role| {
             let app = app.clone();
-            let sid = sid.clone();
+            let sid = sid.get_untracked();
             leptos::task::spawn_local(async move {
                 if let Err(e) = app.client().change_role(&sid, &username, r).await {
                     let k = if e == ClientError::NotAllowed { K::LastOwner } else { err_key(&e) };
@@ -223,6 +231,9 @@ pub fn People(space: Space, on_close: Callback<()>) -> impl IntoView {
                 </form>
             })}
             {(!owner).then(|| view! { <p class="muted small">{tr(K::OnlyOwners)}</p> })}
+            <Show when=move || unshared.get().is_some()>
+                <p class="muted small share-first">{move || i.f(K::ShareFirstNote, &[&unshared.get().map(|it| it.name).unwrap_or_default()])}</p>
+            </Show>
             <Suspense fallback=|| view! { <crate::ui::SkeletonRows rows=2/> }>
                 {move || members.get().map(|r| match r {
                     Err(e) => view! { <crate::ui::ErrorState text=err_text(i, &e) retry=Callback::new(move |_| reload.update(|n| *n += 1))/> }.into_any(),

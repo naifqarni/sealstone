@@ -248,7 +248,27 @@ pub enum ContentOp {
         #[serde(with = "fixed")]
         id: NodeId,
     },
+    /// An item of another space shown here, in place (personal spaces
+    /// only): what a shared file or folder leaves behind in its owner's
+    /// files. It names the space and the item at its top; who may read
+    /// that space is decided by that space alone.
+    Link {
+        #[serde(with = "fixed")]
+        id: NodeId,
+        parent: Option<Parent>,
+        name: String,
+        #[serde(with = "fixed")]
+        space: SpaceId,
+        #[serde(with = "fixed")]
+        node: NodeId,
+    },
+    /// Several changes as one: checked in order, and kept only if every one
+    /// is fine. Batches don't nest.
+    Batch(Vec<ContentOp>),
 }
+
+/// Most changes one batch may hold.
+pub const MAX_BATCH: usize = 4096;
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord, Hash)]
 pub struct Parent(#[serde(with = "fixed")] pub NodeId);
@@ -536,6 +556,11 @@ pub enum NodeKind {
     Folder,
     /// Versions, oldest first.
     File(Vec<VersionInfo>),
+    /// An item of another space shown here ([`ContentOp::Link`]).
+    Link {
+        space: SpaceId,
+        node: NodeId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -582,6 +607,8 @@ pub struct SpaceView {
     pub id: SpaceId,
     pub name: String,
     pub personal: bool,
+    /// Username of the account that made the space.
+    pub creator: Option<String>,
     pub members: Vec<(PublicIdentity, Role)>,
     pub epoch: u64,
     pub next_seq: u64,
@@ -651,6 +678,7 @@ impl SpaceView {
             id,
             name: String::new(),
             personal: false,
+            creator: None,
             members: Vec::new(),
             epoch: 0,
             next_seq: 0,
@@ -1290,6 +1318,37 @@ impl SpaceView {
                     return bad("only items in the trash can be deleted for good");
                 }
             }
+            ContentOp::Link { id, parent, name, space, .. } => {
+                if !self.personal {
+                    return bad("links belong in personal spaces only");
+                }
+                if space == &self.id {
+                    return bad("a link must name another space");
+                }
+                if self.nodes.contains_key(id) {
+                    return bad("node id already used");
+                }
+                if check_name(name).is_err() || !parent_ok(parent) || !name_free(parent.map(|p| p.0), name, None) {
+                    return bad("bad link name or place");
+                }
+            }
+            ContentOp::Batch(ops) => {
+                if ops.is_empty() || ops.len() > MAX_BATCH {
+                    return bad("a batch holds 1 to 4096 changes");
+                }
+                // Checked in order on a scratch copy of the tree, so each
+                // change sees the ones before it.
+                let mut scratch = SpaceView::new(self.id);
+                scratch.personal = self.personal;
+                scratch.nodes = self.nodes.clone();
+                for op in ops {
+                    if matches!(op, ContentOp::Batch(_)) {
+                        return bad("batches don't nest");
+                    }
+                    scratch.check_content(op, h)?;
+                    scratch.commit_content(op.clone(), h.seq, h.author);
+                }
+            }
         }
         let _ = h;
         Ok(())
@@ -1301,6 +1360,7 @@ impl SpaceView {
             Op::Create { name, owner, personal } => {
                 self.name = name;
                 self.personal = personal;
+                self.creator = Some(owner.identity.username.clone());
                 self.identities.insert(owner.identity.sign_pk, owner.clone());
                 self.record_seq.insert(owner.identity.sign_pk, seq);
                 self.members = vec![(owner.identity, Role::Owner)];
@@ -1409,6 +1469,14 @@ impl SpaceView {
                     self.nodes.remove(&d);
                 }
             }
+            ContentOp::Link { id, parent, name, space, node } => {
+                self.nodes.insert(id, mk(id, parent, name, NodeKind::Link { space, node }));
+            }
+            ContentOp::Batch(ops) => {
+                for op in ops {
+                    self.commit_content(op, seq, by);
+                }
+            }
         }
     }
 
@@ -1440,6 +1508,93 @@ impl SpaceView {
 enum Skip {
     NoKey,
     Bad(String),
+}
+
+/// Changes that make a copy of `node` (and, for a folder, everything in it)
+/// under `parent` with `name`, in another space or this one: new ids, every
+/// version of every file, the same file keys and chunks (nothing is
+/// encrypted again). Items in the trash are left out unless
+/// `with_trashed`. Fails if the subtree holds a link: something already
+/// shared can't go inside something else shared.
+pub fn copy_plan(v: &SpaceView, node: NodeId, parent: Option<NodeId>, name: &str, with_trashed: bool) -> Result<CopyPlan, Error> {
+    let top = v.nodes.get(&node).ok_or(Error::Malformed("no such item"))?;
+    let mut plan = CopyPlan { ops: Vec::new(), top: crypto::random(), blobs: std::collections::BTreeSet::new() };
+    // (old id, new id, new parent, name)
+    let mut queue = std::collections::VecDeque::from([(top.id, plan.top, parent, name.to_string())]);
+    while let Some((old, new, under, name)) = queue.pop_front() {
+        let Some(n) = v.nodes.get(&old) else { continue };
+        let under = under.map(Parent);
+        match &n.kind {
+            NodeKind::Link { .. } => return Err(Error::Policy("this holds something that is already shared".into())),
+            NodeKind::Folder => {
+                plan.ops.push(ContentOp::NewFolder { id: new, parent: under, name });
+                let mut kids: Vec<&Node> = v.children(Some(old)).filter(|c| with_trashed || !c.trashed).collect();
+                // Trashed ones first: a live item may since have taken the
+                // name, and a trashed one doesn't hold it once trashed.
+                kids.sort_by_key(|c| (!c.trashed, c.created_seq));
+                for c in kids {
+                    queue.push_back((c.id, crypto::random(), Some(new), c.name.clone()));
+                }
+            }
+            NodeKind::File(vs) => {
+                for x in vs {
+                    plan.blobs.extend(x.version.chunks.iter().map(|c| c.blob));
+                    plan.ops.push(ContentOp::PutFile { id: new, parent: under, name: name.clone(), version: x.version.clone() });
+                }
+            }
+        }
+        if n.trashed && old != top.id {
+            plan.ops.push(ContentOp::Trash { id: new });
+        }
+    }
+    Ok(plan)
+}
+
+pub struct CopyPlan {
+    pub ops: Vec<ContentOp>,
+    /// The copy's id.
+    pub top: NodeId,
+    /// Every chunk the copy refers to.
+    pub blobs: std::collections::BTreeSet<Hash>,
+}
+
+/// Splits changes into batches small enough for one entry each (a single
+/// change is sent as itself), keeping their order.
+pub fn into_batches(ops: Vec<ContentOp>) -> Vec<ContentOp> {
+    const TARGET: usize = 1 << 20;
+    let mut out = Vec::new();
+    let mut cur: Vec<ContentOp> = Vec::new();
+    let mut size = 0;
+    for op in ops {
+        let n = fixed::encode(&op).len();
+        if !cur.is_empty() && (size + n > TARGET || cur.len() >= MAX_BATCH) {
+            out.push(std::mem::take(&mut cur));
+            size = 0;
+        }
+        size += n;
+        cur.push(op);
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out.into_iter().map(|mut b| if b.len() == 1 { b.pop().unwrap() } else { ContentOp::Batch(b) }).collect()
+}
+
+/// A name like `name` that no live item under `parent` uses (case
+/// ignored): "name", then "name (2)", "name (3)", … before the extension.
+pub fn free_name(v: &SpaceView, parent: Option<NodeId>, name: &str, taken: &std::collections::BTreeSet<String>) -> String {
+    let used = |s: &str| {
+        let l = s.to_lowercase();
+        taken.contains(&l) || v.children(parent).any(|n| !n.trashed && n.name.to_lowercase() == l)
+    };
+    if !used(name) {
+        return name.to_string();
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    (2..).map(|k| format!("{stem} ({k}){ext}")).find(|c| !used(c) && check_name(c).is_ok()).unwrap_or_else(|| name.to_string())
 }
 
 pub fn check_version(v: &FileVersion) -> Result<(), Error> {
