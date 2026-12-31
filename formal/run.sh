@@ -28,6 +28,9 @@ done
 for l in removal_can_be_confirmed stale_write_within_window stale_write_forever_with_small_quorum; do
   run write_freshness.spthy "$l" -D=N2Q1
 done
+# Plain and auditing witnesses: audit quorum 1, then 2.
+for l in true_map_accepted one_auditor_lies_map; do run auditors.spthy "$l" -D=A1; done
+for l in true_map_accepted false_map_needs_audit_quorum; do run auditors.spthy "$l" -D=A2; done
 # Spaces over any number of epochs. These need the "consecutive" heuristic.
 for l in start_unique next_after_start executable knows_only_members key_only_from_wraps epoch_key_secret \
          held_keys_are_epoch_keys files_use_epoch_keys file_needs_key file_secret removed_reads_nothing_new; do

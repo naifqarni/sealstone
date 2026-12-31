@@ -8,12 +8,13 @@ witnessed log. `docs/PROOFS.md` covers the rules inside one component
 Tool: Tamarin prover 1.10.0 with Maude 3.5. ProVerif was not used (it
 could not be downloaded in the environment where this was done). Run
 everything with `formal/run.sh [seconds per lemma]`; one lemma at a time
-needs up to about 9 GB of memory. All 45 checks finish in about 10 minutes on 4 cores;
+needs up to about 9 GB of memory. All 49 checks finish in about 10 minutes on 4 cores;
 `results.txt` is the last full run. For an `exists-trace` lemma, Tamarin's "verified" means it found
 the trace: for the two lemmas marked "attack found", that trace is the attack.
 
-Analysed: parts 1 to 4 on `main` at 3c0a7ee plus PR 12; parts 5 and 6 on
-`main` at dd70045 (PR 15's version 2 entries, PR 23's write freshness and
+Analysed: parts 1 to 4 on `main` at 3c0a7ee plus PR 12; parts 5 to 7 on
+`main` at dd70045 and 25490fb (PR 15's version 2 entries, PR 23's write
+freshness, PR 31's auditor rule and
 quorum rule).
 
 ## Results
@@ -136,7 +137,23 @@ So the two fixes depend on each other: the 90 s rule closes the window
 only because a quorum above half can't be met without a witness that saw
 the removal.
 
-### 6. Spaces over any number of key changes (`spaces_epochs.spthy`)
+### 6. Plain and auditing witnesses (`auditors.spthy`)
+
+A plain witness checks only that the log grows append-only, so it cosigns
+whatever map root a checkpoint carries; an auditor replays the leaves and
+cosigns only the true map. Three witnesses, quorum 2, no fork.
+
+| Lemma | Result |
+|---|---|
+| true_map_accepted | trace found (expected) |
+| one_auditor_lies_map (audit quorum 1) | trace found: audit quorum 1 tolerates no colluding auditor, whatever the plain witnesses do |
+| false_map_needs_audit_quorum (audit quorum 2) | proven: a false map needs both auditors on the server's side |
+
+This matches `colluders_tolerated()` since PR 31 (SEAL-59):
+min(2q - n - 1, audit_quorum - 1). So parts 2, 3 and 7's "one map all
+devices see" holds while fewer than that many witnesses collude.
+
+### 7. Spaces over any number of key changes (`spaces_epochs.spthy`)
 
 Unbounded: any number of epochs, members added, removed, suspended and
 added back, version 2 wrapping (only the new key to existing members, the
@@ -178,9 +195,9 @@ check who can open each one; the models trust the honest owner on that.
 * The web app's code is honest (SEAL-10: the server serves it).
 * The person compares the device approval code honestly, and a recovery
   code is typed only into the person's own browser.
-* Parts 2, 3 and 6 assume one map that all devices see (honest witness
+* Parts 2, 3 and 7 assume one map that all devices see (honest witness
   quorum as in part 1). Part 4 abstracts membership to "before" and
-  "after" one removal; part 6 drops that.
+  "after" one removal; part 7 drops that.
 * Clocks: the 300 s skew allowance for cosignature times is not modelled;
   a period in parts 4 and 5 stands for the window including it.
 
@@ -197,11 +214,9 @@ check who can open each one; the models trust the honest owner on that.
   model checks every way two steps combine, and by induction on the
   number of steps the same holds for any length. That last step is an
   argument on paper, not a machine proof.
-* Plain and auditing witnesses are one kind in these models; what each
-  checks (consistency only, or the map too) is not modelled separately.
 * The glue in `space.rs` that turns entries into rule steps (decoding,
   v1/v2 formats, skips, problems, and which records may become members)
-  is tested, not proven. Part 6 models the key handling, the Verus proofs
+  is tested, not proven. Part 7 models the key handling, the Verus proofs
   the rules.
 * Agreement of honest members on membership and epoch (PR 15's claim):
   under one map it follows from the log being one chain and the policy
