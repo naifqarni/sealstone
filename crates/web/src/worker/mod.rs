@@ -217,6 +217,7 @@ fn space_summary(s: &Session, v: &SpaceView) -> p::Space {
         personal: s.is_personal(&v.id),
         your_role: v.role_of(&me).map(role).unwrap_or(p::Role::Viewer),
         member_count: v.members.len(),
+        broken: false,
     }
 }
 
@@ -754,10 +755,12 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
                 let mut v: Vec<p::Space> = s.spaces().filter(|v| v.access_ended_at.is_none()).map(|v| space_summary(s, v)).collect();
                 v.extend(failed.iter().map(|(id, _)| p::Space {
                     id: hex::encode(id),
-                    name: "Space that failed its security check".into(),
+                    // The page names it in the reader's language.
+                    name: String::new(),
                     personal: false,
                     your_role: p::Role::Viewer,
                     member_count: 0,
+                    broken: true,
                 }));
                 v.sort_by(|a, b| b.personal.cmp(&a.personal).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
                 Ok(Reply::Spaces(v))

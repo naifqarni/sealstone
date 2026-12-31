@@ -62,9 +62,10 @@ pub fn Shell(children: Children) -> impl IntoView {
         };
         let count = s.member_count;
         view! {
-            <A href=href attr:class=move || if active() { "nav-item active" } else { "nav-item" }>
-                {if s.personal { view! { <I icon=Icon::Lock/> }.into_any() } else { view! { <I icon=Icon::People/> }.into_any() }}
-                <span class="nav-label">{if s.personal { i.t(K::MyFiles).to_string() } else { s.name.clone() }}</span>
+            <A href=href attr:class=move || format!("nav-item{}{}", if active() { " active" } else { "" }, if s.broken { " broken" } else { "" })
+                attr:title=s.broken.then(|| i.t(K::BrokenSpaceHint))>
+                {if s.broken { view! { <I icon=Icon::Alert/> }.into_any() } else if s.personal { view! { <I icon=Icon::Lock/> }.into_any() } else { view! { <I icon=Icon::People/> }.into_any() }}
+                <span class="nav-label">{if s.broken { i.t(K::BrokenSpace).to_string() } else if s.personal { i.t(K::MyFiles).to_string() } else { s.name.clone() }}</span>
                 {(!s.personal && s.your_role == Role::Viewer).then(|| view! { <span class="tag">{tr(K::ViewOnly)}</span> })}
                 {(!s.personal && count > 1).then(|| view! { <span class="count">{move || crate::i18n::digits(i.lang.get(), &count.to_string())}</span> })}
             </A>

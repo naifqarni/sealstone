@@ -693,3 +693,5 @@ body.viewer-open { overflow: hidden; }
   .bulk .btn-label { display: none; }
   .bulk { padding-inline-start: 2.4rem; }
 }
+.nav-item.broken, .nav-item.broken .icon { color: var(--bad); }
+.nav-item.broken:hover { background: var(--bad-soft); }

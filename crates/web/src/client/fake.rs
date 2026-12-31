@@ -160,7 +160,7 @@ impl FakeClient {
         let mut st = self.st.borrow_mut();
         st.accounts.insert(username.into(), Acct { password: password.into(), recovery: normalize_code(&code), safety: safety.clone() });
         st.spaces.push(SpaceRec {
-            space: Space { id: sid, name: "My files".into(), personal: true, your_role: Role::Owner, member_count: 1 },
+            space: Space { id: sid, name: "My files".into(), personal: true, your_role: Role::Owner, member_count: 1, broken: false },
             members: vec![(username.into(), Role::Owner)],
             nodes: BTreeMap::new(),
         });
@@ -412,7 +412,7 @@ impl DriveClient for FakeClient {
         self.wait().await;
         let me = self.me()?;
         let id = self.id();
-        let sp = Space { id, name: name.into(), personal: false, your_role: Role::Owner, member_count: 1 };
+        let sp = Space { id, name: name.into(), personal: false, your_role: Role::Owner, member_count: 1, broken: false };
         self.st.borrow_mut().spaces.push(SpaceRec { space: sp.clone(), members: vec![(me, Role::Owner)], nodes: BTreeMap::new() });
         Ok(sp)
     }

@@ -136,12 +136,14 @@ pub fn Modal(open: RwSignal<bool>, title: Signal<String>, children: ChildrenFn, 
     Effect::new(move |_| {
         if open.get() {
             if let Some(el) = panel.get() {
-                // Focus the first field, else the main button, else anything.
+                // Focus the first field; with none, the safe choice (Cancel),
+                // else the close button. Never the button that acts, so a
+                // stray Enter can't confirm anything (WAI-ARIA dialog pattern).
                 let target = el
                     .query_selector(".modal-body input:not([type=hidden]), .modal-body select, .modal-body textarea")
                     .ok()
                     .flatten()
-                    .or_else(|| el.query_selector(".modal-body button.primary, .modal-body button.danger-solid").ok().flatten())
+                    .or_else(|| el.query_selector(".modal-body button.secondary").ok().flatten())
                     .or_else(|| el.query_selector("button").ok().flatten());
                 if let Some(t) = target.and_then(|t| t.dyn_into::<web_sys::HtmlElement>().ok()) {
                     let _ = t.focus();
