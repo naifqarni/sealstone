@@ -7,6 +7,7 @@
 //! before the core and server are wired in.
 
 pub mod fake;
+pub mod stream;
 pub mod worker;
 
 use async_trait::async_trait;
@@ -134,6 +135,12 @@ pub trait DriveClient {
         progress(1.0);
         let parts = js_sys::Array::of1(&js_sys::Uint8Array::from(bytes.as_slice()));
         web_sys::Blob::new_with_u8_array_sequence(&parts).map_err(|_| ClientError::Other("blob".into()))
+    }
+    /// Sends the checked chunks to the download service worker's port as it
+    /// asks for them (see client::stream). Not every client can.
+    async fn download_stream(&self, item: &Item, port: web_sys::MessagePort, progress: Rc<dyn Fn(f64)>, ticket: u32) -> Result<()> {
+        let _ = (item, port, progress, ticket);
+        Err(ClientError::Other("streaming not supported".into()))
     }
     /// Stops the transfer with this ticket; it then fails with Cancelled.
     /// Past the point where an upload is being recorded it finishes anyway.

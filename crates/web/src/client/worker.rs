@@ -69,6 +69,11 @@ impl WorkerClient {
     }
 
     async fn send_with(&self, cmd: Cmd, file: Option<&web_sys::File>, progress: Option<Rc<dyn Fn(f64)>>) -> Answer {
+        self.send_full(cmd, file, None, progress).await
+    }
+
+    /// `port` is transferred with the message (a download's stream).
+    async fn send_full(&self, cmd: Cmd, file: Option<&web_sys::File>, port: Option<web_sys::MessagePort>, progress: Option<Rc<dyn Fn(f64)>>) -> Answer {
         let id = self.next.get();
         self.next.set(id.wrapping_add(1));
         let (tx, rx) = oneshot::channel();
@@ -80,6 +85,9 @@ impl WorkerClient {
             let _ = Reflect::set(&msg, &"f".into(), f);
         }
         let transfer = Array::of1(&bytes.buffer());
+        if let Some(p) = port {
+            transfer.push(&p);
+        }
         if !self.ready.get() {
             self.held.borrow_mut().push((msg, transfer));
         } else if self.worker.post_message_with_transfer(&msg, &transfer).is_err() {
@@ -237,6 +245,11 @@ impl DriveClient for WorkerClient {
         r?;
         extra.and_then(|b| b.dyn_into::<web_sys::Blob>().ok()).ok_or(ClientError::Other("no data".into()))
     }
+    async fn download_stream(&self, item: &Item, port: web_sys::MessagePort, progress: Rc<dyn Fn(f64)>, ticket: u32) -> Result<()> {
+        let cmd = Cmd::Download { space: item.space.clone(), node: item.id.clone(), ticket };
+        let (r, _) = self.send_full(cmd, None, Some(port), Some(progress)).await;
+        expect!(r, Reply::Done => ())
+    }
     fn cancel(&self, ticket: u32) {
         if ticket == 0 {
             return;
@@ -293,38 +306,74 @@ impl DriveClient for WorkerClient {
     }
 }
 
-/// Starts the worker under Trusted Types (SEAL-33). The server's CSP allows
-/// one policy, "sealstone", and the policy made here turns exactly one URL,
-/// the worker loader on this origin, into a script URL; anything else
-/// throws. Browsers without Trusted Types get the plain URL.
-fn new_worker(url: &str) -> std::result::Result<web_sys::Worker, JsValue> {
+/// The download service worker's script (assets/dl/sw.js); its scope is /dl/.
+pub const SW_URL: &str = "/dl/sw.js";
+
+thread_local! {
+    /// The one "sealstone" policy (the CSP allows it to be made once).
+    static POLICY: std::cell::RefCell<Option<JsValue>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Turns one of exactly two same-origin URLs, the worker loader and the
+/// download service worker, into a script URL under Trusted Types
+/// (SEAL-33); anything else throws. Browsers without Trusted Types get the
+/// plain URL.
+pub(crate) fn script_url(url: &str, worker_loader: &str) -> std::result::Result<JsValue, JsValue> {
     let window = web_sys::window().ok_or_else(|| JsValue::from_str("no window"))?;
     let origin = window.location().origin()?;
-    let allowed = web_sys::Url::new_with_base(url, &origin)?;
-    if allowed.origin() != origin {
-        return Err(JsValue::from_str("worker must be on this origin"));
-    }
-    let allowed = allowed.href();
-    let tt = Reflect::get(&window, &"trustedTypes".into())?;
-    let script_url: JsValue = if tt.is_undefined() || tt.is_null() {
-        allowed.clone().into()
-    } else {
-        let check = Closure::<dyn Fn(String) -> std::result::Result<String, JsValue>>::new({
-            let allowed = allowed.clone();
-            let origin = origin.clone();
-            move |u: String| {
-                let abs = web_sys::Url::new_with_base(&u, &origin).map(|x| x.href()).unwrap_or_default();
-                if abs == allowed { Ok(abs) } else { Err(js_sys::TypeError::new("script URL not allowed").into()) }
-            }
-        });
-        let rules = Object::new();
-        Reflect::set(&rules, &"createScriptURL".into(), check.as_ref())?;
-        check.forget(); // the policy keeps it for the page's lifetime
-        let create: js_sys::Function = Reflect::get(&tt, &"createPolicy".into())?.dyn_into()?;
-        let policy = create.call2(&tt, &"sealstone".into(), &rules)?;
-        let make: js_sys::Function = Reflect::get(&policy, &"createScriptURL".into())?.dyn_into()?;
-        make.call1(&policy, &allowed.into())?
+    let abs = |u: &str| -> std::result::Result<String, JsValue> {
+        let x = web_sys::Url::new_with_base(u, &origin)?;
+        if x.origin() != origin {
+            return Err(JsValue::from_str("script must be on this origin"));
+        }
+        Ok(x.href())
     };
+    let wanted = abs(url)?;
+    let allowed = [abs(worker_loader)?, abs(SW_URL)?];
+    if !allowed.contains(&wanted) {
+        return Err(JsValue::from_str("script URL not allowed"));
+    }
+    let tt = Reflect::get(&window, &"trustedTypes".into())?;
+    if tt.is_undefined() || tt.is_null() {
+        return Ok(wanted.into());
+    }
+    let policy = match POLICY.with(|p| p.borrow().clone()) {
+        Some(p) => p,
+        None => {
+            let check = Closure::<dyn Fn(String) -> std::result::Result<String, JsValue>>::new({
+                let origin = origin.clone();
+                move |u: String| {
+                    let abs = web_sys::Url::new_with_base(&u, &origin).map(|x| x.href()).unwrap_or_default();
+                    if allowed.contains(&abs) { Ok(abs) } else { Err(js_sys::TypeError::new("script URL not allowed").into()) }
+                }
+            });
+            let rules = Object::new();
+            Reflect::set(&rules, &"createScriptURL".into(), check.as_ref())?;
+            check.forget(); // the policy keeps it for the page's lifetime
+            let create: js_sys::Function = Reflect::get(&tt, &"createPolicy".into())?.dyn_into()?;
+            let p = create.call2(&tt, &"sealstone".into(), &rules)?;
+            POLICY.with(|x| *x.borrow_mut() = Some(p.clone()));
+            p
+        }
+    };
+    let make: js_sys::Function = Reflect::get(&policy, &"createScriptURL".into())?.dyn_into()?;
+    make.call1(&policy, &wanted.into())
+}
+
+thread_local! {
+    static LOADER: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// The worker loader's URL, once the worker has started.
+pub(crate) fn loader_url() -> String {
+    LOADER.with(|l| l.borrow().clone())
+}
+
+/// Starts the worker under Trusted Types (SEAL-33).
+fn new_worker(url: &str) -> std::result::Result<web_sys::Worker, JsValue> {
+    let window = web_sys::window().ok_or_else(|| JsValue::from_str("no window"))?;
+    LOADER.with(|l| *l.borrow_mut() = url.to_string());
+    let script_url = script_url(url, url)?;
     let ctor: js_sys::Function = Reflect::get(&window, &"Worker".into())?.dyn_into()?;
     Reflect::construct(&ctor, &Array::of1(&script_url))?.dyn_into()
 }

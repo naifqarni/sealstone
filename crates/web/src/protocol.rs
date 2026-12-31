@@ -304,7 +304,10 @@ pub enum Cmd {
         modified: u64,
         ticket: u32,
     },
-    /// Answered with `Reply::Bytes` and the checked file as a Blob.
+    /// Answered with `Reply::Bytes` and the checked file as a Blob. With
+    /// a MessagePort next to the message (the download service worker's
+    /// end), the checked chunks go there one at a time as it asks for them
+    /// instead, and the answer is `Reply::Done`.
     Download {
         space: Id,
         node: Id,

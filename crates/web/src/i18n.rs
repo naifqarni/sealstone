@@ -135,6 +135,7 @@ strings! {
     TrCollapse => "Hide transfers", "إخفاء عمليات النقل";
     TrExpand => "Show transfers", "إظهار عمليات النقل";
     TrClear => "Clear finished", "مسح المكتملة";
+    TrBadFile => "This file didn't pass its checks, so it wasn't saved.", "لم يجتز هذا الملف التحقق، لذلك لم يُحفظ.";
     Rename => "Rename", "إعادة تسمية";
     Move => "Move", "نقل";
     Delete => "Delete", "حذف";
