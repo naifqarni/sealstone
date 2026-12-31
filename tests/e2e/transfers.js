@@ -30,6 +30,7 @@ async function pickDownload(p, name) {
   await p.click(`button[aria-label="More · ${name}"]`);
   return p.click('[role=menuitem]:has-text("Download")');
 }
+const walk2 = (d, out) => fs.readdirSync(d, { withFileTypes: true }).forEach(e => e.isDirectory() ? walk2(path.join(d, e.name), out) : out.push(path.join(d, e.name)));
 const listed = async (p, name) => (await p.locator(`button[aria-label="More · ${name}"]`).count()) > 0;
 
 async function throttle(p, kbps) {
@@ -142,6 +143,31 @@ async function unthrottle(cdp) {
     await p.waitForSelector('.transfer.failed:has-text("changed.bin")', { timeout: 30000 });
     const said = await p.locator('.transfer.failed:has-text("changed.bin") .transfer-meta').innerText();
     ok(said.includes("didn't pass its checks"), 'and the row says the file failed its checks: ' + said);
+
+    // The server cuts a chunk short, or leaves the last one out: the
+    // browser must end up with no finished file either way.
+    for (const [label, harm] of [
+      ['cut short', f => { const b = fs.readFileSync(f); fs.writeFileSync(f, b.subarray(0, b.length - 1000)); }],
+      ['left out', f => fs.unlinkSync(f)],
+    ]) {
+      const name = 'harm-' + label.replace(' ', '-') + '.bin';
+      const src = file(name, 20 * 1024 * 1024);
+      const n1 = await doneCount(p);
+      await p.setInputFiles('input[type=file]:not([webkitdirectory])', src);
+      await waitDone(p, n1 + 1);
+      await p.waitForTimeout(1500);
+      const blobs = []; walk2(process.env.SEALSTONE_BLOBS, blobs);
+      // The newest stored chunk of this file: written last, so the last or
+      // one of the last chunks.
+      harm(blobs.map(f => [fs.statSync(f).mtimeMs, f]).sort((a, b) => b[0] - a[0])[0][1]);
+      await p.click('.transfers-head button[aria-label="Hide transfers"]');
+      const [d] = await Promise.all([p.waitForEvent('download', { timeout: 60000 }), pickDownload(p, name)]);
+      const why = await d.failure();
+      ok(why !== null, `a chunk ${label} by the server fails the streamed download (${why})`);
+      const left = await d.path().catch(() => null);
+      ok(!left || !fs.existsSync(left), `and no finished file is left (${label})`);
+      await p.waitForSelector(`.transfer.failed:has-text("${name}")`, { timeout: 30000 });
+    }
   } else console.log('skip changed-chunk check (set SEALSTONE_BLOBS)');
 
   // 6. Clear finished rows; the panel goes away.
@@ -153,6 +179,7 @@ async function unthrottle(cdp) {
   await p.setInputFiles('input[type=file]:not([webkitdirectory])', big);
   await p.waitForSelector('.transfers', { timeout: 10000 });
   await p.waitForTimeout(500);
+  await p.click('.transfers-summary'); // a fresh user gesture, as before a real close
   let asked = false;
   p.once('dialog', async d => { asked = d.type() === 'beforeunload'; await d.dismiss(); });
   await p.close({ runBeforeUnload: true });
