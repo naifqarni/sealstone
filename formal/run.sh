@@ -21,4 +21,24 @@ done
 for f in account_keys.spthy identity_map.spthy spaces.spthy; do
   for l in $(grep -oP '^lemma \K\w+' $f); do run $f "$l"; done
 done
+# Write freshness (PR 23): three witnesses with quorum 2, and two with quorum 1.
+for l in removal_can_be_confirmed stale_write_within_window no_stale_write_after_window one_colluder_reopens_it; do
+  run write_freshness.spthy "$l" -D=N3Q2
+done
+for l in removal_can_be_confirmed stale_write_within_window stale_write_forever_with_small_quorum; do
+  run write_freshness.spthy "$l" -D=N2Q1
+done
+# Plain and auditing witnesses: audit quorum 1, then 2.
+for l in true_map_accepted one_auditor_lies_map; do run auditors.spthy "$l" -D=A1; done
+for l in true_map_accepted false_map_needs_audit_quorum; do run auditors.spthy "$l" -D=A2; done
+# Spaces over any number of epochs. These need the "consecutive" heuristic.
+for l in start_unique next_after_start executable knows_only_members key_only_from_wraps epoch_key_secret \
+         held_keys_are_epoch_keys files_use_epoch_keys file_needs_key file_secret removed_reads_nothing_new; do
+  run spaces_epochs.spthy "$l" --heuristic=C
+done
+run spaces_epochs.spthy readded_reads_history --heuristic=s
+# Without the key commitment check the prover finds a planted key: expected to be falsified.
+out=$(timeout "$t" tamarin-prover --derivcheck-timeout=0 --prove=files_use_epoch_keys --heuristic=C -D=NOCOMMIT spaces_epochs.spthy 2>&1 | grep -E "^  files_use_epoch_keys .*(verified|falsified|incomplete)")
+echo "spaces_epochs.spthy -D=NOCOMMIT ${out:-  files_use_epoch_keys: timed out or crashed} (expected: falsified)"
+case "$out" in *falsified*) ;; *) fail=1 ;; esac
 exit $fail

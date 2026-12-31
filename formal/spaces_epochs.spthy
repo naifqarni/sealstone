@@ -1,0 +1,221 @@
+theory SealstoneSpaceEpochs
+begin
+
+/*
+  A shared space over any number of key changes (DESIGN.md section 6;
+  crates/core/src/space.rs: build_as, check_and_apply_v2, try_take_keyring;
+  crates/policy). This is the part spaces.spthy left out: there the space
+  had one removal and a 'before' and 'after' state. Here it has unboundedly
+  many epochs, members added, removed and added again, and version 2 key
+  wrapping.
+
+  What the design does, and how it is modelled:
+  * Only owners start an epoch (proven in crates/policy). Owner O is honest;
+    a dishonest owner can hand the keys to anyone, so there is nothing to
+    prove for it.
+  * A key change (RemoveMember, Rekey, ReplaceMember) makes a fresh epoch
+    key and wraps it to exactly the members after the change (policy:
+    exactly_members). Rule Next starts the epoch, rule Carry wraps it to
+    one member of the previous epoch. A member removed by that change can't
+    be carried (restriction Not_carried_after_removal). Not carrying some
+    other member only makes the attacker weaker, so it is allowed.
+  * Version 2 wraps only the new key to existing members, and the whole
+    keyring to newcomers (AddMember wraps keys 0..e to the newcomer). The
+    model gives everyone who holds key e every older key too. That is what a member who was there all along, or a
+    newcomer, has in the code anyway (rule Older); it can only give the
+    attacker more, so proofs stay sound.
+  * Every entry carries key_commit = H(space, epoch, key), signed by its
+    author. A member's device takes a received key for an epoch only if it
+    matches the commitment in the owner's signed entry (candidate()). The
+    attacker (the server, and every compromised member) can send any wrap
+    it likes, the junk keys of SEAL-48 included.
+  * Compromise: any member except O can be taken over at any time
+    (Compromise). That covers a member removed later, and a recovery code
+    used by someone else: the recovery bundle holds the member's current
+    keys (client.rs: recover), so the code holder has the old keys. The
+    owners' suspension (PR 12, SEAL-44) is a RemoveMember of those keys,
+    and let_back_in is an AddMember of the new keys by an owner.
+
+  Not modelled: the witnessed log that makes all members see the same
+  entries (witnesses.spthy, write_freshness.spthy), and the stale-view
+  window F2 (spaces.spthy). Here every device sees the owner's entries as
+  they are made.
+*/
+
+builtins: symmetric-encryption, asymmetric-encryption, signing, hashing
+
+functions: dk/1 [private], ok/1 [private], ek/1 [private], fl/1 [private]
+// a member's KEM secret, the owner's signing key, an epoch key, a file's
+// contents (private constructors: never mistaken for a space id or the like)
+
+restriction Eq: "All x y #i. Eq(x, y) @ i ==> x = y"
+restriction Neq: "All x y #i. Neq(x, y) @ i ==> not (x = y)"
+
+// One successor per epoch: the space is a hash chain (and the witnessed
+// log keeps everyone on the same one).
+restriction One_successor:
+  "All s k a b #i #j. NextEpoch(s, k, a) @ i & NextEpoch(s, k, b) @ j ==> #i = #j"
+
+restriction Not_carried_after_removal:
+  "All s k a #i #j. Removed(s, k, a) @ i & Carried(s, k, a) @ j ==> F"
+
+restriction Once_compromised: "All a #i #j. Compromise(a) @ i & Compromise(a) @ j ==> #i = #j"
+
+rule Owner_key:
+  [ ] --[ Once('owner') ]-> [ !Owner(pk(ok('O'))), Out(pk(ok('O'))) ]
+
+restriction Once: "All x #i #j. Once(x) @ i & Once(x) @ j ==> #i = #j"
+
+rule Member_key:
+  [ ] --[ Neq($A, 'O') ]-> [ !Kem($A), Out(pk(dk($A))) ]
+
+rule Compromise:
+  [ !Kem($A) ] --[ Compromise($A), Compromised($A) ]-> [ Out(dk($A)) ]
+
+// The owner creates a space: epoch 0, wrapped to itself.
+rule Create:
+  [ Fr(~s), Fr(~k), !Owner(opk) ]
+  --[ EpochStart(~s, ~k), MemberAt(~s, ~k, 'O') ]->
+  [ !Epoch(~s, ~k), !Mem(~s, ~k, 'O'),
+    Out(<'commit', ~s, h(<~s, ek(~k)>), sign(<'commit', ~s, h(<~s, ek(~k)>)>, ok('O'))>) ]
+
+// AddMember (share, let_back_in): the newcomer gets the current key (and,
+// through rule Older, every older one).
+rule Add:
+  [ !Epoch(~s, ~k), !Kem($A) ]
+  --[ MemberAt(~s, ~k, $A), Added(~s, ~k, $A), Knows(~s, ~k, $A) ]->
+  [ !Mem(~s, ~k, $A), !Know(~s, ~k, $A), Out(aenc(<'wrap', ~s, ek(~k)>, pk(dk($A)))) ]
+
+// A key change: fresh epoch key, optionally removing $R.
+rule Next_remove:
+  [ !Epoch(~s, ~k), Fr(~k2) ]
+  --[ NextEpoch(~s, ~k, ~k2), EpochStart(~s, ~k2), Removed(~s, ~k2, $R), MemberAt(~s, ~k2, 'O') ]->
+  [ !Epoch(~s, ~k2), !NextEp(~s, ~k, ~k2), !Mem(~s, ~k2, 'O'),
+    Out(<'commit', ~s, h(<~s, ek(~k2)>), sign(<'commit', ~s, h(<~s, ek(~k2)>)>, ok('O'))>) ]
+
+rule Next_rekey:
+  [ !Epoch(~s, ~k), Fr(~k2) ]
+  --[ NextEpoch(~s, ~k, ~k2), EpochStart(~s, ~k2), MemberAt(~s, ~k2, 'O') ]->
+  [ !Epoch(~s, ~k2), !NextEp(~s, ~k, ~k2), !Mem(~s, ~k2, 'O'),
+    Out(<'commit', ~s, h(<~s, ek(~k2)>), sign(<'commit', ~s, h(<~s, ek(~k2)>)>, ok('O'))>) ]
+
+// The new key is wrapped to a member of the previous epoch who stays.
+rule Carry:
+  [ !NextEp(~s, ~k, ~k2), !Mem(~s, ~k, $A), !Kem($A) ]
+  --[ Carried(~s, ~k2, $A), MemberAt(~s, ~k2, $A), Knows(~s, ~k2, $A) ]->
+  [ !Mem(~s, ~k2, $A), !Know(~s, ~k2, $A), Out(aenc(<'wrap', ~s, ek(~k2)>, pk(dk($A)))) ]
+
+// The keyring: whoever holds an epoch's key also gets the one before it
+// (newcomers get keys 0..e; members who stayed had them already).
+rule Older:
+  [ !Know(~s, ~k2, $A), !NextEp(~s, ~k, ~k2), !Kem($A) ]
+  --[ Knows(~s, ~k, $A), Older(~s, ~k, $A) ]->
+  [ !Know(~s, ~k, $A), Out(aenc(<'wrap', ~s, ek(~k)>, pk(dk($A)))) ]
+
+// A member's device takes a received key only if it matches the owner's
+// signed commitment (#ifdef NOCOMMIT: the check is left out, to show it is
+// needed).
+#ifdef NOCOMMIT
+rule Accept_key:
+  [ !Kem($A), In(aenc(<'wrap', s, k>, pk(dk($A)))) ]
+  --[ Accepted($A, s, k) ]->
+  [ !Holds($A, s, k) ]
+#else
+// The signature check, as a pattern: only the owner's key signs commitments.
+rule Accept_key:
+  [ !Kem($A), In(aenc(<'wrap', s, k>, pk(dk($A)))),
+    In(sign(<'commit', s, h(<s, k>)>, ok('O'))) ]
+  --[ Accepted($A, s, k) ]->
+  [ !Holds($A, s, k) ]
+#endif
+
+rule Owner_holds:
+  [ !Mem(~s, ~k, 'O') ] --> [ !Holds('O', ~s, ek(~k)) ]
+
+// A member uploads a file under a key its device holds. With the
+// commitment check, every held key is an epoch key (lemma
+// held_keys_are_epoch_keys), so the pattern ek(k) loses nothing; without it
+// (NOCOMMIT) any key is allowed.
+#ifdef NOCOMMIT
+rule Upload:
+  [ !Holds($A, s, k), Fr(~f) ]
+  --[ File(s, k, ~f), Uploader($A) ]->
+  [ Out(senc(<'file', fl(~f)>, k)) ]
+#else
+rule Upload:
+  [ !Holds($A, s, ek(k)), Fr(~f) ]
+  --[ File(s, ek(k), ~f), Uploader($A) ]->
+  [ Out(senc(<'file', fl(~f)>, ek(k))) ]
+#endif
+
+/* ---------------------------------------------------------------- lemmas */
+
+// Helpers: each epoch key starts once, after the one before it.
+lemma start_unique [reuse]:
+  "All s s2 k #i #j. EpochStart(s, k) @ i & EpochStart(s2, k) @ j ==> #i = #j & s = s2"
+
+lemma next_after_start [reuse, use_induction]:
+  "All s k k2 #n. NextEpoch(s, k, k2) @ n ==>
+     (Ex #i. EpochStart(s, k) @ i & #i < #n) & EpochStart(s, k2) @ n"
+
+lemma executable:
+  exists-trace
+  "Ex s k0 k1 f #a #b #c #d.
+     EpochStart(s, k0) @ a & Added(s, k0, 'Bob') @ b & NextEpoch(s, k0, k1) @ c
+   & File(s, ek(k1), f) @ d & Uploader('Bob') @ d
+   & not (Ex x #y. Compromised(x) @ y)"
+
+// Who holds an epoch's key: a member of that epoch or of a later one.
+lemma knows_only_members [use_induction, reuse]:
+  "All s k a #i. Knows(s, k, a) @ i ==>
+     Ex k2 #m #c #c0. MemberAt(s, k2, a) @ m & EpochStart(s, k2) @ c & EpochStart(s, k) @ c0
+       & (k2 = k | #c0 < #c)"
+
+lemma key_only_from_wraps [reuse]:
+  "All s k #i #j. EpochStart(s, k) @ i & KU(ek(k)) @ j ==>
+     Ex a #w #x. Knows(s, k, a) @ w & Compromised(a) @ x"
+
+// The epoch key of an epoch is known only if someone compromised was a
+// member of that epoch or of a later one.
+lemma epoch_key_secret [reuse]:
+  "All s k #i #j. EpochStart(s, k) @ i & KU(ek(k)) @ j ==>
+     Ex a k2 #m #c #x. MemberAt(s, k2, a) @ m & EpochStart(s, k2) @ c & Compromised(a) @ x
+       & (k2 = k | #i < #c)"
+
+// Every file is under the owner's epoch key for that space. Fails with
+// -D=NOCOMMIT: without the key commitment, any member (or the server) can
+// hand a device a key it chose, and the device writes new files with it.
+lemma held_keys_are_epoch_keys:
+  "All a s key #i. Accepted(a, s, key) @ i ==> Ex k #c. key = ek(k) & EpochStart(s, k) @ c"
+
+lemma files_use_epoch_keys [reuse]:
+  "All s key f #i. File(s, key, f) @ i ==> Ex k #c. key = ek(k) & EpochStart(s, k) @ c"
+
+lemma file_needs_key [reuse]:
+  "All s k f #i #j. File(s, ek(k), f) @ i & KU(fl(f)) @ j ==> Ex #x. KU(ek(k)) @ x"
+
+// Files: the same, for every file an honest or dishonest member uploads.
+lemma file_secret:
+  "All s k f #i #j. File(s, ek(k), f) @ i & KU(fl(f)) @ j ==>
+     Ex a k2 #m #c #c0 #x. EpochStart(s, k) @ c0 & MemberAt(s, k2, a) @ m & EpochStart(s, k2) @ c
+       & Compromised(a) @ x & (k2 = k | #c0 < #c)"
+
+// Removal and suspension: someone removed at epoch k2 (and compromised, so
+// holding every old key) learns nothing from k2 on unless they are added
+// back, or some other compromised member is there.
+lemma removed_reads_nothing_new:
+  "All s k2 r f #i #rm #j. Removed(s, k2, r) @ rm & File(s, ek(k2), f) @ i & KU(fl(f)) @ j ==>
+     (Ex k3 #m #c #c2. MemberAt(s, k3, r) @ m & EpochStart(s, k3) @ c & EpochStart(s, k2) @ c2 & #c2 < #c)
+   | (Ex k3 #m #c #c2. Added(s, k3, r) @ m & EpochStart(s, k3) @ c & EpochStart(s, k2) @ c2 & (k3 = k2 | #c2 < #c))
+   | (Ex a k3 #m #c #c2 #x. not (a = r) & MemberAt(s, k3, a) @ m & Compromised(a) @ x
+        & EpochStart(s, k3) @ c & EpochStart(s, k2) @ c2 & (k3 = k2 | #c2 < #c))"
+
+// By design: a member added back (let_back_in) reads what was written
+// while they were out, because newcomers get the whole keyring.
+lemma readded_reads_history:
+  exists-trace
+  "Ex s k1 k2 #a #c #d #e.
+     Removed(s, k1, 'Dana') @ a & NextEpoch(s, k1, k2) @ c
+   & Added(s, k2, 'Dana') @ d & Older(s, k1, 'Dana') @ e"
+
+end
