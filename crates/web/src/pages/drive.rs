@@ -5,7 +5,7 @@ use super::{Preview, blob_url, previewable, save_bytes};
 use crate::app::{AppState, use_app};
 use crate::client::{Crumb, Integrity, Item, ItemKind, Role, Space};
 use crate::i18n::{I18n, K, err_text, tr, use_i18n, when};
-use crate::ui::icons::{I, Icon, file_kind, icon_for};
+use crate::ui::icons::{I, Icon, file_kind};
 use crate::ui::{EmptyState, ErrorState, Field, Modal, SkeletonRows, Spinner, Toasts, dismissable, human_size, menu_keys};
 use leptos::ev;
 use leptos::html;
@@ -20,7 +20,7 @@ enum Dialog {
     None,
     NewFolder,
     Rename(Item),
-    Move(Item),
+    Move(Vec<Item>),
     Share,
 }
 
@@ -41,6 +41,119 @@ struct Ctx {
     /// Opens the file picker (or the folder picker).
     pick_files: Callback<()>,
     pick_folder: Callback<()>,
+    /// Ticked items, by id, in the order they were ticked.
+    selected: RwSignal<Vec<String>>,
+    /// The last item ticked or clicked, for Shift+click ranges.
+    anchor: RwSignal<Option<String>>,
+    /// What's on screen: the folder's items, filtered and sorted.
+    visible: Memo<Vec<Item>>,
+    filter: RwSignal<String>,
+    sort: RwSignal<Sort>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SortBy {
+    Name,
+    Modified,
+    Size,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Sort {
+    by: SortBy,
+    desc: bool,
+}
+
+impl Sort {
+    fn code(self) -> String {
+        let by = match self.by {
+            SortBy::Name => "name",
+            SortBy::Modified => "modified",
+            SortBy::Size => "size",
+        };
+        format!("{by}-{}", if self.desc { "desc" } else { "asc" })
+    }
+    fn from_code(s: &str) -> Self {
+        let (by, dir) = s.split_once('-').unwrap_or(("name", "asc"));
+        let by = match by {
+            "modified" => SortBy::Modified,
+            "size" => SortBy::Size,
+            _ => SortBy::Name,
+        };
+        Sort { by, desc: dir == "desc" }
+    }
+    /// Clicking a column: the same one flips the order; a new one starts
+    /// where people expect (A to Z, newest first, largest first).
+    fn toggle(self, by: SortBy) -> Self {
+        if self.by == by { Sort { by, desc: !self.desc } } else { Sort { by, desc: by != SortBy::Name } }
+    }
+}
+
+fn size_of(it: &Item) -> u64 {
+    match &it.kind {
+        ItemKind::File { size, .. } => *size,
+        ItemKind::Folder => 0,
+    }
+}
+
+/// Folders first, then the chosen order; names compare without case and
+/// with numbers in order ("file 2" before "file 10").
+fn sort_items(v: &mut [Item], sort: Sort) {
+    v.sort_by(|a, b| {
+        let folders = b.is_folder().cmp(&a.is_folder());
+        let by = match sort.by {
+            SortBy::Name => natural_cmp(&a.name, &b.name),
+            SortBy::Modified => a.modified.cmp(&b.modified).then_with(|| natural_cmp(&a.name, &b.name)),
+            SortBy::Size => size_of(a).cmp(&size_of(b)).then_with(|| natural_cmp(&a.name, &b.name)),
+        };
+        folders.then(if sort.desc { by.reverse() } else { by })
+    });
+}
+
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (x.peek().copied(), y.peek().copied()) {
+            (None, None) => return a.cmp(b),
+            (None, _) => return Ordering::Less,
+            (_, None) => return Ordering::Greater,
+            (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
+                let mut n = String::new();
+                while let Some(c) = x.peek().copied().filter(char::is_ascii_digit) {
+                    n.push(c);
+                    x.next();
+                }
+                let mut m = String::new();
+                while let Some(d) = y.peek().copied().filter(char::is_ascii_digit) {
+                    m.push(d);
+                    y.next();
+                }
+                let (n2, m2) = (n.trim_start_matches('0'), m.trim_start_matches('0'));
+                let o = n2.len().cmp(&m2.len()).then_with(|| n2.cmp(m2));
+                if o != Ordering::Equal {
+                    return o;
+                }
+            }
+            (Some(c), Some(d)) => {
+                let o = c.to_lowercase().cmp(d.to_lowercase());
+                if o != Ordering::Equal {
+                    return o;
+                }
+                x.next();
+                y.next();
+            }
+        }
+    }
+}
+
+/// True while typing in a field, so list shortcuts stay out of the way.
+fn typing() -> bool {
+    document().active_element().is_some_and(|e| match e.tag_name().as_str() {
+        "TEXTAREA" | "SELECT" => true,
+        "INPUT" => !matches!(e.get_attribute("type").as_deref(), Some("checkbox" | "radio" | "button")),
+        _ => false,
+    })
 }
 
 fn report(i: I18n, toasts: Toasts, e: &crate::client::ClientError) {
@@ -177,8 +290,55 @@ pub fn Drive() -> impl IntoView {
             f.click()
         }
     });
-    let ctx = Ctx { space, folder, dialog, open_file, can_write, pick_files, pick_folder };
+    let sort = RwSignal::new(Sort::from_code(&crate::app::pref("sealstone.sort").unwrap_or_default()));
+    Effect::new(move |_| crate::app::set_pref("sealstone.sort", &sort.get().code()));
+    let visible = Memo::new(move |_| {
+        let q = filter.get().to_lowercase();
+        let mut v: Vec<Item> = items_now.with(|v| v.iter().filter(|it| q.is_empty() || it.name.to_lowercase().contains(&q)).cloned().collect());
+        sort_items(&mut v, sort.get());
+        v
+    });
+    let selected = RwSignal::new(Vec::<String>::new());
+    let anchor = RwSignal::new(None::<String>);
+    // Ticks follow the items: gone items drop out, a new folder starts clear.
+    Effect::new(move |_| {
+        let ids: std::collections::HashSet<String> = visible.with(|v| v.iter().map(|it| it.id.clone()).collect());
+        if selected.with_untracked(|s| s.iter().any(|id| !ids.contains(id))) {
+            selected.update(|s| s.retain(|id| ids.contains(id)));
+        }
+    });
+    Effect::new(move |_| {
+        space.track();
+        folder.track();
+        selected.set(vec![]);
+        anchor.set(None);
+    });
+    let ctx = Ctx { space, folder, dialog, open_file, can_write, pick_files, pick_folder, selected, anchor, visible, filter, sort };
     provide_context(ctx);
+    // List shortcuts: Ctrl/Cmd+A ticks everything, Delete moves the ticked
+    // items to the trash, Escape clears the ticks.
+    let keys = {
+        let app = app.clone();
+        window_event_listener(ev::keydown, move |e| {
+            if typing() || ctx.dialog.get_untracked() != Dialog::None || open_file.get_untracked().is_some() || e.default_prevented() {
+                return;
+            }
+            let k = e.key();
+            if (e.ctrl_key() || e.meta_key()) && k.eq_ignore_ascii_case("a") {
+                e.prevent_default();
+                selected.set(visible.with_untracked(|v| v.iter().map(|it| it.id.clone()).collect()));
+            } else if k == "Escape" && !selected.with_untracked(Vec::is_empty) {
+                selected.set(vec![]);
+            } else if (k == "Delete" || (k == "Backspace" && (e.ctrl_key() || e.meta_key()))) && can_write.get_untracked() {
+                let picked = picked_items(ctx);
+                if !picked.is_empty() {
+                    e.prevent_default();
+                    move_to_trash(app.clone(), ctx, i, toasts, picked);
+                }
+            }
+        })
+    };
+    on_cleanup(move || keys.remove());
     // Escape closes the preview when no dialog or menu is open.
     let esc = window_event_listener(ev::keydown, move |e| {
         if e.key() == "Escape" && ctx.dialog.get_untracked() == Dialog::None && !e.default_prevented() {
@@ -226,6 +386,14 @@ pub fn Drive() -> impl IntoView {
                 <header class="toolbar">
                     <Breadcrumbs listing=listing/>
                     <div class="toolbar-actions">
+                        <Show when=move || { items_now.with(|v| v.len() > 8) || !filter.with(String::is_empty) }>
+                            <label class="filter">
+                                <I icon=Icon::Search/>
+                                <input type="search" placeholder=move || i.t(K::Filter) aria-label=move || i.t(K::Filter)
+                                    prop:value=move || filter.get() on:input=move |e| filter.set(event_target_value(&e))
+                                    on:keydown=move |e: ev::KeyboardEvent| if e.key() == "Escape" && !filter.get_untracked().is_empty() { e.prevent_default(); filter.set(String::new()) }/>
+                            </label>
+                        </Show>
                         <IntegrityChip integrity=integrity/>
                         {move || this_space.get().filter(|s| !s.personal).map(|s| view! { <MembersButton space=s/> })}
                         <Show when=move || can_write.get()>
@@ -268,14 +436,11 @@ pub fn Drive() -> impl IntoView {
                                     let text = err_text(i, &e);
                                     view! { <ErrorState text=text retry=Callback::new(move |_| { list_state.set(ListState::Loading); listing.refetch() })/> }.into_any()
                                 }
-                                ListState::Ready => view! { <ItemList items=Signal::from(items_now) filter=filter/> }.into_any(),
+                                ListState::Ready => view! { <ItemList/> }.into_any(),
                             }}
 
                     </div>
-                    {move || open_file.get().map(|item| view! {
-                        <div class="sheet-scrim" on:click=move |_| open_file.set(None)></div>
-                        <FilePreview item=item/>
-                    })}
+                    {move || open_file.get().map(|item| view! { <FilePreview item=item/> })}
                 </div>
                 <Show when=move || { dragging.get() > 0 }>
                     <div class="dropzone"><div><I icon=Icon::Upload/><p>{tr(K::DropHere)}</p></div></div>
@@ -461,16 +626,50 @@ fn MembersButton(space: Space) -> impl IntoView {
     }
 }
 
+/// The ticked items, in screen order.
+fn picked_items(ctx: Ctx) -> Vec<Item> {
+    let sel = ctx.selected.get_untracked();
+    ctx.visible.with_untracked(|v| v.iter().filter(|it| sel.contains(&it.id)).cloned().collect())
+}
+
 #[component]
-fn ItemList(items: Signal<Vec<Item>>, filter: RwSignal<String>) -> impl IntoView {
+fn SortHead(by: SortBy, label: K, class: &'static str) -> impl IntoView {
+    let ctx = expect_context::<Ctx>();
+    let on = move || ctx.sort.get().by == by;
+    let aria = move || match (on(), ctx.sort.get().desc) {
+        (false, _) => "none",
+        (true, false) => "ascending",
+        (true, true) => "descending",
+    };
+    view! {
+        <span class=class role="columnheader" aria-sort=aria>
+            <button class="sort" class:on=on on:click=move |_| ctx.sort.update(|s| *s = s.toggle(by))>
+                {tr(label)}
+                {move || on().then(|| if ctx.sort.get().desc { view! { <I icon=Icon::ArrowDown/> } } else { view! { <I icon=Icon::ArrowUp/> } })}
+            </button>
+        </span>
+    }
+}
+
+#[component]
+fn ItemList() -> impl IntoView {
     let ctx = expect_context::<Ctx>();
     let i = use_i18n();
-    let shown = move || {
-        let q = filter.get().to_lowercase();
-        items.with(|v| v.iter().filter(|it| q.is_empty() || it.name.to_lowercase().contains(&q)).cloned().collect::<Vec<_>>())
+    let items = ctx.visible;
+    let filter = ctx.filter;
+    let empty = Memo::new(move |_| items.with(|v| v.is_empty()) && filter.with(String::is_empty));
+    let count = Memo::new(move |_| ctx.selected.with(Vec::len));
+    let all = Memo::new(move |_| {
+        let n = count.get();
+        n > 0 && n == items.with(Vec::len)
+    });
+    let toggle_all = move |_| {
+        if all.get_untracked() {
+            ctx.selected.set(vec![]);
+        } else {
+            ctx.selected.set(items.with_untracked(|v| v.iter().map(|it| it.id.clone()).collect()));
+        }
     };
-    let empty = Memo::new(move |_| items.with(|v| v.is_empty()));
-    let many = Memo::new(move |_| items.with(|v| v.len() > 8));
     move || {
         if empty.get() {
             view! {
@@ -485,27 +684,67 @@ fn ItemList(items: Signal<Vec<Item>>, filter: RwSignal<String>) -> impl IntoView
             .into_any()
         } else {
             view! {
-                <div class="list-head">
-                    <span class="col-name">{tr(K::Name)}</span>
-                    <span class="col-mod">{tr(K::Modified)}</span>
-                    <span class="col-size">{tr(K::Size)}</span>
-                    {move || many.get().then(|| view! {
-                        <label class="filter">
-                            <I icon=Icon::Search/>
-                            <input type="search" placeholder=move || i.t(K::Filter) aria-label=move || i.t(K::Filter)
-                                prop:value=move || filter.get() on:input=move |e| filter.set(event_target_value(&e))/>
-                        </label>
-                    })}
+                <div class="list" class:selecting=move || { count.get() > 0 } role="grid" aria-multiselectable="true">
+                <div class="list-head" role="row">
+                    <label class="row-check head-check" title=move || i.t(K::SelectAll)>
+                        <input type="checkbox" aria-label=move || i.t(K::SelectAll) prop:checked=move || all.get()
+                            prop:indeterminate=move || { count.get() > 0 && !all.get() } on:change=toggle_all/>
+                    </label>
+                    <Show when=move || count.get() == 0 fallback=move || view! { <BulkBar/> }>
+                        <SortHead by=SortBy::Name label=K::Name class="col-name"/>
+                        <SortHead by=SortBy::Modified label=K::Modified class="col-mod"/>
+                        <SortHead by=SortBy::Size label=K::Size class="col-size"/>
+                    </Show>
                 </div>
                 <ul class="items" role="list">
-                    <For each=shown key=|it| (it.id.clone(), it.name.clone(), it.modified.clone()) let:item>
+                    <For each=move || items.get() key=|it| (it.id.clone(), it.name.clone(), it.modified) let:item>
                         <Row item=item/>
                     </For>
                 </ul>
-                <Show when=move || shown().is_empty()><p class="muted center pad">{tr(K::NoMatch)}</p></Show>
+                <Show when=move || items.with(Vec::is_empty)><p class="muted center pad">{tr(K::NoMatch)}</p></Show>
+                </div>
             }
             .into_any()
         }
+    }
+}
+
+/// What can be done with the ticked items, in place of the column heads.
+#[component]
+fn BulkBar() -> impl IntoView {
+    let ctx = expect_context::<Ctx>();
+    let app = use_app();
+    let i = use_i18n();
+    let toasts = expect_context::<Toasts>();
+    let n = move || crate::i18n::digits(i.lang.get(), &ctx.selected.with(Vec::len).to_string());
+    let any_file = move || {
+        let sel = ctx.selected.get();
+        ctx.visible.with(|v| v.iter().any(|it| !it.is_folder() && sel.contains(&it.id)))
+    };
+    let app2 = app.clone();
+    view! {
+        <div class="bulk" role="toolbar" aria-label=move || i.f(K::SelectedCount, &[&n()])>
+            <span class="bulk-count" aria-live="polite">{move || i.f(K::SelectedCount, &[&n()])}</span>
+            <div class="bulk-actions">
+                <Show when=any_file>
+                    <button class="ghost small" on:click={let app = app.clone(); move |_| {
+                        for it in picked_items(ctx).into_iter().filter(|it| !it.is_folder()) {
+                            download(app.clone(), i, toasts, it);
+                        }
+                    }}><I icon=Icon::Download/><span class="btn-label">{tr(K::Download)}</span></button>
+                </Show>
+                <Show when=move || ctx.can_write.get()>
+                    <button class="ghost small" on:click=move |_| ctx.dialog.set(Dialog::Move(picked_items(ctx)))>
+                        <I icon=Icon::Move/><span class="btn-label">{tr(K::Move)}</span>
+                    </button>
+                    <button class="ghost small danger-text" on:click={let app = app2.clone(); move |_| move_to_trash(app.clone(), ctx, i, toasts, picked_items(ctx))}>
+                        <I icon=Icon::Trash/><span class="btn-label">{tr(K::Delete)}</span>
+                    </button>
+                </Show>
+                <button class="ghost icon-only small" aria-label=move || i.t(K::ClearSelection) title=move || i.t(K::ClearSelection)
+                    on:click=move |_| ctx.selected.set(vec![])><I icon=Icon::Close/></button>
+            </div>
+        </div>
     }
 }
 
@@ -517,6 +756,8 @@ fn Row(item: Item) -> impl IntoView {
     let toasts = expect_context::<Toasts>();
     let navigate = use_navigate();
     let menu = RwSignal::new(false);
+    // Where a right-click opened the menu; None when the ⋮ button did.
+    let at = RwSignal::new(None::<(i32, i32)>);
     let (icon, tint, size) = match &item.kind {
         ItemKind::Folder => (Icon::Folder, "", None),
         ItemKind::File { size, mime } => {
@@ -525,12 +766,64 @@ fn Row(item: Item) -> impl IntoView {
         }
     };
     let folder = item.is_folder();
+    let id = item.id.clone();
+    let checked = {
+        let id = id.clone();
+        Memo::new(move |_| ctx.selected.with(|s| s.contains(&id)))
+    };
+    let toggle = {
+        let id = id.clone();
+        move |range: bool| {
+            let id = id.clone();
+            if range {
+                if let Some(a) = ctx.anchor.get_untracked() {
+                    let ids: Vec<String> = ctx.visible.with_untracked(|v| v.iter().map(|it| it.id.clone()).collect());
+                    if let (Some(x), Some(y)) = (ids.iter().position(|k| *k == a), ids.iter().position(|k| *k == id)) {
+                        let (lo, hi) = (x.min(y), x.max(y));
+                        ctx.selected.update(|s| {
+                            for k in &ids[lo..=hi] {
+                                if !s.contains(k) {
+                                    s.push(k.clone());
+                                }
+                            }
+                        });
+                        return;
+                    }
+                }
+            }
+            ctx.selected.update(|s| {
+                if let Some(p) = s.iter().position(|k| *k == id) {
+                    s.remove(p);
+                } else {
+                    s.push(id.clone());
+                }
+            });
+            ctx.anchor.set(Some(id));
+        }
+    };
     let it = item.clone();
-    let open = move |_: leptos::ev::MouseEvent| {
-        if it.is_folder() {
-            navigate(&format!("/s/{}/{}", it.space, it.id), Default::default());
-        } else {
-            ctx.open_file.set(Some(it.clone()));
+    let open_it = StoredValue::new({
+        let it = it.clone();
+        let navigate = navigate.clone();
+        move || {
+            if it.is_folder() {
+                navigate(&format!("/s/{}/{}", it.space, it.id), Default::default());
+            } else {
+                ctx.open_file.set(Some(it.clone()));
+            }
+        }
+    });
+    let open = {
+        let toggle = toggle.clone();
+        move |e: leptos::ev::MouseEvent| {
+            // Ctrl/Cmd+click ticks, Shift+click ticks a range, a plain
+            // click opens (one click to open, as people asked for).
+            if e.ctrl_key() || e.meta_key() || e.shift_key() || !ctx.selected.with_untracked(Vec::is_empty) {
+                e.prevent_default();
+                toggle(e.shift_key());
+            } else {
+                open_it.with_value(|f| f());
+            }
         }
     };
     let selected = {
@@ -553,9 +846,40 @@ fn Row(item: Item) -> impl IntoView {
     let app_row = StoredValue::new(app.clone());
     let menu_close = move || menu.set(false);
     let menu_wrap = NodeRef::<html::Div>::new();
+    let menu_el = NodeRef::<html::Div>::new();
     dismissable(menu, menu_wrap);
+    crate::ui::focus_first_item(menu_el);
+    // A right-click menu opens where the pointer is, kept on screen.
+    Effect::new(move |_| {
+        let (Some(el), Some((x, y))) = (menu_el.get(), at.get()) else { return };
+        let w = window();
+        let vw = w.inner_width().ok().and_then(|v| v.as_f64()).unwrap_or(1024.0) as i32;
+        let vh = w.inner_height().ok().and_then(|v| v.as_f64()).unwrap_or(768.0) as i32;
+        let r = el.get_bounding_client_rect();
+        let (mw, mh) = (r.width() as i32, r.height() as i32);
+        let rtl = document().document_element().and_then(|e| e.get_attribute("dir")).as_deref() == Some("rtl");
+        let left = if rtl { (x - mw).max(8) } else { x.min(vw - mw - 8).max(8) };
+        let top = if y + mh + 8 > vh { (y - mh).max(8) } else { y };
+        let st = web_sys::HtmlElement::style(&el);
+        let _ = st.set_property("left", &format!("{left}px"));
+        let _ = st.set_property("top", &format!("{top}px"));
+    });
+    let on_context = move |e: leptos::ev::MouseEvent| {
+        e.prevent_default();
+        at.set(Some((e.client_x(), e.client_y())));
+        menu.set(true);
+    };
+    let toggle_box = toggle.clone();
+    let toggle_menu = toggle.clone();
+    let name_for_check = item.name.clone();
     view! {
-        <li class="row" class:selected=selected class:folder=folder>
+        <li class="row" class:selected=selected class:checked=move || checked.get() class:folder=folder on:contextmenu=on_context
+            aria-selected=move || checked.get().to_string()>
+            <label class="row-check" on:click=|e| e.stop_propagation()>
+                <input type="checkbox" prop:checked=move || checked.get()
+                    aria-label=move || i.f(K::SelectItem, &[&name_for_check])
+                    on:click=move |e: leptos::ev::MouseEvent| { e.prevent_default(); toggle_box(e.shift_key()) }/>
+            </label>
             <button class="row-main" on:click=open>
                 <span class=format!("row-icon {tint}") class:is-folder=folder><I icon=icon/></span>
                 <span class="col-name name"><span class="name-text" dir="auto">{item.name.clone()}</span></span>
@@ -565,16 +889,24 @@ fn Row(item: Item) -> impl IntoView {
             <div class="col-menu menu-wrap" node_ref=menu_wrap>
                 <button class="ghost icon-only" aria-haspopup="menu" aria-expanded=move || menu.get().to_string()
                     aria-label={let n = item.name.clone(); move || format!("{} · {}", i.t(K::More), n)}
-                    on:click=move |e| { e.stop_propagation(); menu.update(|m| *m = !*m) }>
+                    on:click=move |e| { e.stop_propagation(); at.set(None); menu.update(|m| *m = !*m) }>
                     <I icon=Icon::More/>
                 </button>
-                {move || { let (r, m, d, dl) = (r.clone(), m.clone(), d.clone(), dl.clone()); menu.get().then(move || view! {
-                    <div class="menu" role="menu" on:keydown=menu_keys>
+                {move || { let (r, m, d, dl, tm) = (r.clone(), m.clone(), d.clone(), dl.clone(), toggle_menu.clone()); menu.get().then(move || view! {
+                    <div class="menu" class:at-pointer=move || at.get().is_some() role="menu" on:keydown=menu_keys node_ref=menu_el>
+                        <button role="menuitem" on:click=move |_| { menu.set(false); tm(false) }>
+                            <I icon=Icon::Check/>{tr(K::Select)}
+                        </button>
+                        <button role="menuitem" on:click=move |_| { menu.set(false); open_it.with_value(|f| f()) }>
+                            {if folder { view! { <I icon=Icon::Open/> } } else { view! { <I icon=Icon::Eye/> } }}
+                            {if folder { tr(K::Open) } else { tr(K::Preview) }}
+                        </button>
                         {(!folder).then(|| view! { <button role="menuitem" on:click=dl.clone()><I icon=Icon::Download/>{tr(K::Download)}</button> })}
                         {ctx.can_write.get_untracked().then(|| view! {
                             <button role="menuitem" on:click=move |_| set(Dialog::Rename(r.clone()))><I icon=Icon::Pencil/>{tr(K::Rename)}</button>
-                            <button role="menuitem" on:click=move |_| set(Dialog::Move(m.clone()))><I icon=Icon::Move/>{tr(K::Move)}</button>
-                            <button role="menuitem" class="danger" on:click=move |_| { menu_close(); move_to_trash(app_row.get_value(), ctx, i, toasts, d.clone()) }><I icon=Icon::Trash/>{tr(K::Delete)}</button>
+                            <button role="menuitem" on:click=move |_| set(Dialog::Move(vec![m.clone()]))><I icon=Icon::Move/>{tr(K::Move)}</button>
+                            <div class="menu-sep" role="separator"></div>
+                            <button role="menuitem" class="danger" on:click=move |_| { menu_close(); move_to_trash(app_row.get_value(), ctx, i, toasts, vec![d.clone()]) }><I icon=Icon::Trash/>{tr(K::Delete)}</button>
                         })}
                     </div>
                 }) }}
@@ -597,6 +929,9 @@ fn download(app: AppState, i: I18n, toasts: Toasts, item: Item) {
     });
 }
 
+/// Full-size viewer, as in mature drives: the file large in the middle,
+/// previous and next with the arrow keys, details beside it. Files that
+/// can't be shown safely get a card with Download instead.
 #[component]
 fn FilePreview(item: Item) -> impl IntoView {
     let ctx = expect_context::<Ctx>();
@@ -632,32 +967,131 @@ fn FilePreview(item: Item) -> impl IntoView {
             let _ = web_sys::Url::revoke_object_url(&u);
         }
     });
+    // Neighbours among the files on screen (folders are skipped).
+    let files = Memo::new(move |_| ctx.visible.with(|v| v.iter().filter(|it| !it.is_folder()).cloned().collect::<Vec<_>>()));
+    let pos = {
+        let id = item.id.clone();
+        Memo::new(move |_| files.with(|f| f.iter().position(|it| it.id == id)))
+    };
+    let step = move |d: i32| {
+        let (Some(p), n) = (pos.get_untracked(), files.with_untracked(Vec::len)) else { return };
+        let q = p as i32 + d;
+        if q >= 0 && (q as usize) < n {
+            ctx.open_file.set(files.with_untracked(|f| f.get(q as usize).cloned()));
+        }
+    };
+    let rtl = move || i.lang.get().dir() == "rtl";
+    let keys = window_event_listener(ev::keydown, move |e| {
+        if ctx.dialog.get_untracked() != Dialog::None || typing() {
+            return;
+        }
+        // The arrow that points to the next file follows the reading direction.
+        let fwd = if rtl() { "ArrowLeft" } else { "ArrowRight" };
+        let back = if rtl() { "ArrowRight" } else { "ArrowLeft" };
+        let k = e.key();
+        if k == fwd {
+            e.prevent_default();
+            step(1);
+        } else if k == back {
+            e.prevent_default();
+            step(-1);
+        }
+    });
+    on_cleanup(move || keys.remove());
+    // The page behind doesn't scroll while the viewer is up.
+    if let Some(b) = document().body() {
+        let _ = b.class_list().add_1("viewer-open");
+    }
+    on_cleanup(|| {
+        if let Some(b) = document().body() {
+            let _ = b.class_list().remove_1("viewer-open");
+        }
+    });
+    let close_btn = NodeRef::<html::Button>::new();
+    Effect::new(move |_| {
+        if let Some(b) = close_btn.get() {
+            let _ = b.focus();
+        }
+    });
+    // Details beside the file by default on wide screens; on phones the
+    // file gets the room unless the person asked for details.
+    let wide = window().inner_width().ok().and_then(|v| v.as_f64()).unwrap_or(1024.0) > 900.0;
+    let details = RwSignal::new(match crate::app::pref("sealstone.details").as_deref() {
+        Some("off") => false,
+        Some("on") => true,
+        _ => wide,
+    });
+    let first = StoredValue::new(true);
+    Effect::new(move |_| {
+        let d = details.get();
+        // Only a person's own click is remembered.
+        if first.get_value() {
+            first.set_value(false);
+        } else {
+            crate::app::set_pref("sealstone.details", if d { "on" } else { "off" });
+        }
+    });
     let dl = {
         let item = item.clone();
+        let app = app.clone();
         move |_| download(app.clone(), i, toasts, item.clone())
     };
+    let dl2 = dl.clone();
     let item_name = item.name.clone();
+    let (ic, tint) = file_kind(&item.name, &mime);
+    let type_text = crate::ui::icons::type_label(&item.name).unwrap_or_else(|| "—".into());
+    let counter = move || {
+        let n = files.with(Vec::len);
+        pos.get().map(|p| i.f(K::NOfM, &[&crate::i18n::digits(i.lang.get(), &(p + 1).to_string()), &crate::i18n::digits(i.lang.get(), &n.to_string())]))
+    };
     view! {
-        <aside class="preview" aria-label=item_name>
+        <aside class="preview viewer" class:with-details=move || details.get() role="dialog" aria-modal="true" aria-label=item_name>
             <header>
+                <button class="ghost icon-only close" node_ref=close_btn aria-label=move || i.t(K::Close) on:click=move |_| ctx.open_file.set(None)><I icon=Icon::Close/></button>
+                <span class=format!("row-icon {tint}")><I icon=ic/></span>
                 <h2 class="name" dir="auto">{item.name.clone()}</h2>
-                <button class="ghost icon-only" aria-label=move || i.t(K::Close) on:click=move |_| ctx.open_file.set(None)><I icon=Icon::Close/></button>
+                <div class="viewer-actions">
+                    <span class="muted small counter">{counter}</span>
+                    <button class="ghost icon-only" aria-label=move || i.t(K::Previous) title=move || i.t(K::Previous)
+                        disabled=move || pos.get().is_none_or(|p| p == 0) on:click=move |_| step(-1)><I icon=Icon::ChevronEnd class="rev"/></button>
+                    <button class="ghost icon-only" aria-label=move || i.t(K::Next) title=move || i.t(K::Next)
+                        disabled=move || pos.get().is_none_or(|p| p + 1 >= files.with(Vec::len)) on:click=move |_| step(1)><I icon=Icon::ChevronEnd/></button>
+                    <button class="ghost icon-only" aria-label=move || i.t(K::Details) title=move || i.t(K::Details)
+                        aria-pressed=move || details.get().to_string() on:click=move |_| details.update(|d| *d = !*d)><I icon=Icon::Info/></button>
+                    <button class="primary" on:click=dl><I icon=Icon::Download/><span class="btn-label">{tr(K::Download)}</span></button>
+                </div>
             </header>
-            <div class="preview-body">
-                <Suspense fallback=move || view! { <div class="center pad"><Spinner/><p class="muted">{i.t(K::Decrypting)}</p></div> }>
-                    {move || content.get().map(|r| match r {
-                        Ok(Some(PreviewData::Image(u))) => view! { <img src=u alt=""/> }.into_any(),
-                        Ok(Some(PreviewData::Text(t))) => view! { <pre dir="auto">{t}</pre> }.into_any(),
-                        Ok(None) => view! { <div class="no-preview"><I icon=icon_for(&item.name, &mime)/><p class="muted">{tr(K::NoPreview)}</p></div> }.into_any(),
-                        Err(e) => view! { <p class="error-text">{err_text(i, &e)}</p> }.into_any(),
-                    })}
-                </Suspense>
+            <div class="viewer-main">
+                <div class="preview-body">
+                    <Suspense fallback=move || view! { <div class="center pad"><Spinner/><p class="muted">{i.t(K::Decrypting)}</p></div> }>
+                        {move || content.get().map(|r| match r {
+                            Ok(Some(PreviewData::Image(u))) => view! { <img src=u alt=""/> }.into_any(),
+                            Ok(Some(PreviewData::Text(t))) => view! { <pre dir="auto">{t}</pre> }.into_any(),
+                            Ok(None) => {
+                                let dl = dl2.clone();
+                                view! {
+                                    <div class="no-preview">
+                                        <span class=format!("row-icon big {tint}")><I icon=ic/></span>
+                                        <p class="strong">{tr(K::NoPreview)}</p>
+                                        <p class="muted small">{tr(K::NoPreviewBody)}</p>
+                                        <button class="secondary" on:click=dl><I icon=Icon::Download/>{tr(K::Download)}</button>
+                                    </div>
+                                }.into_any()
+                            }
+                            Err(e) => view! { <ErrorState text=err_text(i, &e) retry=Callback::new(move |_| content.refetch())/> }.into_any(),
+                        })}
+                    </Suspense>
+                </div>
+                <Show when=move || details.get()>
+                    <dl class="facts">
+                        <div><dt>{tr(K::Type)}</dt><dd>{type_text.clone()}</dd></div>
+                        <div><dt>{tr(K::Size)}</dt><dd>{move || human_size(i.lang.get(), size)}</dd></div>
+                        <div><dt>{tr(K::Modified)}</dt><dd>{move || when(i.lang.get(), item.modified)}</dd></div>
+                        <div><dt>{tr(K::ModifiedBy)}</dt><dd><bdi>{item.modified_by.clone()}</bdi></dd></div>
+                        <p class="muted small facts-note"><I icon=Icon::Lock/>{tr(K::DecryptedHere)}</p>
+                    </dl>
+                </Show>
             </div>
-            <dl class="facts">
-                <div><dt>{tr(K::Size)}</dt><dd>{move || human_size(i.lang.get(), size)}</dd></div>
-                <div><dt>{tr(K::Modified)}</dt><dd>{move || when(i.lang.get(), item.modified)}" · "<bdi>{item.modified_by.clone()}</bdi></dd></div>
-            </dl>
-            <button class="primary block" on:click=dl><I icon=Icon::Download/>{tr(K::Download)}</button>
         </aside>
     }
     .into_any()
@@ -690,7 +1124,8 @@ fn Dialogs(space_info: Signal<Option<Space>>) -> impl IntoView {
     let title = Signal::derive(move || match ctx.dialog.get() {
         Dialog::NewFolder => i.t(K::NewFolder).to_string(),
         Dialog::Rename(_) => i.t(K::Rename).to_string(),
-        Dialog::Move(it) => i.f(K::MoveTitle, &[&it.name]),
+        Dialog::Move(v) if v.len() == 1 => i.f(K::MoveTitle, &[&v[0].name]),
+        Dialog::Move(v) => i.f(K::MoveManyTitle, &[&crate::i18n::digits(i.lang.get(), &v.len().to_string())]),
         Dialog::Share => i.f(K::PeopleIn, &[&space_info.get().map(|s| s.name).unwrap_or_default()]),
         Dialog::None => String::new(),
     });
@@ -701,7 +1136,7 @@ fn Dialogs(space_info: Signal<Option<Space>>) -> impl IntoView {
                 {move || match ctx.dialog.get() {
                     Dialog::NewFolder => view! { <NameForm item=None/> }.into_any(),
                     Dialog::Rename(it) => view! { <NameForm item=Some(it)/> }.into_any(),
-                    Dialog::Move(it) => view! { <MoveForm item=it/> }.into_any(),
+                    Dialog::Move(v) => view! { <MoveForm items=v/> }.into_any(),
                     _ => ().into_any(),
                 }}
             </Modal>
@@ -767,40 +1202,62 @@ fn NameForm(item: Option<Item>) -> impl IntoView {
     }
 }
 
-/// Moves an item to the trash at once, with Undo on the note: nothing is
+/// Moves items to the trash at once, with Undo on the note: nothing is
 /// lost until someone empties the trash, so no question first.
-fn move_to_trash(app: AppState, ctx: Ctx, i: I18n, toasts: Toasts, item: Item) {
+fn move_to_trash(app: AppState, ctx: Ctx, i: I18n, toasts: Toasts, items: Vec<Item>) {
+    if items.is_empty() {
+        return;
+    }
     leptos::task::spawn_local(async move {
-        match app.client().delete(&item).await {
-            Ok(()) => {
-                if ctx.open_file.get_untracked().is_some_and(|f| f.id == item.id) {
-                    ctx.open_file.try_set(None);
+        let mut done = Vec::new();
+        let mut failed = None;
+        for item in items {
+            match app.client().delete(&item).await {
+                Ok(()) => done.push(item),
+                Err(e) => {
+                    failed = Some(e);
+                    break;
                 }
-                app.changed();
-                let undo = {
-                    let app = app.clone();
-                    let item = item.clone();
-                    Callback::new(move |_| {
-                        let app = app.clone();
-                        let item = item.clone();
-                        leptos::task::spawn_local(async move {
-                            match app.client().restore(&item).await {
-                                Ok(()) => app.changed(),
-                                Err(e) => report(i, toasts, &e),
-                            }
-                        });
-                    })
-                };
-                toasts.with_action(i.f(K::MovedToTrash, &[&item.name]), i.t(K::Undo).into(), undo);
             }
-            Err(e) => report(i, toasts, &e),
+        }
+        if !done.is_empty() {
+            if ctx.open_file.get_untracked().is_some_and(|f| done.iter().any(|d| d.id == f.id)) {
+                ctx.open_file.try_set(None);
+            }
+            ctx.selected.try_update(|s| s.retain(|id| !done.iter().any(|d| d.id == *id)));
+            app.changed();
+            let text = if done.len() == 1 {
+                i.f(K::MovedToTrash, &[&done[0].name])
+            } else {
+                i.f(K::MovedManyToTrash, &[&crate::i18n::digits(i.lang.get_untracked(), &done.len().to_string())])
+            };
+            let undo = {
+                let app = app.clone();
+                Callback::new(move |_| {
+                    let app = app.clone();
+                    let done = done.clone();
+                    leptos::task::spawn_local(async move {
+                        for item in &done {
+                            if let Err(e) = app.client().restore(item).await {
+                                report(i, toasts, &e);
+                                break;
+                            }
+                        }
+                        app.changed();
+                    });
+                })
+            };
+            toasts.with_action(text, i.t(K::Undo).into(), undo);
+        }
+        if let Some(e) = failed {
+            report(i, toasts, &e);
         }
     });
 }
 
 /// Browse folders of the same space and pick where the item goes.
 #[component]
-fn MoveForm(item: Item) -> impl IntoView {
+fn MoveForm(items: Vec<Item>) -> impl IntoView {
     let ctx = expect_context::<Ctx>();
     let app = use_app();
     let i = use_i18n();
@@ -820,26 +1277,35 @@ fn MoveForm(item: Item) -> impl IntoView {
             }
         })
     };
-    let moving = item.id.clone();
+    let moving: Vec<String> = items.iter().map(|it| it.id.clone()).collect();
     let here_ok = {
-        let item = item.clone();
+        let moving = moving.clone();
         move || {
             let cur = at.get();
             // Not into itself, and not where it already is.
-            cur.as_deref() != Some(item.id.as_str()) && cur != ctx.folder.get_untracked()
+            !cur.as_ref().is_some_and(|c| moving.contains(c)) && cur != ctx.folder.get_untracked()
         }
     };
     let go = move |_| {
         busy.set(true);
         let app = app.clone();
-        let item = item.clone();
+        let items = items.clone();
         leptos::task::spawn_local(async move {
-            match app.client().move_to(&item, at.get_untracked().as_deref()).await {
-                Ok(()) => {
-                    app.changed();
+            let to = at.get_untracked();
+            let mut failed = None;
+            for item in &items {
+                if let Err(e) = app.client().move_to(item, to.as_deref()).await {
+                    failed = Some(e);
+                    break;
+                }
+            }
+            app.changed();
+            match failed {
+                None => {
+                    ctx.selected.try_set(vec![]);
                     ctx.dialog.try_set(Dialog::None);
                 }
-                Err(e) => {
+                Some(e) => {
                     busy.try_set(false);
                     report(i, toasts, &e);
                 }
@@ -863,7 +1329,7 @@ fn MoveForm(item: Item) -> impl IntoView {
                             }).collect_view()}
                         </div>
                         <ul class="picker-list">
-                            {folders.into_iter().filter(|f| f.id != moving).map(|f| {
+                            {folders.into_iter().filter(|f| !moving.contains(&f.id)).map(|f| {
                                 let id = f.id.clone();
                                 view! {
                                     <li><button on:click=move |_| at.set(Some(id.clone()))>
@@ -982,4 +1448,40 @@ fn walk<'a>(entry: JsValue, dirs: Vec<String>, out: &'a mut Vec<Upload>) -> std:
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(name: &str, size: u64, modified: u64) -> Item {
+        Item { id: name.into(), space: "s".into(), name: name.into(), kind: ItemKind::File { size, mime: String::new() }, modified, modified_by: "a".into() }
+    }
+
+    #[test]
+    fn names_sort_like_people_expect() {
+        let mut v = vec![file("file 10", 1, 1), file("File 2", 1, 1), file("a", 1, 1)];
+        v.push(Item { kind: ItemKind::Folder, ..file("zeta", 0, 0) });
+        sort_items(&mut v, Sort { by: SortBy::Name, desc: false });
+        let names: Vec<_> = v.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["zeta", "a", "File 2", "file 10"]);
+    }
+
+    #[test]
+    fn size_and_date_sort_keep_folders_first() {
+        let mut v = vec![file("small", 1, 9), file("big", 9, 1), Item { kind: ItemKind::Folder, ..file("dir", 0, 0) }];
+        sort_items(&mut v, Sort { by: SortBy::Size, desc: true });
+        assert_eq!(v.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["dir", "big", "small"]);
+        sort_items(&mut v, Sort { by: SortBy::Modified, desc: true });
+        assert_eq!(v.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["dir", "small", "big"]);
+    }
+
+    #[test]
+    fn sort_choice_round_trips() {
+        for s in [Sort { by: SortBy::Size, desc: true }, Sort { by: SortBy::Name, desc: false }] {
+            assert_eq!(Sort::from_code(&s.code()), s);
+        }
+        assert_eq!(Sort::from_code("junk"), Sort { by: SortBy::Name, desc: false });
+        assert_eq!(Sort { by: SortBy::Name, desc: false }.toggle(SortBy::Modified), Sort { by: SortBy::Modified, desc: true });
+    }
 }
