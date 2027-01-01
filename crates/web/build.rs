@@ -7,11 +7,20 @@ use std::path::PathBuf;
 fn main() {
     println!("cargo:rerun-if-env-changed=SEALSTONE_TRUST");
     println!("cargo:rerun-if-env-changed=SEALSTONE_API_ORIGIN");
+    println!("cargo:rerun-if-env-changed=SEALSTONE_EXTENSION_BUILD");
     if let Ok(o) = std::env::var("SEALSTONE_API_ORIGIN") {
+        // Only extension/build.sh makes an extension build: a variable left
+        // over in a shell must not turn the website build into one.
+        if std::env::var("SEALSTONE_EXTENSION_BUILD").as_deref() != Ok("1") {
+            panic!("SEALSTONE_API_ORIGIN is set: unset it to build the website, or use extension/build.sh");
+        }
         // The extension build's server: https, or plain http on this machine
         // for tests. scheme://host[:port] only.
-        let rest = o.strip_prefix("https://").or_else(|| o.strip_prefix("http://").filter(|r| r.starts_with("127.0.0.1:") || r.starts_with("localhost:")));
-        let ok = rest.is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b)));
+        let ok = match o.split_once("://") {
+            Some(("https", r)) => host_port(r).is_some_and(|(h, p)| p != Some(443) && h != "127.0.0.1" && h != "localhost"),
+            Some(("http", r)) => host_port(r).is_some_and(|(h, p)| (h == "127.0.0.1" || h == "localhost") && p.is_some_and(|p| p != 80)),
+            _ => false,
+        };
         if !ok {
             panic!("SEALSTONE_API_ORIGIN must be https://host[:port] (http only for 127.0.0.1 or localhost), got {o:?}");
         }
@@ -37,4 +46,18 @@ fn main() {
     }
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("trust.conf");
     std::fs::write(out, text).unwrap();
+}
+
+/// `host[:port]` with a lower-case host of letters, digits, dots and dashes
+/// and a numeric port, as browsers serialize an origin.
+fn host_port(r: &str) -> Option<(&str, Option<u16>)> {
+    let (h, p) = match r.split_once(':') {
+        Some((h, p)) => (h, Some(p.parse::<u16>().ok().filter(|p| *p > 0)?)),
+        None => (r, None),
+    };
+    let good = !h.is_empty()
+        && !h.starts_with(['.', '-'])
+        && !h.ends_with(['.', '-'])
+        && h.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-');
+    good.then_some((h, p))
 }

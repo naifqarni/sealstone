@@ -12,5 +12,6 @@
   "permissions": [],
   "host_permissions": ["@ORIGIN@/*"],
   "content_security_policy": { "extension_pages": "@CSP@" },
+  "externally_connectable": { "ids": [], "matches": [] },
   "incognito": "not_allowed"
 }

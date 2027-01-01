@@ -112,7 +112,8 @@ const track = p => {
   ok(tt === 'refused', 'Trusted Types refuse markup with handlers inside the extension');
   const man = await p.evaluate(() => chrome.runtime.getManifest());
   ok(JSON.stringify(man.permissions) === '[]' && man.host_permissions.length === 1 && man.host_permissions[0] === 'http://127.0.0.1:8080/*', 'the extension asks for no permissions beyond its one server');
-  ok(!man.web_accessible_resources && !man.content_scripts && !man.externally_connectable, 'no web page can load, inject into or message the extension');
+  const ec = man.externally_connectable || {};
+  ok(!man.web_accessible_resources && !man.content_scripts && JSON.stringify(ec.ids) === '[]' && JSON.stringify(ec.matches) === '[]', 'no web page or other extension can load, inject into or message the extension');
 
   ok(outside.length === 0, 'nothing but API calls leaves the extension' + (outside.length ? ': ' + outside.slice(0, 3).join(', ') : ''));
   const errs = [...p.errors, ...q.errors].filter(e => !/Failed to load resource/.test(e));

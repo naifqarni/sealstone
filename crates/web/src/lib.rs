@@ -17,8 +17,7 @@ pub fn is_extension() -> bool {
     API_ORIGIN.is_some()
 }
 
-/// The server's web address: where the API is, and where links for other
-/// devices (approval) should point, since those may not have the extension.
+/// The server's web address, where the API is.
 pub fn server_origin(own: impl FnOnce() -> Option<String>) -> String {
     match API_ORIGIN {
         Some(o) => o.to_string(),

@@ -178,7 +178,7 @@ impl Config {
     /// of its extension builds. Compared byte for byte: browsers send origins
     /// serialized, and nothing else may pass.
     pub fn origin_allowed(&self, origin: &[u8]) -> bool {
-        origin == self.public_origin.as_bytes() || self.extension_origins.iter().any(|e| !e.is_empty() && e.as_bytes() == origin)
+        origin == self.public_origin.as_bytes() || self.extension_origins.iter().map(|e| e.trim()).any(|e| !e.is_empty() && e.as_bytes() == origin)
     }
 
     /// Whether cookies get the Secure attribute and the `__Host-` prefix.
@@ -221,7 +221,7 @@ impl Config {
             anyhow::bail!("session timeouts must be at least 1");
         }
         self.trusted_proxy_nets()?;
-        for e in self.extension_origins.iter().filter(|e| !e.is_empty()) {
+        for e in self.extension_origins.iter().map(|e| e.trim()).filter(|e| !e.is_empty()) {
             if !is_extension_origin(e) {
                 anyhow::bail!("SEALSTONE_EXTENSION_ORIGINS: {e:?} must be chrome-extension:// and the 32-letter extension id (a to p)");
             }

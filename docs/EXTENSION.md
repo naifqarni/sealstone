@@ -13,6 +13,22 @@ browser extension works the same way.
 The website stays. The extension is an option for people and companies who
 want this guarantee, in the same way as MEGA's.
 
+**The guarantee is only as strong as the weakest device.** A server that was
+broken into can still send changed code to any device that uses the website,
+and every such device holds the same account keys, and the keys of every
+space it is in. So the server can't swap the code only when:
+
+* every device on the account uses the extension, and
+* for a shared folder, every member uses it too (a member on the website
+  holds that folder's key).
+
+Approve a new extension device from another extension device, or with the
+recovery code, never from the website: the approving side hands keys over.
+The approval link the extension shows opens in the extension on the other
+device for that reason. Companies that want the guarantee should install the
+extension on every computer and stop using the website (for example by
+serving no web app on the server: leave `SEALSTONE_WEB_DIR` unset).
+
 ## What it is
 
 * The same web app, built once more with `SEALSTONE_API_ORIGIN` set to the
@@ -20,9 +36,10 @@ want this guarantee, in the same way as MEGA's.
 * One extension per server. Its address is fixed in the build, and the
   extension can talk to nothing else: the only host permission is that
   server, and its page CSP allows connections to that server only.
-* No `permissions` at all, no content scripts, no web-accessible files and
-  no message listener: no website can load, detect, inject into or talk to
-  it.
+* No `permissions` at all, no content scripts, no web-accessible files,
+  and `externally_connectable` empty: no website or other extension can load,
+  detect, inject into or message it. (The background worker takes messages
+  only from the extension's own pages, for downloads.)
 * The website's CSP and Trusted Types rules apply inside the extension as
   well.
 * A background service worker that holds no keys: it turns checked file
@@ -49,15 +66,20 @@ SEALSTONE_EXTENSION_ORIGINS=chrome-extension://<extension id>
 
 Comma separate several (for example a store build and a test build). This
 is not a password: it only lets requests from that origin through the same
-checks the website's requests pass. Sessions, device keys and everything
-else work as for the website.
+checks the website's requests pass. Anyone can load an unpacked extension
+that claims a given id, since the key in a manifest is public. So list only
+the ids you use, and don't leave the test id
+(`palfikpceckihnhkgdnoefncklgbclgm`) in a production server. Sessions,
+device keys and everything else work as for the website.
 
 Browsers send no SameSite cookie on a WebSocket that an extension opens, so
 the extension asks for a 30-second ticket (`POST /api/v1/events/ticket`, an
 ordinary request with the session cookie and CSRF header) and offers it in
 `Sec-WebSocket-Protocol` when it opens the live updates stream. The ticket is
-bound to the session, keyed with the server's secret, used once, and dies
-with the session.
+bound to the session, keyed with the server's secret, used once per server
+process (Sealstone runs as one), and dies with the session. The bundled
+Caddy config drops that header from its access log; another proxy in front
+should not log it either.
 
 ## Build
 
@@ -72,10 +94,12 @@ extension/build.sh https://sealstone.example.com trust.txt ../../out
 It writes:
 
 * `out/sealstone-extension/`: the unpacked extension.
-* `out/sealstone-extension-<version>.zip`: the same files for the store.
+* `out/sealstone-extension-<version>.zip`: the store upload, the same files
+  with the manifest's `key` left out (the store keeps the key itself).
 * `out/sealstone-extension-<version>.files.txt`: the SHA-256 of every file.
 
-It also prints the extension id and the zip's SHA-256.
+It also prints the extension id and the hash of the file listing, which is
+what a release publishes.
 
 The id comes from the `key` in the manifest. The default is
 `extension/dev-key.pub`, id `palfikpceckihnhkgdnoefncklgbclgm`, for
@@ -104,18 +128,25 @@ measures close that here:
    makes the store refuse any upload not signed with the owner's own private
    key. Keep that key offline, not on the machine that is signed in to the
    store. Then taking over the store account isn't enough to publish an
-   update. Sign the zip's folder into a CRX with
-   `chrome --pack-extension=out/sealstone-extension --pack-extension-key=upload-key.pem`
-   and upload the `.crx`.
+   update. Follow the store's current steps for signing the upload with
+   that key (it has to be the store zip's contents, without `key`).
 2. **Reproducible builds.** The same commit, trust policy, server address,
-   key and toolchain give the same files and the same zip, byte for byte,
-   in any folder (checked by building in two folders with different
-   umasks). Anyone can rebuild a release and compare.
+   key and versions of the Rust toolchain, Trunk, wasm-bindgen and wasm-opt
+   give the same files, byte for byte. build.sh maps the checkout and
+   toolchain paths to fixed names, reaches the Cargo home through one fixed
+   path, fixes file times and modes, and sorts the zip. Checked by building
+   from two checkouts in different folders, with different Cargo homes and
+   umasks: same listing, same zip. A different machine
+   needs the same tool versions, so each release line records the Rust
+   version; a pinned build container is the next step.
 3. **A public list of releases.** Every release adds a line to
    [extension-releases.txt](extension-releases.txt) with its version, the
-   commit, the server it is for, and the zip's SHA-256, in a commit on main.
-   The list is in the public repository's history, so a release that isn't
-   on it, or a changed line, can be seen by anyone.
+   commit, the server it is for, the Rust and Trunk versions, and the
+   SHA-256 of the file listing, in a
+   commit on main. The list is in the public repository's history, so a
+   release that isn't on it, or a changed line, can be seen by anyone. The
+   zip's hash is only for comparing two rebuilds: the store repackages what
+   it is given, so the listing is the thing to check.
 
 To check an installed extension against a release, rebuild that commit and
 run:

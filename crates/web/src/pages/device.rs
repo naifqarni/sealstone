@@ -113,7 +113,10 @@ pub fn NewDevice() -> impl IntoView {
         }
     };
     // The website's address, also in the extension: the other device may not have it.
-    let origin = StoredValue::new(crate::server_origin(|| web_sys::window().and_then(|w| w.location().origin().ok())));
+    // The app's own address: in the extension, the link opens the approval
+    // screen in the extension on the other device too, so the approving side
+    // also runs code the server can't change. The code alone works anywhere.
+    let origin = StoredValue::new(web_sys::window().and_then(|w| w.location().origin().ok()).unwrap_or_default());
     let recover_href = format!("/recover?u={username}");
     let ask2 = StoredValue::new(ask.clone());
     view! {

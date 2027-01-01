@@ -11,6 +11,12 @@
 	}
 	log {
 		output stdout
-		format json
+		# The extension's event-stream ticket rides in this header.
+		format filter {
+			wrap json
+			fields {
+				request>headers>Sec-Websocket-Protocol delete
+			}
+		}
 	}
 }

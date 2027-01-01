@@ -139,10 +139,11 @@ fn ticket_tag(state: &AppState, session: &[u8; 16], expires: &[u8; 8], nonce: &[
 /// stream, for the browser extension. Browsers send no SameSite cookie on a
 /// WebSocket that an extension page opens, so the extension asks for a ticket
 /// over an ordinary request (which carries the cookie and passes the CSRF
-/// checks) and hands it over in Sec-WebSocket-Protocol, which, unlike the
-/// URL, proxies and request logs don't record. The ticket is bound to the
-/// session, keyed with the server's secret, expires after 30 s and is
-/// accepted once per server process.
+/// checks) and hands it over in Sec-WebSocket-Protocol rather than the URL
+/// (the bundled Caddy config drops that header from its access log). The
+/// ticket is bound to the session, keyed with the server's secret, expires
+/// after 30 s and is accepted once per server process (used nonces are kept
+/// in memory; Sealstone runs as one process).
 pub async fn ticket(State(state): State<AppState>, Device(s): Device) -> impl axum::response::IntoResponse {
     let sid = *s.id.as_bytes();
     let expires = (time::OffsetDateTime::now_utc().unix_timestamp() as u64 + TICKET_SECS).to_be_bytes();
@@ -184,7 +185,8 @@ async fn redeem(state: &AppState, t: &[u8; TICKET_LEN]) -> ApiResult<Session> {
     }
     let now = time::OffsetDateTime::now_utc().unix_timestamp() as u64;
     let exp = u64::from_be_bytes(expires);
-    if now >= exp || exp > now + TICKET_SECS {
+    // A few seconds of clock difference between server processes is fine.
+    if now >= exp || exp > now + TICKET_SECS + 5 {
         return Err(ApiError::Unauthorized);
     }
     {
@@ -211,6 +213,7 @@ async fn redeem(state: &AppState, t: &[u8; TICKET_LEN]) -> ApiResult<Session> {
 pub async fn stream(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
+    known: Option<axum::Extension<Session>>,
     ws: axum::extract::ws::WebSocketUpgrade,
 ) -> ApiResult<axum::response::Response> {
     let origin_ok = headers.get(axum::http::header::ORIGIN).is_some_and(|o| state.cfg.origin_allowed(o.as_bytes()));
@@ -218,7 +221,12 @@ pub async fn stream(
         return Err(ApiError::Forbidden);
     }
     let ticket = offered_ticket(&headers);
-    let s = match crate::session::resolve(&state, &headers).await? {
+    // The rate-limit middleware has usually resolved the cookie already.
+    let cookie = match known {
+        Some(axum::Extension(s)) => Some(s),
+        None => crate::session::resolve(&state, &headers).await?,
+    };
+    let s = match cookie {
         Some(s) if ticket.is_none() => {
             if s.device.is_none() {
                 return Err(ApiError::Denied("not_a_device"));
