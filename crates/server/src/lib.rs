@@ -43,8 +43,8 @@ pub async fn build_state(cfg: config::Config) -> anyhow::Result<state::AppState>
             .with_signin_failures_per_ip(cfg.signin_failures_per_ip)
             .with_session_cookie(cookie),
     );
-    let geoip = match cfg.geoip_db.as_ref().filter(|p| !p.as_os_str().is_empty()) {
-        Some(p) => history::GeoIp::open(p, &cfg.geoip_source)?,
+    let geoip = match cfg.geoip_path() {
+        Some(p) => history::GeoIp::open(&p, &cfg.geoip_source)?,
         None => history::GeoIp::none(),
     };
     let (events, _) = tokio::sync::broadcast::channel(4096);

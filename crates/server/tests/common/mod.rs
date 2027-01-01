@@ -156,7 +156,7 @@ impl TestServer {
             trusted_proxies: o.trusted_proxies.clone(),
             web_dir: None,
             extension_origins: vec![EXTENSION_ORIGIN.into()],
-            geoip_db: Some(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/GeoIP2-City-Test.mmdb")),
+            geoip_db: std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/GeoIP2-City-Test.mmdb").to_string_lossy().into_owned(),
             geoip_source: "MaxMind test data".into(),
             insecure_dev: true,
         };

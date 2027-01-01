@@ -128,8 +128,10 @@ pub struct Config {
     /// GeoLite2, IPinfo Lite...) for the rough place shown in each
     /// person's sign-in history. Read from disk; addresses never leave the
     /// server. Unset: no places, only addresses.
-    #[arg(long, env = "SEALSTONE_GEOIP_DB")]
-    pub geoip_db: Option<PathBuf>,
+    /// (A plain string: an empty value, as compose passes for an unset
+    /// variable, means none; clap refuses an empty path.)
+    #[arg(long, env = "SEALSTONE_GEOIP_DB", default_value = "")]
+    pub geoip_db: String,
 
     /// Credit line the IP database's licence asks for, shown under the
     /// sign-in history (DB-IP Lite: "IP geolocation by DB-IP").
@@ -167,6 +169,12 @@ pub mod limits {
 }
 
 impl Config {
+    /// The IP location database, if one is set.
+    pub fn geoip_path(&self) -> Option<PathBuf> {
+        let p = self.geoip_db.trim();
+        (!p.is_empty()).then(|| PathBuf::from(p))
+    }
+
     pub fn session_idle(&self) -> Duration {
         Duration::from_secs(self.session_idle_min * 60)
     }
@@ -257,6 +265,15 @@ pub fn is_extension_origin(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::Config;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        cfg: Config,
+    }
+
     #[test]
     fn extension_origins() {
         use super::is_extension_origin as ok;
@@ -269,5 +286,18 @@ mod tests {
         assert!(!ok("https://abcdefghijklmnopabcdefghijklmnop"));
         assert!(!ok("*"));
         assert!(!ok(""));
+    }
+
+    /// Compose passes `${VAR:-}` as an empty value: every optional setting
+    /// must start with one, not stop the server.
+    #[test]
+    fn empty_optional_values_start() {
+        let base = ["x", "--database-url", "postgres://x", "--public-origin", "https://d.example", "--log-origin", "d.example/log", "--witness-quorum", "0"];
+        let empty = ["--geoip-db", "", "--geoip-source", "", "--auditors", "", "--auditor-tokens", "", "--trusted-proxies", "", "--extension-origins", ""];
+        let c = Cli::try_parse_from(base.iter().chain(empty.iter())).unwrap().cfg;
+        assert!(c.geoip_path().is_none());
+        c.validate().unwrap();
+        let c = Cli::try_parse_from(base.iter().chain(["--geoip-db", "/geoip/x.mmdb"].iter())).unwrap().cfg;
+        assert_eq!(c.geoip_path().unwrap(), std::path::Path::new("/geoip/x.mmdb"));
     }
 }
