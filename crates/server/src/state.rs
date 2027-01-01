@@ -18,6 +18,8 @@ pub struct Inner {
     pub keys: ServerKeys,
     pub blobs: BlobStore,
     pub limits: Arc<Limiters>,
+    /// IP location database for sign-in history places.
+    pub geoip: crate::history::GeoIp,
     /// Fan-out of change notices to connected devices (fed from Postgres LISTEN).
     pub events: broadcast::Sender<Event>,
     /// Wakes the checkpoint task early after an append.

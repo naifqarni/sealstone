@@ -24,6 +24,67 @@ pub struct Session {
     pub this_one: bool,
 }
 
+/// What a sign-in history record is about (see `sealstone_core::history`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SigninKind {
+    SignUp,
+    SignIn,
+    PasswordNewBrowser,
+    SignInNotFinished,
+    SignInFailed,
+    ReauthFailed,
+    ManyFailed,
+    RecoveryCodeUsed,
+    Recovered,
+    PasswordChanged,
+    DeviceRequested,
+    DeviceApproved,
+    KeysRotated,
+    SessionEnded,
+    /// Sealed to a key this browser doesn't hold any more, or a kind this
+    /// app doesn't know yet.
+    Unreadable,
+}
+
+impl SigninKind {
+    pub fn is_failure(self) -> bool {
+        matches!(self, SigninKind::SignInNotFinished | SigninKind::SignInFailed | SigninKind::ReauthFailed | SigninKind::ManyFailed)
+    }
+}
+
+/// Where a request came from: the address and the server's rough place.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SigninFrom {
+    pub ip: String,
+    /// ISO country code, region, city (any may be empty).
+    pub country: String,
+    pub region: String,
+    pub city: String,
+    pub count: u32,
+}
+
+/// One record of the sign-in history, opened in the worker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SigninRecord {
+    pub id: u64,
+    pub kind: SigninKind,
+    pub at: u64,
+    pub until: u64,
+    pub count: u32,
+    pub from: Vec<SigninFrom>,
+    pub user_agent: String,
+    /// The session it made or came from, hex, to offer "Sign out".
+    pub session: Option<Id>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SigninPage {
+    pub records: Vec<SigninRecord>,
+    pub more: bool,
+    pub keep_days: u32,
+    pub place_source: String,
+}
+
 /// A person's identity as proven by the transparency log.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Person {
@@ -289,6 +350,10 @@ pub enum Cmd {
     EndSession {
         id: Id,
     },
+    /// A page of the sign-in history, older than record `before`.
+    SigninHistory {
+        before: Option<u64>,
+    },
     NewRecoveryCode {
         password: String,
         current_code: String,
@@ -483,6 +548,7 @@ pub enum Reply {
     Held(Vec<Held>),
     Notices(Notices),
     Sessions(Vec<Session>),
+    SigninHistory(SigninPage),
     Person(Person),
     Strength {
         score: u8,

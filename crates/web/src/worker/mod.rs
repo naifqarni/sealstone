@@ -372,6 +372,48 @@ fn id32(s: &str) -> Result<[u8; 32], p::ClientError> {
     hex::decode(s).ok().and_then(|v| v.try_into().ok()).ok_or(p::ClientError::Other("bad id".into()))
 }
 
+/// The page's view of one opened (or unopenable) history record.
+fn signin_record(id: u64, r: Result<sealstone_core::history::Event, sealstone_core::Error>) -> p::SigninRecord {
+    use p::SigninKind as S;
+    use sealstone_core::history::Kind as H;
+    let Ok(e) = r else {
+        return p::SigninRecord { id, kind: S::Unreadable, at: 0, until: 0, count: 0, from: Vec::new(), user_agent: String::new(), session: None };
+    };
+    let kind = match e.kind {
+        H::SignUp => S::SignUp,
+        H::SignIn => S::SignIn,
+        H::PasswordNewBrowser => S::PasswordNewBrowser,
+        H::SignInNotFinished => S::SignInNotFinished,
+        H::SignInFailed => S::SignInFailed,
+        H::ReauthFailed => S::ReauthFailed,
+        H::ManyFailed => S::ManyFailed,
+        H::RecoveryCodeUsed => S::RecoveryCodeUsed,
+        H::Recovered => S::Recovered,
+        H::PasswordChanged => S::PasswordChanged,
+        H::DeviceRequested => S::DeviceRequested,
+        H::DeviceApproved => S::DeviceApproved,
+        H::KeysRotated => S::KeysRotated,
+        H::SessionEnded => S::SessionEnded,
+    };
+    p::SigninRecord {
+        id,
+        kind,
+        at: e.at,
+        until: e.until,
+        count: e.count,
+        from: e
+            .from
+            .into_iter()
+            .map(|o| {
+                let pl = o.place.unwrap_or_default();
+                p::SigninFrom { ip: o.ip, country: pl.country, region: pl.region, city: pl.city, count: o.count }
+            })
+            .collect(),
+        user_agent: e.user_agent,
+        session: e.session.map(hex::encode),
+    }
+}
+
 fn id16(s: &str) -> Result<[u8; 16], p::ClientError> {
     hex::decode(s).ok().and_then(|v| v.try_into().ok()).ok_or(p::ClientError::Other("bad id".into()))
 }
@@ -1032,6 +1074,18 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
             })
             .await
         }
+        Cmd::SigninHistory { before } => {
+            with_session(async |s| {
+                let h = s.signin_history(t, before).await.map_err(map_err)?;
+                Ok(Reply::SigninHistory(p::SigninPage {
+                    records: h.records.into_iter().map(|(id, r)| signin_record(id, r)).collect(),
+                    more: h.more,
+                    keep_days: h.keep_days,
+                    place_source: h.place_source,
+                }))
+            })
+            .await
+        }
         Cmd::EndSession { id } => {
             with_session(async |s| {
                 s.revoke_session(t, &id16(&id)?).await.map_err(map_err)?;
@@ -1568,6 +1622,10 @@ async fn fetch_checked(
     .buffered(IN_FLIGHT);
     while let Some(bytes) = fetched.try_next().await.map_err(map_err)? {
         let chunk = dec.next_chunk(&bytes).map_err(|e| map_err(e.into()))?;
+        // Padding-only chunks (checked above) carry nothing to pass on.
+        if chunk.is_empty() {
+            continue;
+        }
         got += chunk.len() as f64;
         sink(chunk).await?;
         post(&Event::Progress { id, done: got / size }, None);
@@ -1899,6 +1957,8 @@ async fn upload(id: u32, ticket: u32, space: &str, parent: Option<String>, name:
     // them in order and is written only after every one has been stored.
     let r: p::Result<()> = async {
         let mut puts = FuturesOrdered::new();
+        let t = &t;
+        let put = |path: String, ct: Vec<u8>, len: u64| async move { t.put(&path, ct).await.map(|_| len) };
         loop {
             if at < size {
                 if tk.cancelled() {
@@ -1909,12 +1969,20 @@ async fn upload(id: u32, ticket: u32, space: &str, parent: Option<String>, name:
                 let buf = wasm_bindgen_futures::JsFuture::from(part.array_buffer()).await.map_err(|_| p::ClientError::Other("read".into()))?;
                 let bytes = Uint8Array::new(&buf).to_vec();
                 let (blob, ct) = enc.next_chunk(&bytes).map_err(|e| map_err(e.into()))?;
-                let path = blob_path(&sid, &blob);
-                let len = end - at;
-                let t = &t;
-                puts.push_back(async move { t.put(&path, ct).await.map(|_| len) });
+                puts.push_back(put(blob_path(&sid, &blob), ct, end - at));
                 at = end;
                 if puts.len() < IN_FLIGHT && at < size {
+                    continue;
+                }
+            } else if let Some(b) = enc.next_padding() {
+                if tk.cancelled() {
+                    return Err(p::ClientError::Cancelled);
+                }
+                // Padding-only chunks, so the server sees only the padded
+                // size (core content::padded_size).
+                let (blob, ct) = b.map_err(|e| map_err(e.into()))?;
+                puts.push_back(put(blob_path(&sid, &blob), ct, 0));
+                if puts.len() < IN_FLIGHT {
                     continue;
                 }
             }

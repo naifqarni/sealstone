@@ -413,6 +413,27 @@ strings! {
     ReplaceCode => "Replace recovery code", "استبدال رمز الاسترداد";
     RemoveDeviceAria => "Remove {}", "إزالة {}";
     SignOutAria => "Sign out of {}", "تسجيل الخروج من {}";
+    SigninHistory => "Sign-in history", "سجل تسجيل الدخول";
+    SigninHistoryHelp => "Where and when your account was used in the last {} days, including tries that didn't get in. Each entry is locked with your account key as it's written, so only your devices can read this list.", "أين ومتى استُخدم حسابك خلال آخر {} يومًا، ومنها المحاولات التي لم تنجح. يُقفَل كل سجل بمفتاح حسابك لحظة كتابته، فلا يقرأ هذه القائمة إلا أجهزتك.";
+    HistSignUp => "Account created", "أُنشئ الحساب";
+    HistSignIn => "Signed in", "تسجيل دخول";
+    HistNewBrowser => "Right password from a new browser", "كلمة مرور صحيحة من متصفح جديد";
+    HistNotFinished => "Sign-in not finished (wrong password or cancelled)", "تسجيل دخول لم يكتمل (كلمة مرور خاطئة أو أُلغي)";
+    HistFailed => "Sign-in failed", "فشل تسجيل الدخول";
+    HistReauthFailed => "Wrong password typed while signed in", "كُتبت كلمة مرور خاطئة أثناء تسجيل الدخول";
+    HistManyFailed => "{} more tries that didn't get in", "{} محاولة أخرى لم تنجح";
+    HistRecoveryCode => "Recovery code used", "استُخدم رمز الاسترداد";
+    HistRecovered => "Account recovered with the recovery code", "استُرد الحساب برمز الاسترداد";
+    HistPasswordChanged => "Password changed", "تغيّرت كلمة المرور";
+    HistDeviceRequested => "A browser asked to be approved", "طلب متصفح الموافقة عليه";
+    HistDeviceApproved => "New device approved", "تمت الموافقة على جهاز جديد";
+    HistKeysRotated => "New account keys made", "أُنشئت مفاتيح حساب جديدة";
+    HistSessionEnded => "A browser was signed out", "سُجّل خروج متصفح";
+    HistUnreadable => "Older entry", "سجل أقدم";
+    HistUnreadableBody => "Locked with account keys this browser no longer has.", "مقفل بمفاتيح حساب لم تعد لدى هذا المتصفح.";
+    HistEmpty => "Nothing yet.", "لا شيء بعد.";
+    HistOlder => "Show older", "عرض الأقدم";
+    HistNote => "Places are rough guesses from the address, looked up on our server; a VPN changes them. See something you don't recognise? Sign it out, then change your password.", "الأماكن تقدير تقريبي من العنوان يُحسب على خادمنا، وتغيّرها الشبكات الافتراضية (VPN). هل ترى شيئًا لا تعرفه؟ سجّل خروجه، ثم غيّر كلمة المرور.";
     CopyCode => "Copy code", "نسخ الرمز";
     CopiedBriefly => "Copied, cleared in a minute", "تم النسخ، ويُمسح بعد دقيقة";
     ApproveConfirmTitle => "Approve {}?", "اعتماد {}؟";
@@ -580,6 +601,32 @@ pub fn when(lang: Lang, secs: u64) -> String {
     }
     let dtf = js_sys::Intl::DateTimeFormat::new(&locales, &opts);
     let d = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(secs as f64 * 1000.0));
+    dtf.format().call1(&dtf, &d).ok().and_then(|v| v.as_string()).unwrap_or_default()
+}
+
+/// A day the server keeps only to the UTC day (device added, last active):
+/// "today", "yesterday", "3 days ago", then the date. Never an hour.
+pub fn on_day(lang: Lang, secs: u64) -> String {
+    if secs == 0 {
+        return "—".into();
+    }
+    let today = (js_sys::Date::now() / 1000.0 / 86400.0).floor();
+    let day = (secs as f64 / 86400.0).floor();
+    let locales = js_sys::Array::of1(&lang.code().into());
+    let opts = js_sys::Object::new();
+    if lang == Lang::Ar {
+        // Same digits as the rest of the Arabic screens.
+        let _ = js_sys::Reflect::set(&opts, &"numberingSystem".into(), &"arab".into());
+    }
+    if (today - day).abs() < 7.0 {
+        let _ = js_sys::Reflect::set(&opts, &"numeric".into(), &"auto".into());
+        let rtf = js_sys::Intl::RelativeTimeFormat::new(&locales, &opts);
+        return rtf.format(day - today, "day").into();
+    }
+    let _ = js_sys::Reflect::set(&opts, &"dateStyle".into(), &"medium".into());
+    let _ = js_sys::Reflect::set(&opts, &"timeZone".into(), &"UTC".into());
+    let dtf = js_sys::Intl::DateTimeFormat::new(&locales, &opts);
+    let d = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(day * 86400.0 * 1000.0));
     dtf.format().call1(&dtf, &d).ok().and_then(|v| v.as_string()).unwrap_or_default()
 }
 

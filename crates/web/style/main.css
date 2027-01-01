@@ -738,3 +738,19 @@ body.viewer-open { overflow: hidden; }
 .row.broken .name-text, .row.broken .row-icon { color: var(--bad); }
 .shared-page .row-main { text-decoration: none; color: inherit; }
 .people .share-first { margin-block: 0.5rem 0; }
+
+/* ---- Sign-in history (thread "Add sign-in history to Sealstone") ---- */
+.hist-list li { align-items: flex-start; }
+.hist-list li > .row-icon { margin-block-start: 0.15rem; }
+.hist-list li > button { align-self: center; }
+.hist-from { display: grid; gap: 0.1rem; color: var(--ink-2); overflow-wrap: anywhere; }
+.hist-from .ip { font-variant-numeric: tabular-nums; }
+@media (max-width: 640px) {
+  .hist-list li { flex-wrap: wrap; }
+  .hist-list li > div { flex-basis: calc(100% - 3.5rem); }
+  .hist-list li > button { margin-inline-start: 3.3rem; }
+}
+.hist-list li.failed .row-icon { background: var(--warn-soft); color: var(--warn); }
+.hist-list li.failed .strong { color: var(--warn); }
+.hist-list li.unreadable .row-icon { color: var(--ink-3, var(--ink-2)); }
+.hist-note { margin-block-start: 0.4rem; max-inline-size: 36rem; }

@@ -91,7 +91,16 @@ pub async fn request(State(state): State<AppState>, s: Session, ip: ClientIp, Pc
         .bind(&req.login_pk[..])
         .execute(&mut *tx)
         .await?;
-    audit(&mut *tx, Some(s.account_id), "device_requested", &ip, "").await;
+    crate::history::note(
+        &mut tx,
+        &state,
+        s.account_id,
+        "device_requested",
+        sealstone_core::history::Kind::DeviceRequested,
+        &crate::history::Seen::session(ip.0, &s),
+        "",
+    )
+    .await;
     tx.commit().await?;
     Ok(Pc(api::DeviceRequestCreated { request_id: id, expires_at: unix(expires) }))
 }
@@ -175,7 +184,16 @@ pub async fn approve(
         return Err(ApiError::NotFound);
     }
     sqlx::query("UPDATE device_requests SET approved = TRUE WHERE id = $1").bind(&id[..]).execute(&mut *tx).await?;
-    audit(&mut *tx, Some(s.account_id), "device_approved", &ip, "").await;
+    crate::history::note(
+        &mut tx,
+        &state,
+        s.account_id,
+        "device_approved",
+        sealstone_core::history::Kind::DeviceApproved,
+        &crate::history::Seen::session(ip.0, &s),
+        "",
+    )
+    .await;
     tx.commit().await?;
     log.committed();
     crate::spaces::confirmed(&state, index).await?;
@@ -204,7 +222,7 @@ pub async fn list(State(state): State<AppState>, s: Session) -> ApiResult<Pc<api
     // Device names are for the account's own devices only (SEAL-31).
     need_device(&s)?;
     let rows: Vec<(Vec<u8>, String, OffsetDateTime, OffsetDateTime)> =
-        sqlx::query_as("SELECT device_id, name, created_at, last_seen_at FROM devices WHERE account_id = $1 ORDER BY created_at")
+        sqlx::query_as("SELECT device_id, name, created_at, last_seen_at FROM devices WHERE account_id = $1 ORDER BY created_at, device_id")
             .bind(s.account_id)
             .fetch_all(&state.db)
             .await?;
@@ -274,7 +292,7 @@ pub async fn claim(State(state): State<AppState>, s: Session, ip: ClientIp, Pc(r
     // Still in the current logged identity (not removed since the start).
     let current = crate::identities::current_for_update(&mut tx, s.account_id).await?;
     let listed = current.device(&req.device_id).is_some();
-    let set = sqlx::query("UPDATE devices SET login_pk = $3, last_seen_at = now() WHERE account_id = $1 AND device_id = $2 AND login_pk IS NULL")
+    let set = sqlx::query("UPDATE devices SET login_pk = $3, last_seen_at = sealstone_today() WHERE account_id = $1 AND device_id = $2 AND login_pk IS NULL")
         .bind(s.account_id)
         .bind(&req.device_id[..])
         .bind(&req.login_pk[..])

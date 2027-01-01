@@ -103,6 +103,16 @@ fn hex(b: &[u8]) -> String {
     hex::encode(b)
 }
 
+/// A page of [`Session::signin_history`].
+#[derive(Debug)]
+pub struct SigninHistory {
+    /// (record id, the record or why it doesn't open), newest first.
+    pub records: Vec<(u64, core::result::Result<crate::history::Event, Error>)>,
+    pub more: bool,
+    pub keep_days: u32,
+    pub place_source: String,
+}
+
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
@@ -740,6 +750,32 @@ impl Session {
     pub async fn revoke_session<T: Transport>(&self, t: &T, id: &[u8; 16]) -> Result<()> {
         t.delete(&format!("/sessions/{}", hex(id))).await?;
         Ok(())
+    }
+
+    /// One page of the sign-in history, newest first, opened with this
+    /// device's current or older account keys. Records sealed to a key the
+    /// device no longer holds (more key changes than it keeps) come back as
+    /// errors, so the app can say so rather than hide them.
+    pub async fn signin_history<T: Transport>(&self, t: &T, before: Option<u64>) -> Result<SigninHistory> {
+        let path = match before {
+            Some(b) => format!("/history?before={b}"),
+            None => "/history".to_string(),
+        };
+        let page: api::HistoryPage = fetch(t, &path).await?;
+        let username = &self.account.record.identity.username;
+        let keys: Vec<_> = self.keys.all().map(|k| (crate::history::key_id(&k.kem_pk()), k.kem())).collect();
+        let records = page
+            .items
+            .iter()
+            .map(|it| {
+                let opened = match keys.iter().find(|(id, _)| *id == it.key_id) {
+                    Some((_, k)) => crate::history::open(k, username, &it.sealed),
+                    None => Err(Error::BadKey),
+                };
+                (it.id, opened)
+            })
+            .collect();
+        Ok(SigninHistory { records, more: page.more, keep_days: page.keep_days, place_source: page.place_source })
     }
 
     // ----- devices and key rotation -------------------------------------------
@@ -2397,7 +2433,8 @@ impl Session {
     // ----- files ----------------------------------------------------------
 
     /// Starts an upload of `size` bytes; feed chunks of [`CHUNK_SIZE`] to
-    /// [`Session::upload_chunk`], then call [`Session::finish_upload`].
+    /// [`Session::upload_chunk`], then call [`Session::finish_upload`]
+    /// (which sends any padding-only chunks still due).
     pub fn begin_upload(&self, size: u64) -> Result<Encryptor> {
         Ok(Encryptor::new(size)?)
     }
@@ -2421,6 +2458,12 @@ impl Session {
         modified: u64,
     ) -> Result<NodeId> {
         space::check_name(name)?;
+        let mut enc = enc;
+        // Padding-only chunks not sent yet (see content::padded_size).
+        while let Some(b) = enc.next_padding() {
+            let (blob, ct) = b?;
+            t.put(&format!("/spaces/{}/blobs/{}", hex(id), hex(&blob)), ct).await?;
+        }
         let version = enc.finish(mime, modified)?;
         let node = existing.unwrap_or_else(crypto::random);
         self.content(t, id, ContentOp::PutFile { id: node, parent: parent.map(Parent), name: name.into(), version }).await?;

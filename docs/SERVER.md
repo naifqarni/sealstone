@@ -149,7 +149,7 @@ To check, sign in once, then:
 docker compose exec db psql -U sealstone -c "SELECT at, kind, ip FROM audit_events ORDER BY id DESC LIMIT 3"
 ```
 
-The `ip` must be your own public address. If it is `172.31.250.1`, a
+The `ip` must be your own public address (rows are deleted after a day). If it is `172.31.250.1`, a
 `172.31.250.x` address or your proxy's address, fix the chain before going
 live.
 
@@ -244,6 +244,52 @@ change the web app on its way to the browser, which defeats the point of
 checking the app. If you need one, use it as plain TCP pass-through, so TLS
 still ends on your own server.
 
+## Sign-in history and logs
+
+Each person sees where and when their account was used (Settings, Sign-in
+history): address, rough place, browser and time of every sign-in, failed
+try and security change, for 90 days. The server seals each record to that
+person's account key as it writes it, so a copy of the database shows only
+how many records an account has per day. The server keeps a readable copy in
+`audit_events` for 24 hours (failed tries 7 days) to act against attackers,
+then deletes it. Sessions keep no address.
+
+Be honest about the limit: a server that is broken into while people sign in
+sees those sign-ins, and could leave records out. The list is the server's
+report, not a proof.
+
+**Places.** Looked up on your own server from a file, never sent anywhere.
+Any MaxMind DB (`.mmdb`) file works. [DB-IP Lite](https://db-ip.com/db/lite.php)
+(city, CC BY 4.0, monthly) needs no account:
+
+```sh
+mkdir -p data/geoip
+curl -L https://download.db-ip.com/free/dbip-city-lite-$(date +%Y-%m).mmdb.gz | gunzip > data/geoip/dbip-city-lite.mmdb
+echo 'SEALSTONE_GEOIP_DB=/geoip/dbip-city-lite.mmdb' >> .env
+echo 'SEALSTONE_GEOIP_SOURCE=IP geolocation by DB-IP' >> .env   # the licence asks for this credit
+docker compose up -d server
+```
+
+Refresh it monthly (the file is read at start). Without a file, history
+shows addresses only.
+
+**Logs.** The bundled Caddy's access log leaves out client addresses,
+headers and invitation codes. If another proxy is in front, do the same
+there, or its logs keep every address for as long as they are kept. For
+nginx, in Sealstone's own server block:
+
+```nginx
+# http level (one named format; other sites are untouched):
+log_format sealstone_noaddr '$time_iso8601 "$request_method $uri $server_protocol" $status $body_bytes_sent $request_time';
+# in Sealstone's server block:
+access_log /var/log/nginx/sealstone.access.log sealstone_noaddr;
+error_log  /var/log/nginx/sealstone.error.log error;
+```
+
+nginx's error log always names the client, so keep it short: rotate
+`sealstone.error.log` daily and keep one day (`daily`, `rotate 1` in
+logrotate). `$uri` has no query string, so invitation links stay out.
+
 ## Invitations
 
 Sign-up is invite-only by default (`SEALSTONE_SIGNUP=invite`; the other
@@ -311,6 +357,32 @@ docker compose logs --tail 50 server witness
   redeploy the web app with it before the new settings go live.
 - Back up `data/keys` and `data/witness` before any update that mentions keys.
 
+## What the server keeps
+
+The server can't read files, names or folders. What it does see is kept as
+small as the features allow:
+
+- **Sizes:** each file is padded as a whole (Padmé, at least 4 KiB) before it
+  is split into blobs, so the server sees only the padded size: at most
+  6.25% more than the real size, 3.13% from 64 KiB. Change records are padded
+  too, so their length doesn't show how long a name is. Quotas count what is
+  stored (padded). Files stored before this keep their old layout.
+- **Times:** stored times are whole UTC days (accounts, invitations, devices,
+  spaces, members, blobs). The exact time of a change is only inside the
+  encrypted record. Kept exact on purpose: expiry times, sign-in sessions
+  (the idle sign-out needs them; they are deleted when they end), the
+  latest checkpoint (its signatures carry the time) and the security events.
+  The witness's history keeps the day of each tree it cosigned.
+- **Not hidden:** account names, who shares with whom, how many files a
+  batch holds (roughly), and, to anyone watching the server live, when
+  people connect.
+
+After the update that brought day-only times (migration 0003), old exact
+values can still sit in dead rows and backups. Run once:
+`docker compose exec db psql -U sealstone -c 'VACUUM FULL'` (it locks
+tables for a moment), and let older backups expire. A witness's older
+history rows keep their exact times; they are append-only by design.
+
 ## Settings
 
 Set these in `deploy/.env`, then run `docker compose up -d`:
@@ -326,6 +398,8 @@ Set these in `deploy/.env`, then run `docker compose up -d`:
 | `SEALSTONE_STORAGE` | `/data/blobs` | Or `s3://bucket/prefix`, with `AWS_*` |
 | `SEALSTONE_EXTENSION_ORIGINS` | empty | The browser extension builds for this server, comma separated, each `chrome-extension://<id>`. See [EXTENSION.md](EXTENSION.md). |
 
+`SEALSTONE_GEOIP_DB` and `SEALSTONE_GEOIP_SOURCE` (see
+[Sign-in history and logs](#sign-in-history-and-logs)),
 `SEALSTONE_DEFAULT_QUOTA_MIB` (10240), `SEALSTONE_SESSION_IDLE_MIN` (30),
 `SEALSTONE_SESSION_MAX_HOURS` (12), `SEALSTONE_AUTH_RATE_PER_MIN` (120)
 and `SEALSTONE_SIGNIN_FAILURES_PER_IP` (30, see

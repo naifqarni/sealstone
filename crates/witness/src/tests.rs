@@ -148,6 +148,7 @@ fn inconsistent_checkpoints_are_422_and_never_cosigned() {
     let s = SqliteStore::open(&t.path).unwrap();
     assert_eq!(s.evidence_count().unwrap(), 4);
     assert_eq!(s.history(ORIGIN).unwrap().len(), 1);
+    assert!(s.history(ORIGIN).unwrap().iter().all(|(_, _, ts)| ts % 86_400 == 0), "history keeps days only");
 }
 
 #[test]

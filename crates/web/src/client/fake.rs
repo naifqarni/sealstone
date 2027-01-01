@@ -342,6 +342,54 @@ impl DriveClient for FakeClient {
         Ok(())
     }
 
+    async fn signin_history(&self, before: Option<u64>) -> Result<SigninPage> {
+        self.wait().await;
+        self.me()?;
+        let t = now();
+        let from = |ip: &str, country: &str, region: &str, city: &str, count: u32| SigninFrom {
+            ip: ip.into(),
+            country: country.into(),
+            region: region.into(),
+            city: city.into(),
+            count,
+        };
+        let rec = |id: u64, kind: SigninKind, ago: u64, f: Vec<SigninFrom>, ua: &str, session: Option<&str>| SigninRecord {
+            id,
+            kind,
+            at: t - ago,
+            until: t - ago,
+            count: f.iter().map(|o| o.count).sum::<u32>().max(1),
+            from: f,
+            user_agent: ua.into(),
+            session: session.map(Into::into),
+        };
+        const FF: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0";
+        const CH: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0 Safari/537.36";
+        let mut many = rec(
+            5,
+            SigninKind::ManyFailed,
+            3 * 86_400,
+            vec![from("198.51.100.23", "NL", "North Holland", "Amsterdam", 31), from("2001:db8::7", "", "", "", 6)],
+            "",
+            None,
+        );
+        many.until = many.at + 2_400;
+        let all = vec![
+            rec(9, SigninKind::SignIn, 60, vec![from("203.0.113.5", "SA", "Riyadh Region", "Riyadh", 1)], CH, Some("s1")),
+            rec(8, SigninKind::SignInNotFinished, 3_600, vec![from("192.0.2.44", "DE", "Hesse", "Frankfurt am Main", 1)], FF, None),
+            rec(7, SigninKind::SignIn, 86_400, vec![from("203.0.113.9", "SA", "Riyadh Region", "Riyadh", 1)], FF, Some("s2")),
+            rec(6, SigninKind::PasswordNewBrowser, 2 * 86_400, vec![from("192.0.2.44", "DE", "Hesse", "Frankfurt am Main", 1)], FF, None),
+            many,
+            rec(4, SigninKind::PasswordChanged, 10 * 86_400, vec![from("203.0.113.5", "SA", "Riyadh Region", "Riyadh", 1)], "", None),
+            rec(3, SigninKind::DeviceApproved, 20 * 86_400, vec![from("203.0.113.5", "SA", "", "", 1)], "", None),
+            SigninRecord { id: 2, kind: SigninKind::Unreadable, at: 0, until: 0, count: 0, from: vec![], user_agent: String::new(), session: None },
+            rec(1, SigninKind::SignUp, 40 * 86_400, vec![from("203.0.113.5", "SA", "Riyadh Region", "Riyadh", 1)], CH, None),
+        ];
+        let page: Vec<_> = all.into_iter().filter(|r| before.is_none_or(|b| r.id < b)).collect();
+        let more = page.len() > 6;
+        Ok(SigninPage { records: page.into_iter().take(6).collect(), more, keep_days: 90, place_source: "IP geolocation by DB-IP".into() })
+    }
+
     async fn new_recovery_code(&self, password: &str, _current_code: &str) -> Result<(String, u8)> {
         self.wait().await;
         let me = self.me()?;

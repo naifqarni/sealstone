@@ -49,6 +49,14 @@ pub trait Store: Send {
     fn mark_misbehaved(&mut self, origin: &str, reason: &str, now: u64) -> Result<(), Error>;
 }
 
+/// History rows keep only the UTC day of a cosignature: the trail of which
+/// tree was cosigned, in order, stays, without showing the hour the log
+/// grew (which, with the leaves, would show when each space changed). The
+/// latest checkpoint keeps its exact, signed timestamp.
+pub fn history_day(timestamp: u64) -> u64 {
+    timestamp - timestamp % 86_400
+}
+
 /// Bounds the evidence table so a misbehaving log can't fill the disk.
 const MAX_EVIDENCE_ROWS: i64 = 10_000;
 const SCHEMA_VERSION: i64 = 1;
@@ -215,7 +223,7 @@ impl Store for SqliteStore {
         if old_size != Some(new.size) {
             tx.execute(
                 "INSERT INTO history (origin, size, root, timestamp) VALUES (?1, ?2, ?3, ?4)",
-                params![origin, to_i64(new.size)?, new.root.as_slice(), to_i64(new.timestamp)?],
+                params![origin, to_i64(new.size)?, new.root.as_slice(), to_i64(history_day(new.timestamp))?],
             )
             .map_err(e)?;
         }
@@ -305,7 +313,7 @@ impl Store for SqliteStore {
         if old_size != Some(new.size) {
             tx.execute(
                 "INSERT INTO history (origin, size, root, timestamp) VALUES (?1, ?2, ?3, ?4)",
-                params![origin, size, new.root.as_slice(), to_i64(new.timestamp)?],
+                params![origin, size, new.root.as_slice(), to_i64(history_day(new.timestamp))?],
             )
             .map_err(e)?;
         }

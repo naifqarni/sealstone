@@ -59,7 +59,7 @@ pub async fn store_entry(
 pub async fn list(State(state): State<AppState>, Device(s): Device) -> ApiResult<Pc<api::SpaceList>> {
     let rows: Vec<(Vec<u8>, String, i64)> = sqlx::query_as(
         "SELECT sp.id, m.role, sp.next_seq FROM space_members m JOIN spaces sp ON sp.id = m.space_id
-          WHERE m.account_id = $1 ORDER BY sp.created_at",
+          WHERE m.account_id = $1 ORDER BY sp.created_at, sp.id",
     )
     .bind(s.account_id)
     .fetch_all(&state.db)
