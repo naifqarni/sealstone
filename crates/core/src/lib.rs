@@ -11,6 +11,7 @@ pub mod client;
 pub mod content;
 pub mod crypto;
 pub mod fixed;
+pub mod history;
 pub mod identity;
 pub mod map;
 pub mod merkle;

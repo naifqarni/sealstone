@@ -98,6 +98,8 @@ pub trait DriveClient {
     async fn approve_device(&self, id: &str, code: &str) -> Result<()>;
     async fn sessions(&self) -> Result<Vec<Session>>;
     async fn end_session(&self, id: &str) -> Result<()>;
+    /// Sign-in history, newest first; `before` pages back.
+    async fn signin_history(&self, before: Option<u64>) -> Result<SigninPage>;
     /// Replaces the recovery code; returns it and the group to confirm.
     async fn new_recovery_code(&self, password: &str, current_code: &str) -> Result<(String, u8)>;
     async fn change_password(&self, old: &str, new: &str) -> Result<()>;

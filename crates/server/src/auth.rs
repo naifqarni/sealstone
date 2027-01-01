@@ -24,9 +24,11 @@ use uuid::Uuid;
 use crate::body::Pc;
 use crate::config::{SignupMode, limits};
 use crate::error::{ApiError, ApiResult};
+use crate::history;
 use crate::limits::{ClientIp, check, rate_key};
 use crate::session::{self, Device, Session};
 use crate::state::AppState;
+use sealstone_core::history::Kind;
 
 const CHALLENGE_TTL_SECS: i64 = 600;
 
@@ -246,8 +248,9 @@ pub async fn signup_finish(State(state): State<AppState>, ip: ClientIp, headers:
     put_device(&mut tx, account_id, &req.device).await?;
 
     let ua = user_agent(&headers);
-    let ns = session::create(&state, &mut tx, account_id, Some(req.device.device_id), &ua, &ip.0.to_string()).await?;
-    audit(&mut *tx, Some(account_id), "signup", &ip, "").await;
+    let ns = session::create(&state, &mut tx, account_id, Some(req.device.device_id), &ua).await?;
+    let seen = history::Seen { ip: ip.0, user_agent: &ua, session: Some(ns.id), device: Some(req.device.device_id) };
+    history::note(&mut tx, &state, account_id, "signup", Kind::SignUp, &seen, "").await;
     let known = session::known_device_cookie(&state, &req.username, &session::password_tag(&mut *tx, &req.username).await?);
     let info = session_info(&mut tx, account_id, ns.id).await?;
     tx.commit().await?;
@@ -301,6 +304,7 @@ async fn opaque_login_start(
     req: &api::LoginStart,
     purpose: &str,
     session: Option<Uuid>,
+    ua: &str,
 ) -> ApiResult<api::LoginStartResponse> {
     // Only well-formed requests count against the account (REV-09).
     let msg = CredentialRequest::<Suite>::deserialize(&req.credential_request).map_err(opaque_err)?;
@@ -331,29 +335,37 @@ async fn opaque_login_start(
     // goes back to exactly this charge.
     state.limits.failures_per_ip.charge(ip.0, login_id);
     let expires = OffsetDateTime::now_utc() + time::Duration::seconds(limits::LOGIN_ATTEMPT_TTL_SECS);
-    sqlx::query("INSERT INTO login_attempts (id, username, account_id, state, purpose, session_id, expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7)")
-        .bind(&login_id[..])
-        .bind(&req.username)
-        .bind(account_id)
-        .bind(r.state.serialize().to_vec())
-        .bind(purpose)
-        .bind(session)
-        .bind(expires)
-        .execute(&state.db)
-        .await?;
+    // Address and browser stay with the attempt (two minutes), so one that
+    // never finishes can be listed in the account's sign-in history.
+    let ua: String = ua.chars().filter(|c| !c.is_control()).take(sealstone_core::history::MAX_USER_AGENT).collect();
+    sqlx::query(
+        "INSERT INTO login_attempts (id, username, account_id, state, purpose, session_id, expires_at, ip, user_agent) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+    )
+    .bind(&login_id[..])
+    .bind(&req.username)
+    .bind(account_id)
+    .bind(r.state.serialize().to_vec())
+    .bind(purpose)
+    .bind(session)
+    .bind(expires)
+    .bind(ip.0.to_string())
+    .bind(ua)
+    .execute(&state.db)
+    .await?;
     Ok(api::LoginStartResponse { login_id, credential_response: r.message.serialize().to_vec() })
 }
 
 /// Finishes an OPAQUE login. Returns the account id if the password was right.
 /// The attempt is deleted whatever happens (single use).
 async fn opaque_login_finish(state: &AppState, ip: &ClientIp, req: &api::LoginFinish, purpose: &str, session: Option<Uuid>) -> ApiResult<(i64, String)> {
-    type AttemptRow = (String, Option<i64>, Vec<u8>, String, Option<Uuid>);
-    let row: Option<AttemptRow> =
-        sqlx::query_as("DELETE FROM login_attempts WHERE id = $1 AND expires_at > now() RETURNING username, account_id, state, purpose, session_id")
-            .bind(&req.login_id[..])
-            .fetch_optional(&state.db)
-            .await?;
-    let Some((username, account_id, st, p, sess)) = row else { return Err(ApiError::Unauthorized) };
+    type AttemptRow = (String, Option<i64>, Vec<u8>, String, Option<Uuid>, String);
+    let row: Option<AttemptRow> = sqlx::query_as(
+        "DELETE FROM login_attempts WHERE id = $1 AND expires_at > now() RETURNING username, account_id, state, purpose, session_id, user_agent",
+    )
+    .bind(&req.login_id[..])
+    .fetch_optional(&state.db)
+    .await?;
+    let Some((username, account_id, st, p, sess, ua)) = row else { return Err(ApiError::Unauthorized) };
     // From here on the attempt is used up; it is refunded only on success.
     if p != purpose || sess != session {
         state.limits.failures_per_ip.forget(&req.login_id);
@@ -368,7 +380,21 @@ async fn opaque_login_finish(state: &AppState, ip: &ClientIp, req: &api::LoginFi
     let ok = server_login.finish(fin, params).is_ok();
     let Some(account_id) = account_id.filter(|_| ok) else {
         state.limits.failures_per_ip.forget(&req.login_id);
-        audit(&state.db, account_id, if purpose == "reauth" { "reauth_failed" } else { "login_failed" }, ip, "").await;
+        // Put back as a failed attempt for the sweep to record: one INSERT
+        // whether or not the name exists, so the answer's timing says nothing.
+        sqlx::query(
+            "INSERT INTO login_attempts (id, username, account_id, state, purpose, session_id, expires_at, ip, user_agent, failed)
+             VALUES ($1, $2, $3, ''::bytea, $4, $5, now(), $6, $7, TRUE)",
+        )
+        .bind(&crypto::random::<16>()[..])
+        .bind(&username)
+        .bind(account_id)
+        .bind(purpose)
+        .bind(sess)
+        .bind(ip.0.to_string())
+        .bind(&ua)
+        .execute(&state.db)
+        .await?;
         return Err(ApiError::Unauthorized);
     };
     state.limits.failures.succeeded(&username, ip.0);
@@ -386,7 +412,7 @@ pub async fn login_start(
     // Reject malformed names without touching the per-user bucket table.
     identity::check_username(&req.username).map_err(|_| ApiError::BadRequest("username"))?;
     let known = session::is_known_device(&state, &headers, &req.username, &session::password_tag(&state.db, &req.username).await?);
-    Ok(Pc(opaque_login_start(&state, &ip, known, &req, "login", None).await?))
+    Ok(Pc(opaque_login_start(&state, &ip, known, &req, "login", None, &user_agent(&headers)).await?))
 }
 
 pub async fn login_finish(State(state): State<AppState>, ip: ClientIp, headers: HeaderMap, Pc(req): Pc<api::LoginFinish>) -> ApiResult<Response> {
@@ -412,8 +438,11 @@ pub async fn login_finish(State(state): State<AppState>, ip: ClientIp, headers: 
         }
         _ => None,
     };
-    let ns = session::create(&state, &mut tx, account_id, device, &user_agent(&headers), &ip.0.to_string()).await?;
-    audit(&mut *tx, Some(account_id), "login", &ip, if device.is_some() { "" } else { "new device" }).await;
+    let ua = user_agent(&headers);
+    let ns = session::create(&state, &mut tx, account_id, device, &ua).await?;
+    let kind = if device.is_some() { Kind::SignIn } else { Kind::PasswordNewBrowser };
+    let seen = history::Seen { ip: ip.0, user_agent: &ua, session: Some(ns.id), device };
+    history::note(&mut tx, &state, account_id, "login", kind, &seen, if device.is_some() { "" } else { "new device" }).await;
     let info = session_info(&mut tx, account_id, ns.id).await?;
     tx.commit().await?;
     let mut resp = with_cookie(&state, &ns.token, info);
@@ -424,13 +453,19 @@ pub async fn login_finish(State(state): State<AppState>, ip: ClientIp, headers: 
 
 /// POST /reauth/start: the signed-in person types their password again
 /// (before a password change), so a stolen cookie alone isn't enough.
-pub async fn reauth_start(State(state): State<AppState>, s: Session, ip: ClientIp, Pc(req): Pc<api::LoginStart>) -> ApiResult<Pc<api::LoginStartResponse>> {
+pub async fn reauth_start(
+    State(state): State<AppState>,
+    s: Session,
+    ip: ClientIp,
+    headers: HeaderMap,
+    Pc(req): Pc<api::LoginStart>,
+) -> ApiResult<Pc<api::LoginStartResponse>> {
     check(&state.limits.auth_per_ip, &rate_key(ip.0))?;
     if req.username != s.username {
         return Err(ApiError::Forbidden);
     }
     // A signed-in session counts as a known device.
-    Ok(Pc(opaque_login_start(&state, &ip, true, &req, "reauth", Some(s.id)).await?))
+    Ok(Pc(opaque_login_start(&state, &ip, true, &req, "reauth", Some(s.id), &user_agent(&headers)).await?))
 }
 
 /// POST /reauth/finish: on the right password, a single-use challenge for
@@ -527,7 +562,8 @@ pub async fn revoke_session(State(state): State<AppState>, Device(s): Device, ip
     if n == 0 {
         return Err(ApiError::NotFound);
     }
-    audit(&state.db, Some(s.account_id), "session_revoked", &ip, "").await;
+    let mut conn = state.db.acquire().await?;
+    history::note(&mut conn, &state, s.account_id, "session_revoked", Kind::SessionEnded, &history::Seen::session(ip.0, &s), "").await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -608,7 +644,8 @@ pub async fn password_finish(State(state): State<AppState>, s: Session, ip: Clie
         .await?;
     sqlx::query("DELETE FROM sessions WHERE account_id = $1 AND id <> $2").bind(s.account_id).bind(s.id).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM pending_registrations WHERE account_id = $1").bind(s.account_id).execute(&mut *tx).await?;
-    audit(&mut *tx, Some(s.account_id), "password_changed", &ip, if req.recovery_bundle.is_some() { "with new recovery code" } else { "" }).await;
+    let detail = if req.recovery_bundle.is_some() { "with new recovery code" } else { "" };
+    history::note(&mut tx, &state, s.account_id, "password_changed", Kind::PasswordChanged, &history::Seen::session(ip.0, &s), detail).await;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -649,7 +686,12 @@ pub async fn recovery_start(State(state): State<AppState>, ip: ClientIp, Pc(req)
 /// POST /recovery/open: the recovery code's signature over the challenge.
 /// A wrong code and an unknown name get the same answer, after the same
 /// work: one stored-row lookup and one signature check.
-pub async fn recovery_open(State(state): State<AppState>, ip: ClientIp, Pc(req): Pc<api::RecoveryOpen>) -> ApiResult<Pc<api::RecoveryChallenge>> {
+pub async fn recovery_open(
+    State(state): State<AppState>,
+    ip: ClientIp,
+    headers: HeaderMap,
+    Pc(req): Pc<api::RecoveryOpen>,
+) -> ApiResult<Pc<api::RecoveryChallenge>> {
     const WRONG: ApiError = ApiError::Denied("recovery_code_wrong");
     check(&state.limits.auth_per_ip, &rate_key(ip.0))?;
     identity::check_username(&req.username).map_err(|_| ApiError::BadRequest("username"))?;
@@ -680,7 +722,9 @@ pub async fn recovery_open(State(state): State<AppState>, ip: ClientIp, Pc(req):
         return Err(WRONG);
     };
     put_challenge(&state, &req.challenge, "recovery", id, None).await?;
-    audit(&state.db, Some(id), "recovery_started", &ip, "").await;
+    let mut conn = state.db.acquire().await?;
+    let ua = user_agent(&headers);
+    history::note(&mut conn, &state, id, "recovery_started", Kind::RecoveryCodeUsed, &history::Seen::ip(ip.0).ua(&ua), "").await;
     Ok(Pc(api::RecoveryChallenge { challenge: req.challenge, identity: record, recovery_bundle: SealedBundle(bundle) }))
 }
 
@@ -740,8 +784,10 @@ pub async fn recovery_finish(State(state): State<AppState>, ip: ClientIp, header
     sqlx::query("DELETE FROM pending_registrations WHERE account_id = $1").bind(id).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM device_requests WHERE account_id = $1").bind(id).execute(&mut *tx).await?;
     put_device(&mut tx, id, &req.device).await?;
-    let ns = session::create(&state, &mut tx, id, Some(req.device.device_id), &user_agent(&headers), &ip.0.to_string()).await?;
-    audit(&mut *tx, Some(id), "recovered", &ip, "").await;
+    let ua = user_agent(&headers);
+    let ns = session::create(&state, &mut tx, id, Some(req.device.device_id), &ua).await?;
+    let seen = history::Seen { ip: ip.0, user_agent: &ua, session: Some(ns.id), device: Some(req.device.device_id) };
+    history::note(&mut tx, &state, id, "recovered", Kind::Recovered, &seen, "").await;
     let info = session_info(&mut tx, id, ns.id).await?;
     tx.commit().await?;
     log.committed();
@@ -832,7 +878,8 @@ pub async fn rotate(State(state): State<AppState>, Device(s): Device, ip: Client
     sqlx::query("DELETE FROM sessions WHERE account_id = $1 AND device_id IS NULL AND id <> $2").bind(s.account_id).bind(s.id).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM device_requests WHERE account_id = $1").bind(s.account_id).execute(&mut *tx).await?;
     let removed = prev.identity.devices.len().saturating_sub(req.bundles.len());
-    audit(&mut *tx, Some(s.account_id), "keys_rotated", &ip, &format!("{removed} devices removed")).await;
+    history::note(&mut tx, &state, s.account_id, "keys_rotated", Kind::KeysRotated, &history::Seen::session(ip.0, &s), &format!("{removed} devices removed"))
+        .await;
     tx.commit().await?;
     log.committed();
     crate::spaces::confirmed(&state, index).await?;

@@ -41,7 +41,7 @@ LOG_ORIGIN="$DOMAIN/sealstone-log"
 WITNESS_NAME="$DOMAIN/witness"
 UID_NONROOT=65532
 
-mkdir -p data/postgres data/keys data/blobs data/witness data/caddy web
+mkdir -p data/postgres data/keys data/blobs data/witness data/caddy data/geoip web
 chown -R "$UID_NONROOT:$UID_NONROOT" data/keys data/blobs data/witness
 
 if [ -z "${SEALSTONE_SKIP_BUILD:-}" ]; then

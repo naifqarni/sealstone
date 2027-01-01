@@ -149,7 +149,7 @@ To check, sign in once, then:
 docker compose exec db psql -U sealstone -c "SELECT at, kind, ip FROM audit_events ORDER BY id DESC LIMIT 3"
 ```
 
-The `ip` must be your own public address. If it is `172.31.250.1`, a
+The `ip` must be your own public address (rows are deleted after a day). If it is `172.31.250.1`, a
 `172.31.250.x` address or your proxy's address, fix the chain before going
 live.
 
@@ -243,6 +243,52 @@ its normal proxy mode. They see every session cookie and username, and can
 change the web app on its way to the browser, which defeats the point of
 checking the app. If you need one, use it as plain TCP pass-through, so TLS
 still ends on your own server.
+
+## Sign-in history and logs
+
+Each person sees where and when their account was used (Settings, Sign-in
+history): address, rough place, browser and time of every sign-in, failed
+try and security change, for 90 days. The server seals each record to that
+person's account key as it writes it, so a copy of the database shows only
+how many records an account has per day. The server keeps a readable copy in
+`audit_events` for 24 hours (failed tries 7 days) to act against attackers,
+then deletes it. Sessions keep no address.
+
+Be honest about the limit: a server that is broken into while people sign in
+sees those sign-ins, and could leave records out. The list is the server's
+report, not a proof.
+
+**Places.** Looked up on your own server from a file, never sent anywhere.
+Any MaxMind DB (`.mmdb`) file works. [DB-IP Lite](https://db-ip.com/db/lite.php)
+(city, CC BY 4.0, monthly) needs no account:
+
+```sh
+mkdir -p data/geoip
+curl -L https://download.db-ip.com/free/dbip-city-lite-$(date +%Y-%m).mmdb.gz | gunzip > data/geoip/dbip-city-lite.mmdb
+echo 'SEALSTONE_GEOIP_DB=/geoip/dbip-city-lite.mmdb' >> .env
+echo 'SEALSTONE_GEOIP_SOURCE=IP geolocation by DB-IP' >> .env   # the licence asks for this credit
+docker compose up -d server
+```
+
+Refresh it monthly (the file is read at start). Without a file, history
+shows addresses only.
+
+**Logs.** The bundled Caddy's access log leaves out client addresses,
+headers and invitation codes. If another proxy is in front, do the same
+there, or its logs keep every address for as long as they are kept. For
+nginx, in Sealstone's own server block:
+
+```nginx
+# http level (one named format; other sites are untouched):
+log_format sealstone_noaddr '$time_iso8601 "$request_method $uri $server_protocol" $status $body_bytes_sent $request_time';
+# in Sealstone's server block:
+access_log /var/log/nginx/sealstone.access.log sealstone_noaddr;
+error_log  /var/log/nginx/sealstone.error.log error;
+```
+
+nginx's error log always names the client, so keep it short: rotate
+`sealstone.error.log` daily and keep one day (`daily`, `rotate 1` in
+logrotate). `$uri` has no query string, so invitation links stay out.
 
 ## Invitations
 
@@ -351,6 +397,8 @@ Set these in `deploy/.env`, then run `docker compose up -d`:
 | `SEALSTONE_TRUSTED_PROXIES` | `172.31.250.0/24` | See [Behind an existing proxy](#behind-an-existing-proxy) |
 | `SEALSTONE_STORAGE` | `/data/blobs` | Or `s3://bucket/prefix`, with `AWS_*` |
 
+`SEALSTONE_GEOIP_DB` and `SEALSTONE_GEOIP_SOURCE` (see
+[Sign-in history and logs](#sign-in-history-and-logs)),
 `SEALSTONE_DEFAULT_QUOTA_MIB` (10240), `SEALSTONE_SESSION_IDLE_MIN` (30),
 `SEALSTONE_SESSION_MAX_HOURS` (12), `SEALSTONE_AUTH_RATE_PER_MIN` (120)
 and `SEALSTONE_SIGNIN_FAILURES_PER_IP` (30, see

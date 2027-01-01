@@ -188,6 +188,9 @@ impl DriveClient for WorkerClient {
     async fn end_session(&self, id: &str) -> Result<()> {
         expect!(self.send(Cmd::EndSession { id: id.into() }).await, Reply::Done => ())
     }
+    async fn signin_history(&self, before: Option<u64>) -> Result<SigninPage> {
+        expect!(self.send(Cmd::SigninHistory { before }).await, Reply::SigninHistory(v) => v)
+    }
     async fn new_recovery_code(&self, password: &str, current_code: &str) -> Result<(String, u8)> {
         expect!(self.send(Cmd::NewRecoveryCode { password: password.into(), current_code: current_code.into() }).await, Reply::CodeToConfirm(c, g) => (c, g))
     }

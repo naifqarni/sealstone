@@ -118,6 +118,18 @@ pub struct Config {
     #[arg(long, env = "SEALSTONE_WEB_DIR")]
     pub web_dir: Option<PathBuf>,
 
+    /// An IP location database in MaxMind DB format (.mmdb: DB-IP Lite,
+    /// GeoLite2, IPinfo Lite...) for the rough place shown in each
+    /// person's sign-in history. Read from disk; addresses never leave the
+    /// server. Unset: no places, only addresses.
+    #[arg(long, env = "SEALSTONE_GEOIP_DB")]
+    pub geoip_db: Option<PathBuf>,
+
+    /// Credit line the IP database's licence asks for, shown under the
+    /// sign-in history (DB-IP Lite: "IP geolocation by DB-IP").
+    #[arg(long, env = "SEALSTONE_GEOIP_SOURCE", default_value = "")]
+    pub geoip_source: String,
+
     /// Development only: allow a plain-http public origin and non-Secure cookies.
     #[arg(long, env = "SEALSTONE_INSECURE_DEV", default_value_t = false)]
     pub insecure_dev: bool,

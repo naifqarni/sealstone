@@ -728,3 +728,32 @@ mod tests {
         assert_eq!(b.len(), 1 + 1 + 32 + 1 + 1 + 32 + 1);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Sign-in history (`core::history`)
+// ---------------------------------------------------------------------------
+
+/// Most records in one page of `GET /history`.
+pub const MAX_HISTORY_PAGE: usize = 200;
+
+/// One stored record: sealed to the account key with id `key_id`.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct HistoryItem {
+    pub id: u64,
+    #[serde(with = "fixed")]
+    pub key_id: [u8; crate::history::KEY_ID_LEN],
+    #[serde(with = "fixed::vec")]
+    pub sealed: Vec<u8>,
+}
+
+/// `GET /history?before=<id>&limit=<n>`: newest first.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct HistoryPage {
+    pub items: Vec<HistoryItem>,
+    /// Older records exist past this page.
+    pub more: bool,
+    /// Days the server keeps records.
+    pub keep_days: u32,
+    /// Credit the server's IP location database asks for (may be empty).
+    pub place_source: String,
+}

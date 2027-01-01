@@ -91,7 +91,16 @@ pub async fn request(State(state): State<AppState>, s: Session, ip: ClientIp, Pc
         .bind(&req.login_pk[..])
         .execute(&mut *tx)
         .await?;
-    audit(&mut *tx, Some(s.account_id), "device_requested", &ip, "").await;
+    crate::history::note(
+        &mut tx,
+        &state,
+        s.account_id,
+        "device_requested",
+        sealstone_core::history::Kind::DeviceRequested,
+        &crate::history::Seen::session(ip.0, &s),
+        "",
+    )
+    .await;
     tx.commit().await?;
     Ok(Pc(api::DeviceRequestCreated { request_id: id, expires_at: unix(expires) }))
 }
@@ -175,7 +184,16 @@ pub async fn approve(
         return Err(ApiError::NotFound);
     }
     sqlx::query("UPDATE device_requests SET approved = TRUE WHERE id = $1").bind(&id[..]).execute(&mut *tx).await?;
-    audit(&mut *tx, Some(s.account_id), "device_approved", &ip, "").await;
+    crate::history::note(
+        &mut tx,
+        &state,
+        s.account_id,
+        "device_approved",
+        sealstone_core::history::Kind::DeviceApproved,
+        &crate::history::Seen::session(ip.0, &s),
+        "",
+    )
+    .await;
     tx.commit().await?;
     log.committed();
     crate::spaces::confirmed(&state, index).await?;

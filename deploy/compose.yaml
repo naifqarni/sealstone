@@ -50,6 +50,11 @@ services:
       # Only the proxy in front may set X-Forwarded-For: the bundled Caddy (on
       # the edge network) by default; see docs/SERVER.md behind another proxy.
       SEALSTONE_TRUSTED_PROXIES: ${SEALSTONE_TRUSTED_PROXIES:-172.31.250.0/24}
+      # Rough places in each person's sign-in history: put an .mmdb file
+      # (DB-IP Lite, GeoLite2, IPinfo Lite) in data/geoip/ and set
+      # SEALSTONE_GEOIP_DB=/geoip/<file> in .env (docs/SERVER.md).
+      SEALSTONE_GEOIP_DB: ${SEALSTONE_GEOIP_DB:-}
+      SEALSTONE_GEOIP_SOURCE: ${SEALSTONE_GEOIP_SOURCE:-}
       RUST_LOG: info,sqlx=warn
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
@@ -59,6 +64,7 @@ services:
       - ./data/keys:/data/keys
       - ./data/blobs:/data/blobs
       - ./web:/web:ro
+      - ./data/geoip:/geoip:ro
     networks: [internal, edge]
 
   witness:
