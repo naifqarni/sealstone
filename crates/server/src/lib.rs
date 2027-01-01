@@ -60,6 +60,7 @@ pub async fn build_state(cfg: config::Config) -> anyhow::Result<state::AppState>
         log: crate::logmap::LogMap::default(),
         served: tokio::sync::watch::Sender::new(0),
         streams: dashmap::DashMap::new(),
+        used_tickets: dashmap::DashMap::new(),
     }));
     // The newest checkpoint devices are served, before any request arrives.
     let newest: Option<(i64,)> = sqlx::query_as("SELECT size FROM tlog_checkpoints WHERE cosigners >= $1 ORDER BY size DESC LIMIT 1")

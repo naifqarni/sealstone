@@ -6,6 +6,24 @@
 //! there, and the page only ever receives display data (see `protocol`).
 
 pub mod app;
+
+/// Set only when the app is built into the browser extension
+/// (extension/build.sh): the one server that build talks to. The website
+/// build leaves it unset and talks to the origin that served it.
+pub const API_ORIGIN: Option<&str> = option_env!("SEALSTONE_API_ORIGIN");
+
+/// Whether this is the browser extension build.
+pub fn is_extension() -> bool {
+    API_ORIGIN.is_some()
+}
+
+/// The server's web address, where the API is.
+pub fn server_origin(own: impl FnOnce() -> Option<String>) -> String {
+    match API_ORIGIN {
+        Some(o) => o.to_string(),
+        None => own().unwrap_or_default(),
+    }
+}
 pub mod client;
 pub mod i18n;
 pub mod pages;

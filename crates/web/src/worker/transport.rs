@@ -1,4 +1,5 @@
-//! `Transport` over the worker's `fetch`: same origin, session cookie,
+//! `Transport` over the worker's `fetch`: same origin (or, in the browser
+//! extension, the one server it was built for), session cookie,
 //! CSRF header on writes, postcard error bodies.
 
 use js_sys::Uint8Array;
@@ -17,7 +18,8 @@ pub struct Fetch {
 impl Fetch {
     pub fn new() -> Self {
         let scope: web_sys::WorkerGlobalScope = js_sys::global().unchecked_into();
-        Self { base: format!("{}/api/v1", scope.location().origin()), signal: None }
+        let origin = crate::server_origin(|| Some(scope.location().origin()));
+        Self { base: format!("{origin}/api/v1"), signal: None }
     }
 
     pub fn with_signal(signal: web_sys::AbortSignal) -> Self {
@@ -58,7 +60,10 @@ impl Fetch {
         }
         let init = web_sys::RequestInit::new();
         init.set_method(method);
-        init.set_credentials(web_sys::RequestCredentials::SameOrigin);
+        // The extension's pages are on their own origin, so the session
+        // cookie only goes along when asked for; its host permission covers
+        // exactly the one server it was built for.
+        init.set_credentials(if crate::is_extension() { web_sys::RequestCredentials::Include } else { web_sys::RequestCredentials::SameOrigin });
         init.set_redirect(web_sys::RequestRedirect::Error);
         init.set_cache(web_sys::RequestCache::NoStore);
         if let Some(sig) = &self.signal {

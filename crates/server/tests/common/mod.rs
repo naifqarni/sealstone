@@ -15,6 +15,8 @@ use sealstone_server::config::{Config, SignupMode};
 use sealstone_server::state::AppState;
 
 pub const ORIGIN_LOG: &str = "test.sealstone.local/log";
+/// The extension origin the test server lets through (a made-up id).
+pub const EXTENSION_ORIGIN: &str = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
 
 pub fn admin_url() -> String {
     std::env::var("SEALSTONE_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://postgres@127.0.0.1:5432/postgres".into())
@@ -153,6 +155,7 @@ impl TestServer {
             signin_failures_per_ip: o.signin_failures_per_ip,
             trusted_proxies: o.trusted_proxies.clone(),
             web_dir: None,
+            extension_origins: vec![EXTENSION_ORIGIN.into()],
             geoip_db: Some(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/GeoIP2-City-Test.mmdb")),
             geoip_source: "MaxMind test data".into(),
             insecure_dev: true,

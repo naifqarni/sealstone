@@ -266,6 +266,13 @@ leaf type, and a service worker that pins the installed hash and shows "a new ve
 available, published at log index N" instead of updating silently; (4) state the remaining
 limit in the README and UI. The test thread will check (2) and (3) in the browser.
 
+Update, 2027-01-01: the browser extension ([EXTENSION.md](../EXTENSION.md)) closes this for
+an account whose devices all use it (and, for a shared folder, whose members all do). All of
+the app's code is inside the extension, so the server has no code to swap there; it is built
+reproducibly, release hashes are published in `docs/extension-releases.txt`, and store updates
+can be required to carry a signature from a key kept off the store account. Any device on the
+website stays open to this finding and holds the same keys, so the row stays open.
+
 ### SEAL-11 (Low, core): fast KSF feature
 
 `auth::TestSuite` (OPAQUE with no password hardening) is compiled whenever feature

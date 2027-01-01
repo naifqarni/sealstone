@@ -16,6 +16,7 @@ use tokio::sync::broadcast;
 use crate::config::limits;
 use crate::error::{ApiError, ApiResult};
 use crate::session::{Device, Session};
+
 use crate::state::AppState;
 
 pub const CHANNEL: &str = "sealstone_events";
@@ -123,21 +124,121 @@ impl Drop for StreamGuard {
     }
 }
 
+/// How long an event-stream ticket can be used after it was issued.
+pub const TICKET_SECS: u64 = 30;
+/// WebSocket subprotocol the server answers with; a ticket rides beside it.
+pub const WS_PROTOCOL: &str = "sealstone.v1";
+const TICKET_PREFIX: &str = "sealstone-ticket.";
+const TICKET_LEN: usize = 16 + 8 + 16 + 32;
+
+fn ticket_tag(state: &AppState, session: &[u8; 16], expires: &[u8; 8], nonce: &[u8; 16]) -> [u8; 32] {
+    state.keys.prf("sealstone/v1/event-ticket", &[session, expires, nonce])
+}
+
+/// POST /api/v1/events/ticket: a short-lived pass for this session's event
+/// stream, for the browser extension. Browsers send no SameSite cookie on a
+/// WebSocket that an extension page opens, so the extension asks for a ticket
+/// over an ordinary request (which carries the cookie and passes the CSRF
+/// checks) and hands it over in Sec-WebSocket-Protocol rather than the URL
+/// (the bundled Caddy config drops that header from its access log). The
+/// ticket is bound to the session, keyed with the server's secret, expires
+/// after 30 s and is accepted once per server process (used nonces are kept
+/// in memory; Sealstone runs as one process).
+pub async fn ticket(State(state): State<AppState>, Device(s): Device) -> impl axum::response::IntoResponse {
+    let sid = *s.id.as_bytes();
+    let expires = (time::OffsetDateTime::now_utc().unix_timestamp() as u64 + TICKET_SECS).to_be_bytes();
+    let nonce = sealstone_core::crypto::random::<16>();
+    let tag = ticket_tag(&state, &sid, &expires, &nonce);
+    let mut out = Vec::with_capacity(TICKET_LEN);
+    out.extend_from_slice(&sid);
+    out.extend_from_slice(&expires);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&tag);
+    ([(axum::http::header::CONTENT_TYPE, "application/octet-stream"), (axum::http::header::CACHE_CONTROL, "no-store")], out)
+}
+
+/// The ticket in a WebSocket handshake's offered subprotocols, if any.
+fn offered_ticket(headers: &axum::http::HeaderMap) -> Option<[u8; TICKET_LEN]> {
+    let mut found = None;
+    for v in headers.get_all(axum::http::header::SEC_WEBSOCKET_PROTOCOL) {
+        for p in v.to_str().ok()?.split(',') {
+            if let Some(h) = p.trim().strip_prefix(TICKET_PREFIX) {
+                let mut b = [0u8; TICKET_LEN];
+                // More than one ticket is a malformed handshake.
+                if found.is_some() || h.len() != TICKET_LEN * 2 || hex::decode_to_slice(h, &mut b).is_err() {
+                    return None;
+                }
+                found = Some(b);
+            }
+        }
+    }
+    found
+}
+
+/// Checks a ticket and returns the live session it names.
+async fn redeem(state: &AppState, t: &[u8; TICKET_LEN]) -> ApiResult<Session> {
+    let sid: [u8; 16] = t[..16].try_into().expect("16");
+    let expires: [u8; 8] = t[16..24].try_into().expect("8");
+    let nonce: [u8; 16] = t[24..40].try_into().expect("16");
+    if !sealstone_core::crypto::ct_eq(&ticket_tag(state, &sid, &expires, &nonce), &t[40..]) {
+        return Err(ApiError::Unauthorized);
+    }
+    let now = time::OffsetDateTime::now_utc().unix_timestamp() as u64;
+    let exp = u64::from_be_bytes(expires);
+    // A few seconds of clock difference between server processes is fine.
+    if now >= exp || exp > now + TICKET_SECS + 5 {
+        return Err(ApiError::Unauthorized);
+    }
+    {
+        // Once per process: forget used nonces after they expire.
+        state.used_tickets.retain(|_, e| *e > now);
+        if state.used_tickets.insert(nonce, exp).is_some() {
+            return Err(ApiError::Unauthorized);
+        }
+    }
+    let id = uuid::Uuid::from_bytes(sid);
+    let s = crate::session::resolve_id(state, id).await?.ok_or(ApiError::Unauthorized)?;
+    if s.device.is_none() {
+        return Err(ApiError::Denied("not_a_device"));
+    }
+    Ok(s)
+}
+
 /// GET /api/v1/events: a WebSocket of binary postcard `api::Event` frames.
 ///
 /// Browsers send Origin on every WebSocket handshake and SameSite doesn't
 /// cover them, so the Origin check here is what stops cross-site WebSocket
-/// hijacking.
+/// hijacking. The session comes from the cookie (the website) or from a
+/// ticket (the browser extension, see [`ticket`]).
 pub async fn stream(
     State(state): State<AppState>,
-    Device(s): Device,
     headers: axum::http::HeaderMap,
+    known: Option<axum::Extension<Session>>,
     ws: axum::extract::ws::WebSocketUpgrade,
 ) -> ApiResult<axum::response::Response> {
-    let origin_ok = headers.get(axum::http::header::ORIGIN).is_some_and(|o| o.as_bytes() == state.cfg.public_origin.as_bytes());
+    let origin_ok = headers.get(axum::http::header::ORIGIN).is_some_and(|o| state.cfg.origin_allowed(o.as_bytes()));
     if !origin_ok {
         return Err(ApiError::Forbidden);
     }
+    let ticket = offered_ticket(&headers);
+    // The rate-limit middleware has usually resolved the cookie already.
+    let cookie = match known {
+        Some(axum::Extension(s)) => Some(s),
+        None => crate::session::resolve(&state, &headers).await?,
+    };
+    let s = match cookie {
+        Some(s) if ticket.is_none() => {
+            if s.device.is_none() {
+                return Err(ApiError::Denied("not_a_device"));
+            }
+            s
+        }
+        _ => match ticket {
+            Some(t) => redeem(&state, &t).await?,
+            None => return Err(ApiError::Unauthorized),
+        },
+    };
+    let ws = if ticket.is_some() { ws.protocols([WS_PROTOCOL]) } else { ws };
     {
         let mut n = state.streams.entry(s.account_id).or_insert(0);
         if *n >= limits::MAX_EVENT_STREAMS_PER_ACCOUNT {
