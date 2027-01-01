@@ -306,6 +306,27 @@ async fn login_attempts_are_single_use_and_throttled() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_address_trying_many_accounts_is_slowed() {
+    let srv = TestServer::start_with(Opts { signin_failures_per_ip: 5, ..Default::default() }).await;
+    let (d, _s) = user(&srv, "sara").await;
+    // One common password on many accounts from one address. Signing in to
+    // one's own account between guesses gives nothing back, and right
+    // passwords cost nothing.
+    for i in 0..5 {
+        Session::login(&srv.device(), srv.cfg.clone(), "sara", PW, None).await.unwrap();
+        let r = Session::login(&srv.device(), srv.cfg.clone(), &format!("user{i}"), "summer holiday 2027 common", None).await;
+        assert!(matches!(r, Err(ClientError::WrongPassword)), "{:?}", r.err());
+    }
+    // Full: new browsers at that address wait, even with the right password.
+    let r = Session::login(&srv.device(), srv.cfg.clone(), "user9", "summer holiday 2027 common", None).await;
+    assert!(matches!(r, Err(ClientError::Server { status: 429, .. })), "{:?}", r.err());
+    let r = Session::login(&srv.device(), srv.cfg.clone(), "sara", PW, None).await;
+    assert!(matches!(r, Err(ClientError::Server { status: 429, .. })), "{:?}", r.err());
+    // A browser that signed in to the account before isn't locked out.
+    Session::login(&d, srv.cfg.clone(), "sara", PW, None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn recovery_does_not_reveal_accounts() {
     let srv = TestServer::start().await;
     let (_d, _s) = user(&srv, "sara").await;
