@@ -120,7 +120,7 @@ Each threat lists the defence the design must have. The review will mark each as
 | FE2 | Key-commitment attacks (one ciphertext decrypting under two keys) | Key-committing AEAD or an explicit key commitment per file. |
 | FE3 | Nonce reuse | Fresh random file key per version, or deterministic nonces only under a key used once. **[check]** that resuming an interrupted upload never reuses a (key, nonce) pair. |
 | FE4 | Deduplication across users leaks contents | No cross-space dedup. |
-| FE5 | Size leak | Padmé or bucket padding; measure what the server actually sees. |
+| FE5 | Size leak | Whole-file Padmé with a 4 KiB floor (content::padded_size): blob count and lengths follow from the padded size only; encrypted change records padded too. Tested in server tests/metadata.rs. |
 
 ### 5.6 Witnesses (AS10)
 

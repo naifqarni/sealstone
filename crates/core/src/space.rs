@@ -45,6 +45,25 @@ enum Body {
         #[serde(with = "fixed::vec")]
         ct: Vec<u8>,
     },
+    /// As `Sealed`, with the operation padded before it is encrypted
+    /// (0x80, then zeros, up to [`padded_body_len`]), so the entry's length
+    /// no longer shows how long a name is or how many chunks a file has.
+    /// What devices write now; `Sealed` entries are still read.
+    Padded {
+        settings: bool,
+        #[serde(with = "fixed::vec")]
+        ct: Vec<u8>,
+    },
+}
+
+/// Smallest padded operation: most single changes look the same.
+const MIN_PADDED_BODY: usize = 512;
+
+/// Padded length of an encoded operation of `len` bytes, end mark included.
+fn padded_body_len(len: usize) -> usize {
+    // Kept well under MAX_ENTRY_BYTES, which also has to hold the wraps.
+    let cap = MAX_ENTRY_BYTES / 2;
+    crate::content::padme(len + 1).max(MIN_PADDED_BODY).min(cap).max(len + 1)
 }
 
 impl Op {
@@ -418,8 +437,12 @@ fn build_as(
     } else if op.is_open() {
         fixed::encode(&Body::Open(plain))
     } else {
-        let ct = crypto::seal(&body_key(&key, &space), &plain, &body_aad(&header));
-        fixed::encode(&Body::Sealed { settings: matches!(op, Op::Rename { .. }), ct })
+        let mut padded = plain;
+        let target = padded_body_len(padded.len());
+        padded.push(0x80);
+        padded.resize(target, 0);
+        let ct = crypto::seal(&body_key(&key, &space), &padded, &body_aad(&header));
+        fixed::encode(&Body::Padded { settings: matches!(op, Op::Rename { .. }), ct })
     };
     let sig = account.signing.sign(ENTRY_SIG_LABEL, &fixed::encode(&header));
     Ok(SignedEntry { header, sig })
@@ -1043,6 +1066,7 @@ impl SpaceView {
         };
         // 3. What it does.
         let mut genesis_key = None;
+        let padded = matches!(body, Body::Padded { .. });
         let op = match body {
             Body::Open(plain) => {
                 let op: Op = fixed::decode(&plain).map_err(|_| bad("malformed operation"))?;
@@ -1051,7 +1075,7 @@ impl SpaceView {
                 }
                 Some(op)
             }
-            Body::Sealed { settings, ct } => {
+            Body::Sealed { settings, ct } | Body::Padded { settings, ct } => {
                 let key = if self.policy.is_none() {
                     let _ = self.try_take_keyring(account, e);
                     // The first entry: without its key there is nothing to read.
@@ -1080,7 +1104,10 @@ impl SpaceView {
                     }
                     Some(k) => {
                         let skey = SecretKey::from_bytes(k.0);
-                        let plain = crypto::open(&body_key(&skey, &h.space), &ct, &body_aad(h)).map_err(|_| bad("cannot decrypt"))?;
+                        let mut plain = crypto::open(&body_key(&skey, &h.space), &ct, &body_aad(h)).map_err(|_| bad("cannot decrypt"))?;
+                        if padded {
+                            plain = crate::content::unpad(plain).map_err(|_| bad("malformed padding"))?;
+                        }
                         let op: Op = fixed::decode(&plain).map_err(|_| bad("malformed operation"))?;
                         if op.is_open() || matches!(op, Op::Rename { .. }) != settings {
                             return Err(bad("the entry's kind does not match its contents"));
@@ -1646,8 +1673,19 @@ pub fn check_version(v: &FileVersion) -> Result<(), Error> {
     if total != v.size {
         return Err(Error::Invalid("chunk sizes do not add up to the file size"));
     }
-    if v.chunks.iter().any(|c| c.size as usize > crate::content::CHUNK_SIZE || c.size == 0) {
+    // Data first, in full chunks but the last one holding data; then only
+    // padding (size 0), no more of it than the padded size calls for.
+    // Files from before whole-file padding have no padding chunks.
+    let full = crate::content::CHUNK_SIZE as u32;
+    let data = v.chunks.iter().take_while(|c| c.size > 0).count();
+    if v.chunks[data..].iter().any(|c| c.size != 0)
+        || v.chunks[..data].iter().any(|c| c.size > full)
+        || v.chunks[..data.saturating_sub(1)].iter().any(|c| c.size != full)
+    {
         return Err(Error::Invalid("bad chunk size"));
+    }
+    if v.chunks.len() > crate::content::padded_chunk_count(v.size)? as usize {
+        return Err(Error::Invalid("too many chunks for the file size"));
     }
     if v.mime.len() > 255 || !v.mime.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(Error::Invalid("bad media type"));

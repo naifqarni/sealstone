@@ -753,3 +753,62 @@ fn a_failed_batch_leaves_the_tree_exactly_as_it_was() {
     assert_eq!(v.problems.len(), 1);
     assert_eq!(v.nodes, before);
 }
+
+fn put_named(name: &str, size: usize) -> ContentOp {
+    let mut enc = crate::content::Encryptor::new(size as u64).unwrap();
+    let data = vec![1u8; size];
+    for part in data.chunks(crate::content::CHUNK_SIZE) {
+        enc.next_chunk(part).unwrap();
+    }
+    while let Some(b) = enc.next_padding() {
+        b.unwrap();
+    }
+    ContentOp::PutFile { id: crypto::random(), parent: None, name: name.into(), version: enc.finish("text/plain", 5).unwrap() }
+}
+
+/// The server can't tell names of different lengths, or small files of
+/// different sizes, apart by an entry's length; members still read them.
+#[test]
+fn entry_length_hides_name_length_and_size() {
+    let owner = acct("owner");
+    let mut log = new_space(&owner);
+    let mut lens = Vec::new();
+    for (name, size) in [("a", 0usize), ("a much longer file name.txt", 3000), ("report-final-v2.pdf", 1)] {
+        let v = log.view(&owner);
+        let ring = v.keyring().unwrap();
+        let e = v.writer(&owner, &ring).op(&Op::Content(put_named(name, size))).unwrap();
+        lens.push(e.encode().len());
+        log.push(e);
+    }
+    assert!(lens.windows(2).all(|w| w[0] == w[1]), "{lens:?}");
+    let v = log.view(&owner);
+    assert!(v.problems.is_empty(), "{:?}", v.problems);
+    let mut names: Vec<_> = v.nodes.values().map(|n| n.name.clone()).collect();
+    names.sort();
+    assert_eq!(names, ["a", "a much longer file name.txt", "report-final-v2.pdf"]);
+}
+
+/// Entries written before padding (Body::Sealed) still read, next to new ones.
+#[test]
+fn unpadded_entries_from_before_still_read() {
+    let owner = acct("owner");
+    let mut log = new_space(&owner);
+    let v = log.view(&owner);
+    let ring = v.keyring().unwrap();
+    let (space, seq, prev, author) = (v.id, v.next_seq, v.head, owner.sign_pk());
+    let epoch = v.epoch;
+    let key = ring.key(epoch).unwrap();
+    let op = Op::Content(put_named("old.txt", 10));
+    let mut header =
+        EntryHeader { version: ENTRY_VERSION, space, seq, prev, author, epoch, key_commit: key_commit(&space, epoch, &key), wraps: vec![], body: Vec::new() };
+    let ct = crypto::seal(&body_key(&key, &space), &fixed::encode(&op), &body_aad(&header));
+    header.body = fixed::encode(&Body::Sealed { settings: false, ct });
+    let sig = owner.signing.sign(ENTRY_SIG_LABEL, &fixed::encode(&header));
+    log.push(SignedEntry { header, sig });
+    let v = log.view(&owner);
+    let ring = v.keyring().unwrap();
+    log.push(v.writer(&owner, &ring).op(&Op::Content(put_named("new.txt", 10))).unwrap());
+    let v = log.view(&owner);
+    assert!(v.problems.is_empty(), "{:?}", v.problems);
+    assert_eq!(v.nodes.len(), 2);
+}
