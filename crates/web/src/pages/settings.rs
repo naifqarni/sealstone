@@ -1,7 +1,7 @@
 use super::auth::{RecoveryCodePanel, password_problem};
 use super::shell::Shell;
 use crate::app::{Theme, use_app};
-use crate::i18n::{K, Lang, err_text, tr, use_i18n, when};
+use crate::i18n::{K, Lang, err_text, on_day, tr, use_i18n, when};
 use crate::ui::icons::{I, Icon};
 use crate::ui::{ConfirmDialog, CopyButton, Field, Modal, SafetyDigits, Spinner, Toasts};
 use leptos::prelude::*;
@@ -191,7 +191,7 @@ fn Devices() -> impl IntoView {
                                         <div>
                                             <p class="strong">{d.name.clone()}{d.this_one.then(|| view! { <span class="tag">{tr(K::ThisBrowser)}</span> })}{d.new_here.then(|| view! { <span class="tag warn">{tr(K::NewTag)}</span> })}</p>
                                             {d.new_here.then(|| view! { <p class="small warn-text">{tr(K::NewDeviceNote)}</p> })}
-                                            <p class="muted small">{move || format!("{} · {}", i.f(K::Added, &[&when(i.lang.get(), d.added)]), i.f(K::LastActive, &[&when(i.lang.get(), d.last_seen)]))}</p>
+                                            <p class="muted small">{move || format!("{} · {}", i.f(K::Added, &[&on_day(i.lang.get(), d.added)]), i.f(K::LastActive, &[&on_day(i.lang.get(), d.last_seen)]))}</p>
                                         </div>
                                         {(!d.this_one).then(|| view! {
                                             <button class="secondary small" aria-label=move || i.f(K::RemoveDeviceAria, &[&name])

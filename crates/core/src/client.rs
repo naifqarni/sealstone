@@ -2397,7 +2397,8 @@ impl Session {
     // ----- files ----------------------------------------------------------
 
     /// Starts an upload of `size` bytes; feed chunks of [`CHUNK_SIZE`] to
-    /// [`Session::upload_chunk`], then call [`Session::finish_upload`].
+    /// [`Session::upload_chunk`], then call [`Session::finish_upload`]
+    /// (which sends any padding-only chunks still due).
     pub fn begin_upload(&self, size: u64) -> Result<Encryptor> {
         Ok(Encryptor::new(size)?)
     }
@@ -2421,6 +2422,12 @@ impl Session {
         modified: u64,
     ) -> Result<NodeId> {
         space::check_name(name)?;
+        let mut enc = enc;
+        // Padding-only chunks not sent yet (see content::padded_size).
+        while let Some(b) = enc.next_padding() {
+            let (blob, ct) = b?;
+            t.put(&format!("/spaces/{}/blobs/{}", hex(id), hex(&blob)), ct).await?;
+        }
         let version = enc.finish(mime, modified)?;
         let node = existing.unwrap_or_else(crypto::random);
         self.content(t, id, ContentOp::PutFile { id: node, parent: parent.map(Parent), name: name.into(), version }).await?;

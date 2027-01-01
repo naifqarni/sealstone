@@ -583,6 +583,32 @@ pub fn when(lang: Lang, secs: u64) -> String {
     dtf.format().call1(&dtf, &d).ok().and_then(|v| v.as_string()).unwrap_or_default()
 }
 
+/// A day the server keeps only to the UTC day (device added, last active):
+/// "today", "yesterday", "3 days ago", then the date. Never an hour.
+pub fn on_day(lang: Lang, secs: u64) -> String {
+    if secs == 0 {
+        return "—".into();
+    }
+    let today = (js_sys::Date::now() / 1000.0 / 86400.0).floor();
+    let day = (secs as f64 / 86400.0).floor();
+    let locales = js_sys::Array::of1(&lang.code().into());
+    let opts = js_sys::Object::new();
+    if lang == Lang::Ar {
+        // Same digits as the rest of the Arabic screens.
+        let _ = js_sys::Reflect::set(&opts, &"numberingSystem".into(), &"arab".into());
+    }
+    if (today - day).abs() < 7.0 {
+        let _ = js_sys::Reflect::set(&opts, &"numeric".into(), &"auto".into());
+        let rtf = js_sys::Intl::RelativeTimeFormat::new(&locales, &opts);
+        return rtf.format(day - today, "day").into();
+    }
+    let _ = js_sys::Reflect::set(&opts, &"dateStyle".into(), &"medium".into());
+    let _ = js_sys::Reflect::set(&opts, &"timeZone".into(), &"UTC".into());
+    let dtf = js_sys::Intl::DateTimeFormat::new(&locales, &opts);
+    let d = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(day * 86400.0 * 1000.0));
+    dtf.format().call1(&dtf, &d).ok().and_then(|v| v.as_string()).unwrap_or_default()
+}
+
 /// The error as a person should read it.
 pub fn err_text(i: I18n, e: &crate::client::ClientError) -> String {
     if let crate::client::ClientError::Refused { code, message } = e {

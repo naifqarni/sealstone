@@ -68,7 +68,7 @@ pub async fn put_device(tx: &mut sqlx::PgConnection, account_id: i64, d: &api::D
     sqlx::query(
         "INSERT INTO devices (account_id, device_id, name, bundle_sealed, login_pk) VALUES ($1,$2,$3,$4,$5)
          ON CONFLICT (account_id, device_id) DO UPDATE SET name = EXCLUDED.name, bundle_sealed = EXCLUDED.bundle_sealed,
-           login_pk = EXCLUDED.login_pk, last_seen_at = now()",
+           login_pk = EXCLUDED.login_pk, last_seen_at = sealstone_today()",
     )
     .bind(account_id)
     .bind(&d.device_id[..])
@@ -222,7 +222,7 @@ pub async fn signup_finish(State(state): State<AppState>, ip: ClientIp, headers:
 
     if state.cfg.signup == SignupMode::Invite {
         let code = req.invite.as_deref().unwrap_or_default().trim();
-        sqlx::query("UPDATE invites SET used_by = $2, used_at = now() WHERE code_hash = $1")
+        sqlx::query("UPDATE invites SET used_by = $2, used_at = sealstone_today() WHERE code_hash = $1")
             .bind(&hash_invite(code)[..])
             .bind(account_id)
             .execute(&mut *tx)

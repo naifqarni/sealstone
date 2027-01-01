@@ -1917,6 +1917,16 @@ async fn upload(id: u32, ticket: u32, space: &str, parent: Option<String>, name:
                 if puts.len() < IN_FLIGHT && at < size {
                     continue;
                 }
+            } else if let Some(b) = enc.next_padding() {
+                // Padding-only chunks, so the server sees only the padded
+                // size (core content::padded_size).
+                let (blob, ct) = b.map_err(|e| map_err(e.into()))?;
+                let path = blob_path(&sid, &blob);
+                let t = &t;
+                puts.push_back(async move { t.put(&path, ct).await.map(|_| 0) });
+                if puts.len() < IN_FLIGHT {
+                    continue;
+                }
             }
             match puts.next().await {
                 Some(r) => {

@@ -204,7 +204,7 @@ pub async fn list(State(state): State<AppState>, s: Session) -> ApiResult<Pc<api
     // Device names are for the account's own devices only (SEAL-31).
     need_device(&s)?;
     let rows: Vec<(Vec<u8>, String, OffsetDateTime, OffsetDateTime)> =
-        sqlx::query_as("SELECT device_id, name, created_at, last_seen_at FROM devices WHERE account_id = $1 ORDER BY created_at")
+        sqlx::query_as("SELECT device_id, name, created_at, last_seen_at FROM devices WHERE account_id = $1 ORDER BY created_at, device_id")
             .bind(s.account_id)
             .fetch_all(&state.db)
             .await?;
@@ -274,7 +274,7 @@ pub async fn claim(State(state): State<AppState>, s: Session, ip: ClientIp, Pc(r
     // Still in the current logged identity (not removed since the start).
     let current = crate::identities::current_for_update(&mut tx, s.account_id).await?;
     let listed = current.device(&req.device_id).is_some();
-    let set = sqlx::query("UPDATE devices SET login_pk = $3, last_seen_at = now() WHERE account_id = $1 AND device_id = $2 AND login_pk IS NULL")
+    let set = sqlx::query("UPDATE devices SET login_pk = $3, last_seen_at = sealstone_today() WHERE account_id = $1 AND device_id = $2 AND login_pk IS NULL")
         .bind(s.account_id)
         .bind(&req.device_id[..])
         .bind(&req.login_pk[..])

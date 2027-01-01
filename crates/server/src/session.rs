@@ -148,7 +148,11 @@ pub async fn resolve(state: &AppState, headers: &HeaderMap) -> Result<Option<Ses
     if since >= TOUCH_EVERY_SECS {
         sqlx::query("UPDATE sessions SET last_seen_at = now() WHERE id = $1").bind(id).execute(&state.db).await?;
         if let Some(d) = &device {
-            sqlx::query("UPDATE devices SET last_seen_at = now() WHERE account_id = $1 AND device_id = $2").bind(account_id).bind(d).execute(&state.db).await?;
+            sqlx::query("UPDATE devices SET last_seen_at = sealstone_today() WHERE account_id = $1 AND device_id = $2 AND last_seen_at < sealstone_today()")
+                .bind(account_id)
+                .bind(d)
+                .execute(&state.db)
+                .await?;
         }
     }
     let device: Option<[u8; 16]> = device.map(|d: Vec<u8>| d.try_into()).transpose().map_err(|_| ApiError::Internal(anyhow::anyhow!("bad device id")))?;

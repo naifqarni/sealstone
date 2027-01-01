@@ -112,7 +112,7 @@ impl WitnessState for PgWitnessState<'_> {
     async fn set_witness_size(&mut self, id: &str, size: u64) -> Result<(), sealstone_tlog::Error> {
         sqlx::query(
             "INSERT INTO tlog_witness_state (witness, size) VALUES ($1,$2)
-             ON CONFLICT (witness) DO UPDATE SET size = EXCLUDED.size, updated_at = now()",
+             ON CONFLICT (witness) DO UPDATE SET size = EXCLUDED.size",
         )
         .bind(id)
         .bind(size as i64)
@@ -156,7 +156,7 @@ async fn store(state: &AppState, size: u64, root: &Hash, note: &str) -> anyhow::
     let mut tx = state.db.begin().await?;
     sqlx::query(
         "INSERT INTO tlog_checkpoints (size, root, note, cosigners) VALUES ($1,$2,$3,$4)
-         ON CONFLICT (size) DO UPDATE SET note = EXCLUDED.note, created_at = now()",
+         ON CONFLICT (size) DO UPDATE SET note = EXCLUDED.note",
     )
     .bind(size as i64)
     .bind(&root[..])
@@ -164,7 +164,7 @@ async fn store(state: &AppState, size: u64, root: &Hash, note: &str) -> anyhow::
     .bind(state.cfg.witness_quorum as i32)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("DELETE FROM tlog_checkpoints WHERE size NOT IN (SELECT size FROM tlog_checkpoints ORDER BY size DESC LIMIT 100)").execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM tlog_checkpoints WHERE size NOT IN (SELECT size FROM tlog_checkpoints ORDER BY size DESC LIMIT 2)").execute(&mut *tx).await?;
     events::notify(&mut tx, &Event::Checkpoint { size }).await?;
     tx.commit().await?;
     mark_served(state, size).await;
