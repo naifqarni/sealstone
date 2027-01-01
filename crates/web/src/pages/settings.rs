@@ -503,20 +503,12 @@ fn SigninHistory() -> impl IntoView {
             exact_time(lang, r.at)
         };
         let many = r.kind == SigninKind::ManyFailed;
-        let from: Vec<_> = r
+        // Address left to right, place in its own direction: Arabic place
+        // names next to an address must not reorder each other.
+        let from: Vec<(String, String, Option<String>)> = r
             .from
             .iter()
-            .map(|f| {
-                let place = place_text(lang, f);
-                let mut t = f.ip.clone();
-                if !place.is_empty() {
-                    t = format!("{t} · {place}");
-                }
-                if many {
-                    t = format!("{t} ({})", crate::i18n::digits(lang, &f.count.to_string()));
-                }
-                t
-            })
+            .map(|f| (f.ip.clone(), place_text(lang, f), many.then(|| crate::i18n::digits(lang, &f.count.to_string()))))
             .collect();
         let session = r.session.clone().and_then(|id| live.with(|v| v.iter().find(|(s, _)| *s == id).cloned()));
         let label = browser.clone().unwrap_or_default();
@@ -529,7 +521,9 @@ fn SigninHistory() -> impl IntoView {
                         view! { <p class="muted small">{tr(K::HistUnreadableBody)}</p> }.into_any()
                     } else {
                         view! {
-                            <p class="small hist-from" dir="ltr">{from.into_iter().map(|t| view! { <span>{t}</span> }).collect_view()}</p>
+                            <p class="small hist-from">{from.into_iter().map(|(ip, place, n)| view! {
+                                <span><bdi dir="ltr" class="ip">{ip}</bdi>{(!place.is_empty()).then(|| view! { " · " <bdi>{place}</bdi> })}{n.map(|n| format!(" ({n})"))}</span>
+                            }).collect_view()}</p>
                             <p class="muted small">{browser.map(|b| format!("{b} · ")).unwrap_or_default()}<time>{when_text}</time></p>
                         }.into_any()
                     }}

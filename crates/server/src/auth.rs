@@ -370,10 +370,21 @@ async fn opaque_login_finish(state: &AppState, ip: &ClientIp, req: &api::LoginFi
     let params = ServerLoginParameters { context: Some(cauth::CONTEXT), identifiers: cauth::identifiers(&username, server_id(state)) };
     let ok = server_login.finish(fin, params).is_ok();
     let Some(account_id) = account_id.filter(|_| ok) else {
-        if let Some(a) = account_id {
-            let (audit_kind, kind) = if purpose == "reauth" { ("reauth_failed", Kind::ReauthFailed) } else { ("login_failed", Kind::SignInFailed) };
-            history::failure(state, a, audit_kind, kind, &history::Seen { ip: ip.0, user_agent: &ua, session: sess, device: None }).await;
-        }
+        // Put back as a failed attempt for the sweep to record: one INSERT
+        // whether or not the name exists, so the answer's timing says nothing.
+        sqlx::query(
+            "INSERT INTO login_attempts (id, username, account_id, state, purpose, session_id, expires_at, ip, user_agent, failed)
+             VALUES ($1, $2, $3, ''::bytea, $4, $5, now(), $6, $7, TRUE)",
+        )
+        .bind(&crypto::random::<16>()[..])
+        .bind(&username)
+        .bind(account_id)
+        .bind(purpose)
+        .bind(sess)
+        .bind(ip.0.to_string())
+        .bind(&ua)
+        .execute(&state.db)
+        .await?;
         return Err(ApiError::Unauthorized);
     };
     state.limits.failures.succeeded(&username, ip.0);

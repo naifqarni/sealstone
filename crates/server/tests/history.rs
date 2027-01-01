@@ -87,6 +87,31 @@ async fn wrong_passwords_show_as_unfinished_sign_ins() {
     assert!(e.from[0].place.is_none());
     assert_eq!(e.user_agent, "curl/8.0");
     assert_eq!(e.session, None);
+    // Stamped with when the try started, not when the sweep saw it.
+    let started = now() - 1 - sealstone_server::config::limits::LOGIN_ATTEMPT_TTL_SECS as u64;
+    assert!(e.at.abs_diff(started) < 15, "at {} vs {started}", e.at);
+
+    // A finish the server refused is kept as a failed attempt (the same one
+    // INSERT for a made-up name) and recorded by the sweep.
+    let (account,): (i64,) = sqlx::query_as("SELECT id FROM accounts WHERE username = 'sara'").fetch_one(&srv.state.db).await.unwrap();
+    for (acct, name) in [(Some(account), "sara"), (None, "nobody-here")] {
+        sqlx::query(
+            "INSERT INTO login_attempts (id, username, account_id, state, purpose, expires_at, ip, user_agent, failed)
+             VALUES (uuid_send(gen_random_uuid()), $1, $2, ''::bytea, 'login', now(), '192.0.2.1', 'x', TRUE)",
+        )
+        .bind(name)
+        .bind(acct)
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+    }
+    h::sweep(&srv.state).await.unwrap();
+    let page = s.signin_history(&d, None).await.unwrap();
+    let e = page.records[0].1.clone().unwrap();
+    assert_eq!(e.kind, Kind::SignInFailed);
+    assert!(e.at.abs_diff(now()) < 15);
+    let (left,): (i64,) = sqlx::query_as("SELECT count(*) FROM login_attempts").fetch_one(&srv.state.db).await.unwrap();
+    assert_eq!(left, 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

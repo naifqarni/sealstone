@@ -128,8 +128,12 @@ pub struct Event {
     pub device: Option<[u8; 16]>,
 }
 
+/// Drops control characters and the invisible ones that reorder or hide
+/// text (bidi overrides and isolates, zero-width marks), which a hostile
+/// browser string or place database could use to make a line read wrong.
 fn clean(s: &str, max: usize) -> String {
-    s.chars().filter(|c| !c.is_control()).take(max).collect()
+    let hidden = |c: char| matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}');
+    s.chars().filter(|c| !c.is_control() && !hidden(*c)).take(max).collect()
 }
 
 impl Event {
@@ -237,6 +241,9 @@ mod tests {
         assert_eq!(e.user_agent.len(), MAX_USER_AGENT);
         assert_eq!(e.from.len(), MAX_ORIGINS);
         assert!(e.from.iter().all(|o| !o.ip.contains('\n') && o.place.is_none()));
+        let mut e = sample();
+        e.user_agent = "a\u{202E}b\u{2066}c\u{200B}d".into();
+        assert_eq!(e.tidy().user_agent, "abcd");
     }
 
     #[test]

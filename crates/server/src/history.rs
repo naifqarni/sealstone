@@ -14,6 +14,9 @@
 //! and are sealed as one summary an hour later, with the busiest
 //! addresses. Each account keeps at most [`MAX_RECORDS`] records.
 //!
+//! Failed tries are recorded by the sweep, never in the request, so a
+//! sign-in to an existing name costs the same as one to a made-up name.
+//!
 //! Places come from a local IP database (MaxMind DB format: DB-IP Lite,
 //! GeoLite2, IPinfo Lite...), read from disk; no address is sent anywhere.
 
@@ -38,7 +41,12 @@ pub const KEEP_DAYS: u32 = 90;
 pub const READABLE_HOURS: i64 = 24;
 pub const READABLE_FAILED_DAYS: i64 = 7;
 pub const LISTED_FAILURES_PER_DAY: i64 = 20;
-pub const MAX_RECORDS: i64 = 3000;
+/// Strangers can add about 44 records a day (20 listed failures, 24 hourly
+/// summaries), about 4000 in [`KEEP_DAYS`]; this leaves as many again for
+/// real events, so a flood can't push a real sign-in out before 90 days.
+pub const MAX_RECORDS: i64 = 8000;
+/// Expired sign-in attempts handled per sweep transaction.
+const SWEEP_BATCH: i64 = 200;
 /// Waiting failed tries are sealed as one summary once the oldest is this old.
 pub const SUMMARY_AFTER_SECS: i64 = 3600;
 
@@ -169,11 +177,20 @@ pub fn event(state: &AppState, kind: Kind, seen: &Seen<'_>) -> Event {
     e.device = seen.device;
     e
 }
-
 /// Seals `event` to the account's current key and stores it. Best effort,
-/// like the audit log: a failure is logged and the request goes on.
+/// like the audit log: a failure is logged and the request goes on. Runs in
+/// a savepoint, so a failed write can't leave the caller's transaction
+/// aborted (its COMMIT would then silently roll back).
 pub async fn store(conn: &mut sqlx::PgConnection, account_id: i64, event: Event) {
-    if let Err(e) = try_store(conn, account_id, event).await {
+    use sqlx::Connection;
+    let r = async {
+        let mut sp = conn.begin().await?;
+        try_store(&mut sp, account_id, event).await?;
+        sp.commit().await?;
+        anyhow::Ok(())
+    }
+    .await;
+    if let Err(e) = r {
         tracing::warn!(error = %e, "sign-in history write failed");
     }
 }
@@ -203,20 +220,46 @@ async fn try_store(conn: &mut sqlx::PgConnection, account_id: i64, event: Event)
 /// Records one event for the account, with the same readable note in the
 /// audit log (kept only for the short time above).
 pub async fn note(conn: &mut sqlx::PgConnection, state: &AppState, account_id: i64, audit_kind: &str, kind: Kind, seen: &Seen<'_>, detail: &str) {
-    crate::auth::audit(&mut *conn, Some(account_id), audit_kind, &crate::limits::ClientIp(seen.ip), detail).await;
+    use sqlx::Connection;
+    // The audit write in its own savepoint too (see `store`).
+    match conn.begin().await {
+        Ok(mut sp) => {
+            crate::auth::audit(&mut *sp, Some(account_id), audit_kind, &crate::limits::ClientIp(seen.ip), detail).await;
+            if let Err(e) = sp.commit().await {
+                tracing::warn!(error = %e, "audit write failed");
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "audit write failed"),
+    }
     store(conn, account_id, event(state, kind, seen)).await;
 }
 
-/// A failed try: listed one by one while the account had fewer than
-/// [`LISTED_FAILURES_PER_DAY`] in the last day, else held for the summary.
+/// A failed try, recorded now (tests and callers outside the sweep).
 pub async fn failure(state: &AppState, account_id: i64, audit_kind: &str, kind: Kind, seen: &Seen<'_>) {
-    if let Err(e) = try_failure(state, account_id, audit_kind, kind, seen).await {
+    let r = async {
+        let mut tx = state.db.begin().await?;
+        try_failure(&mut tx, state, account_id, audit_kind, kind, seen, OffsetDateTime::now_utc()).await?;
+        tx.commit().await?;
+        anyhow::Ok(())
+    }
+    .await;
+    if let Err(e) = r {
         tracing::warn!(error = %e, "sign-in history failure write failed");
     }
 }
 
-async fn try_failure(state: &AppState, account_id: i64, audit_kind: &str, kind: Kind, seen: &Seen<'_>) -> anyhow::Result<()> {
-    let mut tx = state.db.begin().await?;
+/// A failed try at `at`: listed one by one while the account had fewer
+/// than [`LISTED_FAILURES_PER_DAY`] in the last day, else held for the
+/// summary. Call inside a transaction.
+async fn try_failure(
+    tx: &mut sqlx::PgConnection,
+    state: &AppState,
+    account_id: i64,
+    audit_kind: &str,
+    kind: Kind,
+    seen: &Seen<'_>,
+    at: OffsetDateTime,
+) -> anyhow::Result<()> {
     // One writer per account at a time, so two failures can't both pass the count.
     sqlx::query("SELECT pg_advisory_xact_lock(7311, $1::int)").bind((account_id & 0x7fff_ffff) as i32).execute(&mut *tx).await?;
     let (listed,): (i64,) =
@@ -226,17 +269,20 @@ async fn try_failure(state: &AppState, account_id: i64, audit_kind: &str, kind: 
             .fetch_one(&mut *tx)
             .await?;
     let pending = listed >= LISTED_FAILURES_PER_DAY;
-    sqlx::query("INSERT INTO audit_events (account_id, kind, ip, pending) VALUES ($1, $2, $3, $4)")
+    sqlx::query("INSERT INTO audit_events (account_id, kind, ip, pending, at) VALUES ($1, $2, $3, $4, $5)")
         .bind(account_id)
         .bind(audit_kind)
         .bind(seen.ip.to_string())
         .bind(pending)
+        .bind(at)
         .execute(&mut *tx)
         .await?;
     if !pending {
-        try_store(&mut tx, account_id, event(state, kind, seen)).await?;
+        let mut ev = event(state, kind, seen);
+        ev.at = at.unix_timestamp().max(0) as u64;
+        ev.until = ev.at;
+        try_store(&mut *tx, account_id, ev).await?;
     }
-    tx.commit().await?;
     Ok(())
 }
 
@@ -244,22 +290,17 @@ async fn try_failure(state: &AppState, account_id: i64, audit_kind: &str, kind: 
 // Sweeping
 // ---------------------------------------------------------------------------
 
-/// Run with the session sweep: records sign-ins that never finished,
-/// seals waiting failures into summaries, and prunes.
+/// Run with the session sweep: prunes, records sign-ins that failed or
+/// never finished, and seals waiting failures into summaries. Pruning runs
+/// first and on its own, so no other error can keep readable addresses.
 pub async fn sweep(state: &AppState) -> anyhow::Result<()> {
-    // Sign-ins started and never finished (attempts are single use, so a
-    // finished one is already gone). Unknown usernames have no account.
-    type Stale = (Option<i64>, String, String, String, OffsetDateTime);
-    let stale: Vec<Stale> = sqlx::query_as("DELETE FROM login_attempts WHERE expires_at <= now() RETURNING account_id, ip, user_agent, purpose, expires_at")
-        .fetch_all(&state.db)
-        .await?;
-    for (account, ip, ua, purpose, _) in stale {
-        let (Some(account), Ok(ip)) = (account, ip.parse::<IpAddr>()) else { continue };
-        let (audit_kind, kind) =
-            if purpose == "reauth" { ("reauth_not_finished", Kind::ReauthFailed) } else { ("login_not_finished", Kind::SignInNotFinished) };
-        failure(state, account, audit_kind, kind, &Seen::ip(ip).ua(&ua)).await;
-    }
-    summarize(state).await?;
+    let pruned = prune(state).await;
+    let recorded = record_attempts(state).await;
+    let summed = summarize(state).await;
+    pruned.and(recorded).and(summed)
+}
+
+async fn prune(state: &AppState) -> anyhow::Result<()> {
     // Readable copies: a day for ordinary events, a week for failed tries.
     sqlx::query(
         "DELETE FROM audit_events WHERE NOT pending AND (at < now() - make_interval(days => $2::int) OR (at < now() - make_interval(hours => $1::int) AND NOT kind = ANY($3)))",
@@ -275,8 +316,47 @@ pub async fn sweep(state: &AppState) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Expired sign-in attempts: ones that never finished (with OPAQUE, usually
+/// a wrong password) and ones whose finish failed (kept with `failed`, so
+/// the request did the same work for known and unknown names). Each batch
+/// is recorded and deleted in one transaction, so a crash loses nothing.
+/// Unknown usernames have no account and are just dropped.
+async fn record_attempts(state: &AppState) -> anyhow::Result<()> {
+    type Stale = (Vec<u8>, Option<i64>, String, String, String, bool, OffsetDateTime);
+    loop {
+        let mut tx = state.db.begin().await?;
+        let rows: Vec<Stale> = sqlx::query_as(
+            "SELECT id, account_id, ip, user_agent, purpose, failed, expires_at FROM login_attempts WHERE expires_at <= now()
+             ORDER BY expires_at LIMIT $1 FOR UPDATE SKIP LOCKED",
+        )
+        .bind(SWEEP_BATCH)
+        .fetch_all(&mut *tx)
+        .await?;
+        let n = rows.len() as i64;
+        for (id, account, ip, ua, purpose, failed, expires) in rows {
+            sqlx::query("DELETE FROM login_attempts WHERE id = $1").bind(&id).execute(&mut *tx).await?;
+            let (Some(account), Ok(ip)) = (account, ip.parse::<IpAddr>()) else { continue };
+            let (audit_kind, kind) = match (failed, purpose == "reauth") {
+                (true, true) => ("reauth_failed", Kind::ReauthFailed),
+                (true, false) => ("login_failed", Kind::SignInFailed),
+                (false, true) => ("reauth_not_finished", Kind::ReauthFailed),
+                (false, false) => ("login_not_finished", Kind::SignInNotFinished),
+            };
+            // A failed finish is kept with expires_at = when it happened;
+            // an unfinished one started a TTL before it expired.
+            let at = if failed { expires } else { expires - time::Duration::seconds(crate::config::limits::LOGIN_ATTEMPT_TTL_SECS) };
+            try_failure(&mut tx, state, account, audit_kind, kind, &Seen::ip(ip).ua(&ua), at).await?;
+        }
+        tx.commit().await?;
+        if n < SWEEP_BATCH {
+            return Ok(());
+        }
+    }
+}
+
 /// Seals each account's waiting failed tries into one `ManyFailed` record
-/// once the oldest has waited [`SUMMARY_AFTER_SECS`].
+/// once the oldest has waited [`SUMMARY_AFTER_SECS`]. One account's error
+/// is logged and the others go on.
 async fn summarize(state: &AppState) -> anyhow::Result<()> {
     let due: Vec<(i64,)> = sqlx::query_as(
         "SELECT account_id FROM audit_events WHERE pending AND account_id IS NOT NULL GROUP BY account_id HAVING min(at) <= now() - make_interval(secs => $1::double precision) LIMIT 500",
@@ -285,42 +365,45 @@ async fn summarize(state: &AppState) -> anyhow::Result<()> {
     .fetch_all(&state.db)
     .await?;
     for (account,) in due {
-        let mut tx = state.db.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock(7311, $1::int)").bind((account & 0x7fff_ffff) as i32).execute(&mut *tx).await?;
-        let groups: Vec<(String, OffsetDateTime)> =
-            sqlx::query_as("UPDATE audit_events SET pending = FALSE WHERE account_id = $1 AND pending RETURNING ip, at")
-                .bind(account)
-                .fetch_all(&mut *tx)
-                .await?;
-        if groups.is_empty() {
-            continue;
+        if let Err(e) = summarize_one(state, account).await {
+            tracing::warn!(error = %e, account, "sign-in history summary failed");
         }
-        let mut by_ip: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
-        let (mut first, mut last) = (groups[0].1, groups[0].1);
-        for (ip, at) in &groups {
-            *by_ip.entry(ip.clone()).or_default() += 1;
-            first = first.min(*at);
-            last = last.max(*at);
-        }
-        let mut top: Vec<(String, u32)> = by_ip.into_iter().collect();
-        top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let mut e = Event::new(Kind::ManyFailed, first.unix_timestamp().max(0) as u64);
-        e.until = last.unix_timestamp().max(0) as u64;
-        e.count = groups.len() as u32;
-        e.from = top
-            .into_iter()
-            .take(history::MAX_ORIGINS)
-            .map(|(ip, count)| {
-                let place = ip.parse::<IpAddr>().ok().and_then(|a| state.geoip.place(a));
-                Origin { ip, place, count }
-            })
-            .collect();
-        try_store(&mut tx, account, e).await?;
-        tx.commit().await?;
     }
     Ok(())
 }
 
+async fn summarize_one(state: &AppState, account: i64) -> anyhow::Result<()> {
+    let mut tx = state.db.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(7311, $1::int)").bind((account & 0x7fff_ffff) as i32).execute(&mut *tx).await?;
+    let groups: Vec<(String, OffsetDateTime)> =
+        sqlx::query_as("UPDATE audit_events SET pending = FALSE WHERE account_id = $1 AND pending RETURNING ip, at").bind(account).fetch_all(&mut *tx).await?;
+    if groups.is_empty() {
+        return Ok(());
+    }
+    let mut by_ip: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    let (mut first, mut last) = (groups[0].1, groups[0].1);
+    for (ip, at) in &groups {
+        *by_ip.entry(ip.clone()).or_default() += 1;
+        first = first.min(*at);
+        last = last.max(*at);
+    }
+    let mut top: Vec<(String, u32)> = by_ip.into_iter().collect();
+    top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut e = Event::new(Kind::ManyFailed, first.unix_timestamp().max(0) as u64);
+    e.until = last.unix_timestamp().max(0) as u64;
+    e.count = groups.len() as u32;
+    e.from = top
+        .into_iter()
+        .take(history::MAX_ORIGINS)
+        .map(|(ip, count)| {
+            let place = ip.parse::<IpAddr>().ok().and_then(|a| state.geoip.place(a));
+            Origin { ip, place, count }
+        })
+        .collect();
+    try_store(&mut tx, account, e).await?;
+    tx.commit().await?;
+    Ok(())
+}
 // ---------------------------------------------------------------------------
 // Reading
 // ---------------------------------------------------------------------------

@@ -18,9 +18,14 @@ CREATE INDEX signin_history_day ON signin_history (day);
 -- the attempt (two minutes) so the sweep can record it when it expires.
 ALTER TABLE login_attempts ADD COLUMN ip TEXT NOT NULL DEFAULT '';
 ALTER TABLE login_attempts ADD COLUMN user_agent TEXT NOT NULL DEFAULT '';
+-- A finish that failed is put back as a failed attempt, expiring at once,
+-- so the request does the same work whether the username exists or not;
+-- the sweep records it.
+ALTER TABLE login_attempts ADD COLUMN failed BOOLEAN NOT NULL DEFAULT FALSE;
 
 -- Failed tries past the daily number listed one by one wait here (readable,
--- at most 7 days) until the sweep seals them into one summary record.
+-- normally an hour, at most 8 days) until the sweep seals them into one
+-- summary record.
 ALTER TABLE audit_events ADD COLUMN pending BOOLEAN NOT NULL DEFAULT FALSE;
 CREATE INDEX audit_events_pending ON audit_events (account_id) WHERE pending;
 CREATE INDEX audit_events_at ON audit_events (at);
