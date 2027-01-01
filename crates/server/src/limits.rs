@@ -30,8 +30,13 @@ pub struct Limiters {
     /// Failed sign-ins by username: slows guessing one account from many
     /// addresses without letting strangers lock its owner out for long.
     pub failures: FailureCounter,
+    /// Failed sign-ins by client address, whatever the username: stops one
+    /// address trying a common password on many accounts.
+    pub failures_per_ip: IpFailureBucket,
     /// Writes (entries, blobs), by account.
     pub writes_per_account: DefaultKeyedRateLimiter<i64>,
+    /// Requests being worked on, by account or client address.
+    pub in_flight: InFlight,
     trusted_proxies: Vec<IpNet>,
     session_cookie: &'static str,
 }
@@ -52,10 +57,18 @@ impl Limiters {
             auth_per_ip: RateLimiter::keyed(q(a, a / 2)),
             auth_per_user: RateLimiter::keyed(q(30, 20)),
             failures: FailureCounter::default(),
+            failures_per_ip: IpFailureBucket::new(IpFailureBucket::DEFAULT_CAPACITY),
             writes_per_account: RateLimiter::keyed(q(3000, 600)),
+            in_flight: InFlight::default(),
             trusted_proxies,
             session_cookie: "",
         }
+    }
+
+    /// Failed sign-ins one address may have outstanding (0 turns it off).
+    pub fn with_signin_failures_per_ip(mut self, capacity: u32) -> Self {
+        self.failures_per_ip = IpFailureBucket::new(capacity);
+        self
     }
 
     /// The session cookie's name, so requests that carry one are counted
@@ -76,6 +89,7 @@ impl Limiters {
     /// Drops idle buckets; call periodically so memory stays bounded.
     pub fn shrink(&self) {
         self.failures.sweep();
+        self.failures_per_ip.sweep();
         self.per_ip.retain_recent();
         self.per_ip_signed_in.retain_recent();
         self.per_account.retain_recent();
@@ -190,6 +204,134 @@ impl FailureCounter {
     }
 }
 
+/// Failed sign-ins by client address (across all usernames), as a leaky
+/// bucket: each sign-in start adds one, a start that then succeeds takes its
+/// one back, and one leaks away every [`Self::LEAK`]. Once full, sign-ins
+/// from that address wait, except on devices that have signed in to that
+/// account before.
+///
+/// This is the password-spraying limit (one common password tried on many
+/// accounts). The per-minute request limit can't be tight for this, because
+/// a whole office can sign in from one address; counting only failures can.
+/// Every refund pairs with the single-use attempt its start charged, so
+/// signing in to one's own account between guesses buys nothing. Compare
+/// Auth0's suspicious-IP throttling (100 failed logins per address per day)
+/// and OWASP's Credential Stuffing Prevention Cheat Sheet.
+pub struct IpFailureBucket {
+    capacity: f64,
+    levels: dashmap::DashMap<IpAddr, (f64, std::time::Instant)>,
+}
+
+impl IpFailureBucket {
+    /// Default capacity: 30 outstanding failures, then one every 2 minutes
+    /// (about 720 a day from one address, instead of the ~86,000 sign-in
+    /// starts the request limit alone allows).
+    pub const DEFAULT_CAPACITY: u32 = 30;
+    pub const LEAK: std::time::Duration = std::time::Duration::from_secs(120);
+
+    pub fn new(capacity: u32) -> Self {
+        IpFailureBucket { capacity: f64::from(capacity), levels: dashmap::DashMap::new() }
+    }
+
+    fn drained(&self, level: f64, since: std::time::Instant) -> f64 {
+        (level - since.elapsed().as_secs_f64() / Self::LEAK.as_secs_f64()).max(0.0)
+    }
+
+    /// Refuses an unknown device's sign-in from a full address.
+    pub fn check(&self, ip: IpAddr, known_device: bool) -> Result<(), ApiError> {
+        if self.capacity == 0.0 || known_device {
+            return Ok(());
+        }
+        let Some(e) = self.levels.get(&rate_key(ip)) else { return Ok(()) };
+        let level = self.drained(e.0, e.1);
+        if level + 1.0 > self.capacity {
+            let wait = (level + 1.0 - self.capacity) * Self::LEAK.as_secs_f64();
+            return Err(ApiError::RateLimited { retry_after_secs: wait.ceil() as u64 });
+        }
+        Ok(())
+    }
+
+    /// Every sign-in start, from any device, until it succeeds.
+    pub fn charge(&self, ip: IpAddr) {
+        self.add(ip, 1.0);
+    }
+
+    /// The attempt that was charged succeeded.
+    pub fn refund(&self, ip: IpAddr) {
+        self.add(ip, -1.0);
+    }
+
+    fn add(&self, ip: IpAddr, n: f64) {
+        if self.capacity == 0.0 {
+            return;
+        }
+        let mut e = self.levels.entry(rate_key(ip)).or_insert((0.0, std::time::Instant::now()));
+        // Capped a little above capacity so a long flood drains in bounded time.
+        let level = (self.drained(e.0, e.1) + n).clamp(0.0, self.capacity + 1.0);
+        *e = (level, std::time::Instant::now());
+    }
+
+    fn sweep(&self) {
+        self.levels.retain(|_, (level, since)| self.drained(*level, *since) > 0.0);
+    }
+}
+
+/// Who a request's in-flight count belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Client {
+    Account(i64),
+    Address(IpAddr),
+}
+
+/// Requests being worked on at once, per client, so one client holding slow
+/// requests (a trickled upload, say) can't take the whole server's
+/// [`crate::config::limits::MAX_CONCURRENT_REQUESTS`]. Counted until the
+/// response headers are sent; streamed bodies (downloads, events) aren't.
+#[derive(Default)]
+pub struct InFlight {
+    counts: dashmap::DashMap<Client, usize>,
+}
+
+/// Holds one in-flight slot until dropped.
+pub struct InFlightGuard<'a> {
+    map: &'a InFlight,
+    key: Client,
+}
+
+impl InFlight {
+    /// Per account: the web app keeps 3 transfers going per tab.
+    pub const PER_ACCOUNT: usize = 64;
+    /// Per address, for requests without a live session (page loads,
+    /// sign-ins): most are answered at once, so an office fits easily.
+    pub const PER_ADDRESS: usize = 64;
+
+    pub fn enter(&self, key: Client) -> Result<InFlightGuard<'_>, ApiError> {
+        let max = match key {
+            Client::Account(_) => Self::PER_ACCOUNT,
+            Client::Address(_) => Self::PER_ADDRESS,
+        };
+        let mut n = self.counts.entry(key).or_insert(0);
+        if *n >= max {
+            return Err(ApiError::RateLimited { retry_after_secs: 1 });
+        }
+        *n += 1;
+        Ok(InFlightGuard { map: self, key })
+    }
+
+    pub fn count(&self, key: Client) -> usize {
+        self.counts.get(&key).map_or(0, |n| *n)
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(mut n) = self.map.counts.get_mut(&self.key) {
+            *n = n.saturating_sub(1);
+        }
+        self.map.counts.remove_if(&self.key, |_, n| *n == 0);
+    }
+}
+
 /// Buckets IPv6 clients by /64, since one host usually owns a whole /64.
 pub fn rate_key(ip: IpAddr) -> IpAddr {
     match canonical(ip) {
@@ -241,25 +383,29 @@ pub async fn per_ip_layer(
     let key = rate_key(ip);
     req.extensions_mut().insert(ClientIp(ip));
     let charged = if !lim.has_session_cookie(req.headers()) {
-        check(&lim.per_ip, &key)
+        check(&lim.per_ip, &key).map(|()| Client::Address(key))
     } else {
         match check(&lim.per_ip_signed_in, &key) {
             Err(e) => Err(e),
             Ok(()) => match crate::session::resolve(&state, req.headers()).await {
                 Err(e) => Err(e),
                 Ok(Some(s)) => {
-                    let r = check(&lim.per_account, &s.account_id);
+                    let account = s.account_id;
+                    let r = check(&lim.per_account, &account);
                     req.extensions_mut().insert(s);
-                    r
+                    r.map(|()| Client::Account(account))
                 }
-                Ok(None) => check(&lim.per_ip, &key),
+                Ok(None) => check(&lim.per_ip, &key).map(|()| Client::Address(key)),
             },
         }
     };
-    if let Err(e) = charged {
-        return e.into_response();
-    }
-    next.run(req).await
+    let guard = match charged.and_then(|client| lim.in_flight.enter(client)) {
+        Ok(g) => g,
+        Err(e) => return e.into_response(),
+    };
+    let resp = next.run(req).await;
+    drop(guard);
+    resp
 }
 
 #[cfg(test)]
@@ -327,5 +473,55 @@ mod tests {
         let fresh: IpAddr = "192.0.2.77".parse().unwrap();
         assert!(f.check("bob", fresh, false).is_err());
         assert!(f.check("bob", fresh, true).is_ok());
+    }
+
+    #[test]
+    fn address_failures_refund_on_success_and_spare_known_devices() {
+        let b = IpFailureBucket::new(3);
+        let ip: IpAddr = "198.51.100.5".parse().unwrap();
+        // Successes take their charge back.
+        for _ in 0..10 {
+            b.check(ip, false).unwrap();
+            b.charge(ip);
+            b.refund(ip);
+        }
+        for _ in 0..3 {
+            b.check(ip, false).unwrap();
+            b.charge(ip);
+        }
+        assert!(matches!(b.check(ip, false), Err(ApiError::RateLimited { retry_after_secs }) if retry_after_secs > 0 && retry_after_secs <= 120));
+        assert!(b.check(ip, true).is_ok());
+        // Another address is untouched.
+        assert!(b.check("198.51.100.6".parse().unwrap(), false).is_ok());
+        // A refund can't go below empty, so early refunds buy no credit.
+        let other: IpAddr = "203.0.113.5".parse().unwrap();
+        for _ in 0..5 {
+            b.refund(other);
+        }
+        for _ in 0..3 {
+            b.charge(other);
+        }
+        assert!(b.check(other, false).is_err());
+        // Off.
+        let off = IpFailureBucket::new(0);
+        for _ in 0..100 {
+            off.charge(ip);
+        }
+        assert!(off.check(ip, false).is_ok());
+    }
+
+    #[test]
+    fn in_flight_is_capped_per_client_and_released() {
+        let f = InFlight::default();
+        let a = Client::Account(1);
+        let guards: Vec<_> = (0..InFlight::PER_ACCOUNT).map(|_| f.enter(a).unwrap()).collect();
+        assert!(f.enter(a).is_err());
+        // Others aren't affected.
+        let _o = f.enter(Client::Account(2)).unwrap();
+        let _p = f.enter(Client::Address("192.0.2.1".parse().unwrap())).unwrap();
+        drop(guards);
+        assert_eq!(f.count(a), 0);
+        assert!(f.counts.get(&a).is_none(), "idle clients leave no entry");
+        f.enter(a).unwrap();
     }
 }

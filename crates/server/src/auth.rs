@@ -313,7 +313,11 @@ async fn opaque_login_start(
     // With OPAQUE a wrong password is detected on the device, which then never
     // finishes; so every start counts as a failure until a finish succeeds.
     state.limits.failures.check(&req.username, ip.0, known_device)?;
+    state.limits.failures_per_ip.check(ip.0, known_device)?;
     state.limits.failures.failed(&req.username, ip.0);
+    // Known devices are charged too (never refused), so every refund below
+    // pairs with a charge.
+    state.limits.failures_per_ip.charge(ip.0);
     let row: Option<(i64, Vec<u8>)> =
         sqlx::query_as("SELECT id, opaque_file FROM accounts WHERE username = $1 AND NOT disabled").bind(&req.username).fetch_optional(&state.db).await?;
     let (account_id, file) = match row {
@@ -362,6 +366,7 @@ async fn opaque_login_finish(state: &AppState, ip: &ClientIp, req: &api::LoginFi
         return Err(ApiError::Unauthorized);
     };
     state.limits.failures.succeeded(&username, ip.0);
+    state.limits.failures_per_ip.refund(ip.0);
     Ok((account_id, username))
 }
 
