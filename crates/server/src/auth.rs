@@ -354,11 +354,16 @@ async fn opaque_login_finish(state: &AppState, ip: &ClientIp, req: &api::LoginFi
             .fetch_optional(&state.db)
             .await?;
     let Some((username, account_id, st, p, sess)) = row else { return Err(ApiError::Unauthorized) };
+    // From here on the attempt is used up; it is refunded only on success.
     if p != purpose || sess != session {
+        state.limits.failures_per_ip.forget(&req.login_id);
         return Err(ApiError::Unauthorized);
     }
     let server_login = ServerLogin::<Suite>::deserialize(&st).map_err(|e| ApiError::Internal(anyhow::anyhow!("login state: {e:?}")))?;
-    let fin = CredentialFinalization::<Suite>::deserialize(&req.credential_finalization).map_err(|_| ApiError::Unauthorized)?;
+    let Ok(fin) = CredentialFinalization::<Suite>::deserialize(&req.credential_finalization) else {
+        state.limits.failures_per_ip.forget(&req.login_id);
+        return Err(ApiError::Unauthorized);
+    };
     let params = ServerLoginParameters { context: Some(cauth::CONTEXT), identifiers: cauth::identifiers(&username, server_id(state)) };
     let ok = server_login.finish(fin, params).is_ok();
     let Some(account_id) = account_id.filter(|_| ok) else {

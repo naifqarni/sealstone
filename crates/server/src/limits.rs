@@ -211,7 +211,9 @@ impl FailureCounter {
 /// from that address wait, except on devices that have signed in to that
 /// account before. IPv6 is counted by /64, and each /48 also has a shared
 /// bucket of [`Self::WIDE_FACTOR`] times the size, so one holder of a large
-/// range doesn't get thousands of full buckets.
+/// range doesn't get thousands of full buckets. The cost: where a carrier
+/// gives each subscriber a /64 from a shared /48, one of them can hold back
+/// new-browser sign-ins for the rest (docs/SERVER.md says so).
 ///
 /// This is the password-spraying limit (one common password tried on many
 /// accounts). The per-minute request limit can't be tight for this, because
@@ -242,7 +244,7 @@ impl IpFailureBucket {
     /// starts the request limit alone allows).
     pub const DEFAULT_CAPACITY: u32 = 30;
     pub const LEAK: std::time::Duration = std::time::Duration::from_secs(120);
-    pub const WIDE_FACTOR: f64 = 4.0;
+    pub const WIDE_FACTOR: f64 = 8.0;
 
     pub fn new(capacity: u32) -> Self {
         IpFailureBucket { capacity: f64::from(capacity), levels: dashmap::DashMap::new(), pending: dashmap::DashMap::new() }
@@ -356,7 +358,7 @@ impl InFlight {
     /// sign-ins): most are answered at once, so an office fits easily.
     pub const PER_ADDRESS: usize = 64;
     /// Per IPv6 /48, shared by all its /64s.
-    pub const PER_WIDE: usize = 128;
+    pub const PER_WIDE: usize = 256;
 
     /// Takes a slot for `key` (and for an IPv6 address also its /48).
     pub fn enter(&self, key: Client) -> Result<InFlightGuards<'_>, ApiError> {
@@ -607,8 +609,8 @@ mod tests {
     #[test]
     fn ipv6_failures_share_a_48() {
         let b = IpFailureBucket::new(2);
-        // Many /64s in one /48: each has room, the /48 fills at 4x.
-        for i in 0..8u16 {
+        // Many /64s in one /48: each has room, the /48 fills at 8x.
+        for i in 0..16u16 {
             let ip = IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 7, i, 0, 0, 0, 1));
             b.check(ip, false).unwrap();
             b.charge(ip, [i as u8; 16]);

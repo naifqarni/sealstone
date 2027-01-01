@@ -166,9 +166,9 @@ is written to disk for it.
 | Any address without a valid session | 1,200 requests a minute (bursts of 300) |
 | A signed-in account | 6,000 requests a minute (bursts of 1,000); an office behind one address still shares no budget |
 | Any address, signed in or not | 30,000 requests a minute, as a ceiling |
-| Requests in progress at once | 64 per account, 64 per address without a session (128 per IPv6 /48), then `429`; 1,024 in all, then `503` at once, never a queue |
+| Requests in progress at once | 64 per account, 64 per address without a session (256 per IPv6 /48), then `429`; 1,024 in all, then `503` at once, never a queue |
 | Sign-up, sign-in and recovery | 120 requests a minute per address (`SEALSTONE_AUTH_RATE_PER_MIN`) |
-| Failed sign-ins, any username | 30 outstanding per address (120 per IPv6 /48), then one every 2 minutes (`SEALSTONE_SIGNIN_FAILURES_PER_IP`). Stops one address trying a common password on many accounts. Successful sign-ins don't count, and browsers that signed in to that account before skip this limit (the two below still apply). |
+| Failed sign-ins, any username | 30 outstanding per address (240 per IPv6 /48), then one every 2 minutes (`SEALSTONE_SIGNIN_FAILURES_PER_IP`). Stops one address trying a common password on many accounts. Successful sign-ins don't count, and browsers that signed in to that account before skip this limit (the two below still apply). |
 | Failed sign-ins, one username | 10 per address and 100 from everywhere per 15 minutes; browsers that signed in to it before skip the second |
 | Any request | 60 s to finish; bodies capped per route |
 
@@ -176,7 +176,8 @@ IPv6 addresses are counted by `/64`. Refused requests get `429` with
 `Retry-After`, and the web app waits and retries.
 
 Limits by address have one cost: people who share an address (an office,
-a university, a mobile carrier's shared addresses) share them too. Someone
+a university, a mobile carrier's shared addresses, or IPv6 subscribers
+whose provider hands out /64s from one /48) share them too. Someone
 there who floods sign-ins with made-up names holds back, for a few minutes
 after they stop, everyone there signing in from a new browser: a private
 window, cleared cookies, or any browser after a password change or
