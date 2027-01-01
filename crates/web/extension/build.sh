@@ -31,7 +31,7 @@ case "$ORIGIN" in
 esac
 # As browsers write an origin: lower-case host, numeric port, no default
 # port. build.rs checks the same again.
-case "${ORIGIN#*://}" in *[!a-z0-9.:-]* | "" | *:*:* | *: | :* | *:*[!0-9]* | *:443 | *:80) echo "server origin must be scheme://host[:port], lower case, without a default port" >&2; exit 1 ;; esac
+case "${ORIGIN#*://}" in *[!a-z0-9.:-]* | "" | *:*:* | *: | :* | *:*[!0-9]* | *:0* | *:443 | *:80) echo "server origin must be scheme://host[:port], lower case, without a default port" >&2; exit 1 ;; esac
 HOST=${ORIGIN#*://}; HOST=${HOST%%:*}
 
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' "$WEB/Cargo.toml" | head -1)
@@ -48,7 +48,13 @@ rm -rf "$EXT" "$DIST"
 REPO=$(cd "$WEB/../.." && pwd)
 CARGO_HOME_DIR=$(cd "${CARGO_HOME:-$HOME/.cargo}" && pwd -P)
 FIXED_HOME=/tmp/sealstone-cargo-home
-rm -f "$FIXED_HOME"; ln -s "$CARGO_HOME_DIR" "$FIXED_HOME"
+# Build releases on a machine or container no one else uses: the link's name
+# is fixed, so it must be ours and point where we said, or the build stops.
+case "$REPO$CARGO_HOME_DIR" in *" "*) echo "the checkout and Cargo home paths must not contain spaces" >&2; exit 1 ;; esac
+if [ -L "$FIXED_HOME" ] && [ -O "$FIXED_HOME" ] && [ "$(readlink "$FIXED_HOME")" = "$CARGO_HOME_DIR" ]; then rm -f "$FIXED_HOME"; fi
+ln -sn "$CARGO_HOME_DIR" "$FIXED_HOME" || { echo "$FIXED_HOME exists and isn't ours: remove it" >&2; exit 1; }
+[ -L "$FIXED_HOME" ] && [ -O "$FIXED_HOME" ] && [ "$(readlink "$FIXED_HOME")" = "$CARGO_HOME_DIR" ] || { echo "$FIXED_HOME was changed under us" >&2; exit 1; }
+trap 'rm -f "$FIXED_HOME"' EXIT
 export CARGO_HOME="$FIXED_HOME"
 SYSROOT=$(rustc --print sysroot)
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$REPO=/sealstone --remap-path-prefix=$FIXED_HOME=/cargo --remap-path-prefix=$CARGO_HOME_DIR=/cargo --remap-path-prefix=$SYSROOT=/rustc"
@@ -85,6 +91,7 @@ LIST="$OUT/sealstone-extension-$VERSION.files.txt"
 STORE="$OUT/.store"
 rm -rf "$STORE"; cp -R "$EXT" "$STORE"
 grep -v '^  "key": ' "$EXT/manifest.json" > "$STORE/manifest.json"
+if grep -q '"key"' "$STORE/manifest.json"; then echo "store manifest still has a key" >&2; exit 1; fi
 find "$STORE" -type f -exec chmod 644 {} +
 find "$STORE" -type d -exec chmod 755 {} +
 find "$STORE" -exec touch -h -d '2000-01-01 00:00:00 UTC' {} +

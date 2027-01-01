@@ -52,7 +52,8 @@ fn main() {
 /// and a numeric port, as browsers serialize an origin.
 fn host_port(r: &str) -> Option<(&str, Option<u16>)> {
     let (h, p) = match r.split_once(':') {
-        Some((h, p)) => (h, Some(p.parse::<u16>().ok().filter(|p| *p > 0)?)),
+        Some((h, p)) if !p.starts_with('0') => (h, Some(p.parse::<u16>().ok()?)),
+        Some(_) => return None,
         None => (r, None),
     };
     let good = !h.is_empty()

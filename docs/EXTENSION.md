@@ -136,7 +136,8 @@ measures close that here:
    toolchain paths to fixed names, reaches the Cargo home through one fixed
    path, fixes file times and modes, and sorts the zip. Checked by building
    from two checkouts in different folders, with different Cargo homes and
-   umasks: same listing, same zip. A different machine
+   umasks: same listing, same zip. Build releases on a machine or container no one else
+   uses (build.sh uses one fixed path in /tmp and stops if someone else owns it). A different machine
    needs the same tool versions, so each release line records the Rust
    version; a pinned build container is the next step.
 3. **A public list of releases.** Every release adds a line to
