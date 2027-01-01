@@ -10,16 +10,16 @@ async function page(b) {
   p.on('pageerror', e => p.errors.push('pageerror: ' + e.message));
   return p;
 }
-async function signup(p, name) {
-  await p.goto(BASE + '/signup');
+async function signup(p, name, base = BASE) {
+  await p.goto(base + '/signup');
   await p.fill('#username', name);
   await p.fill('#password', PW);
   await p.fill('#repeat', PW);
   await p.click('button[type=submit]');
   await p.waitForURL('**/recovery-code', { timeout: 60000 });
 }
-async function signupFull(p, name) {
-  await signup(p, name);
+async function signupFull(p, name, base = BASE) {
+  await signup(p, name, base);
   const groups = (await p.innerText('body')).split('\n').map(s => s.trim()).filter(s => /^[0-9A-Z]{4}$/.test(s));
   if (groups.length !== 8) throw new Error('recovery code not shown as 8 groups: ' + groups);
   await p.check('input[type=checkbox]');

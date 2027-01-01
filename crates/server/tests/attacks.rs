@@ -438,6 +438,102 @@ async fn live_updates_socket() {
     assert_eq!(got, mine);
 }
 
+/// The browser extension: its listed origin passes the cross-site checks,
+/// any other extension's doesn't, and its event stream opens with a ticket
+/// (browsers send no SameSite cookie on an extension's WebSocket).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn extension_origin_and_event_ticket() {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue};
+    let srv = TestServer::start().await;
+    let (d, mut s, dev) = user_dev(&srv, "sara").await;
+    let (token, _) = mint_session(&srv, "sara", Some(&dev)).await;
+    let http = reqwest::Client::new();
+    let cookie = format!("sealstone_dev={token}");
+    let ticket_from = |origin: &'static str, cookie: String| {
+        http.post(format!("{}/api/v1/events/ticket", srv.base))
+            .header("origin", origin)
+            .header("sec-fetch-site", "none")
+            .header(api::CSRF_HEADER, "1")
+            .header("cookie", cookie)
+            .send()
+    };
+    // Another extension (or a web page) is refused before the handler.
+    let r = ticket_from("chrome-extension://ponmlkjihgfedcbaponmlkjihgfedcba", cookie.clone()).await.unwrap();
+    assert_eq!(r.status(), 403);
+    let r = ticket_from("https://evil.example", cookie.clone()).await.unwrap();
+    assert_eq!(r.status(), 403);
+    // No session, no ticket.
+    let r = ticket_from(common::EXTENSION_ORIGIN, String::new()).await.unwrap();
+    assert_eq!(r.status(), 401);
+    let get_ticket = || async {
+        let r = ticket_from(common::EXTENSION_ORIGIN, cookie.clone()).await.unwrap();
+        assert_eq!(r.status(), 200);
+        let b = r.bytes().await.unwrap();
+        assert_eq!(b.len(), 72);
+        hex::encode(b)
+    };
+    let ws_url = format!("{}/api/v1/events", srv.base.replace("http://", "ws://"));
+    let connect = |origin: &'static str, protocols: String| {
+        let mut req = ws_url.clone().into_client_request().unwrap();
+        req.headers_mut().insert("origin", HeaderValue::from_static(origin));
+        req.headers_mut().insert("sec-websocket-protocol", HeaderValue::from_str(&protocols).unwrap());
+        tokio_tungstenite::connect_async(req)
+    };
+
+    // Without cookie or ticket the stream is refused.
+    let mut req = ws_url.clone().into_client_request().unwrap();
+    req.headers_mut().insert("origin", HeaderValue::from_static(common::EXTENSION_ORIGIN));
+    assert!(tokio_tungstenite::connect_async(req).await.is_err());
+
+    // A ticket from the right origin opens the stream, once.
+    let t = get_ticket().await;
+    let (mut ws, resp) = connect(common::EXTENSION_ORIGIN, format!("sealstone.v1, sealstone-ticket.{t}")).await.unwrap();
+    assert_eq!(resp.headers()["sec-websocket-protocol"], "sealstone.v1");
+    assert!(connect(common::EXTENSION_ORIGIN, format!("sealstone.v1, sealstone-ticket.{t}")).await.is_err(), "ticket used twice");
+    let mine = s.personal_space;
+    s.sync_all(&d).await.unwrap();
+    s.new_folder(&d, &mine, None, "Live").await.unwrap();
+    let got = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(m) = ws.next().await {
+            if let Ok(tokio_tungstenite::tungstenite::Message::Binary(b)) = m
+                && let api::Event::SpaceChanged { space, .. } = fixed::decode(&b).unwrap()
+            {
+                return space;
+            }
+        }
+        panic!("socket closed");
+    })
+    .await
+    .unwrap();
+    assert_eq!(got, mine);
+
+    // A good ticket from a page of another origin is refused.
+    let t = get_ticket().await;
+    assert!(connect("https://evil.example", format!("sealstone.v1, sealstone-ticket.{t}")).await.is_err());
+    // A changed ticket is refused: each part is covered by the server's key.
+    let t = get_ticket().await;
+    for i in [0, 20, 40, 70] {
+        let mut b = hex::decode(&t).unwrap();
+        b[i] ^= 1;
+        assert!(connect(common::EXTENSION_ORIGIN, format!("sealstone.v1, sealstone-ticket.{}", hex::encode(b))).await.is_err(), "byte {i}");
+    }
+    // Two tickets, or a short one, are a malformed handshake.
+    assert!(connect(common::EXTENSION_ORIGIN, format!("sealstone-ticket.{t}, sealstone-ticket.{t}")).await.is_err());
+    assert!(connect(common::EXTENSION_ORIGIN, format!("sealstone-ticket.{}", &t[..100])).await.is_err());
+    // A ticket dies with its session.
+    let r = http
+        .post(format!("{}/api/v1/logout", srv.base))
+        .header("origin", common::EXTENSION_ORIGIN)
+        .header(api::CSRF_HEADER, "1")
+        .header("cookie", cookie.clone())
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success());
+    assert!(connect(common::EXTENSION_ORIGIN, format!("sealstone.v1, sealstone-ticket.{t}")).await.is_err(), "ticket outlived its session");
+}
+
 /// Signs in over raw HTTP and returns the cookie token (hex) and session info.
 async fn mint_session(srv: &TestServer, username: &str, device: Option<&sealstone_core::account::DeviceState>) -> (String, api::SessionInfo) {
     use opaque_ke::{ClientLogin, ClientLoginFinishParameters, CredentialResponse};

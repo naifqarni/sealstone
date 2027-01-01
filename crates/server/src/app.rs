@@ -39,6 +39,7 @@ pub fn router(state: AppState) -> Router {
         .route("/logout", post(auth::logout))
         .route("/session", get(auth::session_info_handler))
         .route("/session/reload-secret", get(auth::reload_secret))
+        .route("/events/ticket", post(events::ticket))
         .route("/sessions", get(auth::list_sessions))
         .route("/sessions/{id}", axum::routing::delete(auth::revoke_session))
         .route("/reauth/start", post(auth::reauth_start))

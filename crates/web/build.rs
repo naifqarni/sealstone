@@ -6,6 +6,16 @@ use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=SEALSTONE_TRUST");
+    println!("cargo:rerun-if-env-changed=SEALSTONE_API_ORIGIN");
+    if let Ok(o) = std::env::var("SEALSTONE_API_ORIGIN") {
+        // The extension build's server: https, or plain http on this machine
+        // for tests. scheme://host[:port] only.
+        let rest = o.strip_prefix("https://").or_else(|| o.strip_prefix("http://").filter(|r| r.starts_with("127.0.0.1:") || r.starts_with("localhost:")));
+        let ok = rest.is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b)));
+        if !ok {
+            panic!("SEALSTONE_API_ORIGIN must be https://host[:port] (http only for 127.0.0.1 or localhost), got {o:?}");
+        }
+    }
     let src = match std::env::var("SEALSTONE_TRUST") {
         Ok(p) => PathBuf::from(p),
         // A release build must name the real policy (SEAL-28).

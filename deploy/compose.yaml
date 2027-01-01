@@ -50,6 +50,7 @@ services:
       # Only the proxy in front may set X-Forwarded-For: the bundled Caddy (on
       # the edge network) by default; see docs/SERVER.md behind another proxy.
       SEALSTONE_TRUSTED_PROXIES: ${SEALSTONE_TRUSTED_PROXIES:-172.31.250.0/24}
+      SEALSTONE_EXTENSION_ORIGINS: ${SEALSTONE_EXTENSION_ORIGINS:-}
       RUST_LOG: info,sqlx=warn
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}

@@ -112,7 +112,8 @@ pub fn NewDevice() -> impl IntoView {
             });
         }
     };
-    let origin = StoredValue::new(web_sys::window().and_then(|w| w.location().origin().ok()).unwrap_or_default());
+    // The website's address, also in the extension: the other device may not have it.
+    let origin = StoredValue::new(crate::server_origin(|| web_sys::window().and_then(|w| w.location().origin().ok())));
     let recover_href = format!("/recover?u={username}");
     let ask2 = StoredValue::new(ask.clone());
     view! {

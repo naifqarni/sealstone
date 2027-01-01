@@ -15,6 +15,8 @@ use sealstone_server::config::{Config, SignupMode};
 use sealstone_server::state::AppState;
 
 pub const ORIGIN_LOG: &str = "test.sealstone.local/log";
+/// The extension origin the test server lets through (a made-up id).
+pub const EXTENSION_ORIGIN: &str = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
 
 pub fn admin_url() -> String {
     std::env::var("SEALSTONE_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://postgres@127.0.0.1:5432/postgres".into())
@@ -140,6 +142,7 @@ impl TestServer {
             auth_rate_per_min: o.auth_rate,
             trusted_proxies: vec![],
             web_dir: None,
+            extension_origins: vec![EXTENSION_ORIGIN.into()],
             insecure_dev: true,
         };
         let state = sealstone_server::build_state(cfg).await.unwrap();
