@@ -75,11 +75,20 @@ pub struct Opts {
     pub witnesses: usize,
     pub quorum: usize,
     pub auth_rate: u32,
+    /// Failed sign-ins per address (the real default; 0 turns it off).
+    pub signin_failures_per_ip: u32,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { signup: SignupMode::Open, quota_mib: 1024, witnesses: 2, quorum: 2, auth_rate: 10_000 }
+        Opts {
+            signup: SignupMode::Open,
+            quota_mib: 1024,
+            witnesses: 2,
+            quorum: 2,
+            auth_rate: 10_000,
+            signin_failures_per_ip: sealstone_server::limits::IpFailureBucket::DEFAULT_CAPACITY,
+        }
     }
 }
 
@@ -138,6 +147,7 @@ impl TestServer {
             session_idle_min: 30,
             session_max_hours: 12,
             auth_rate_per_min: o.auth_rate,
+            signin_failures_per_ip: o.signin_failures_per_ip,
             trusted_proxies: vec![],
             web_dir: None,
             insecure_dev: true,

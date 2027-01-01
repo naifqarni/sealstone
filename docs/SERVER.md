@@ -7,6 +7,7 @@ everything it says against the transparency log and its witnesses.
 
 - [Install](#install)
 - [Behind an existing proxy](#behind-an-existing-proxy)
+- [Floods and DDoS](#floods-and-ddos)
 - [Invitations](#invitations)
 - [Keys and backups](#keys-and-backups)
 - [Updating](#updating)
@@ -152,6 +153,97 @@ The `ip` must be your own public address. If it is `172.31.250.1`, a
 `172.31.250.x` address or your proxy's address, fix the chain before going
 live.
 
+## Floods and DDoS
+
+A flood comes in three sizes, and each is stopped in a different place.
+
+**1. One address, or a few, sending too much.** The server refuses these
+itself, before any handler runs. Everything is counted in memory; no address
+is written to disk for it.
+
+| Who | Limit |
+|---|---|
+| Any address without a valid session | 1,200 requests a minute (bursts of 300) |
+| A signed-in account | 6,000 requests a minute (bursts of 1,000); an office behind one address still shares no budget |
+| Any address, signed in or not | 30,000 requests a minute, as a ceiling |
+| Requests in progress at once | 64 per account, 64 per address without a session (256 per IPv6 /48), then `429`; 1,024 in all, then `503` at once, never a queue |
+| Sign-up, sign-in and recovery | 120 requests a minute per address (`SEALSTONE_AUTH_RATE_PER_MIN`) |
+| Failed sign-ins, any username | 30 outstanding per address (240 per IPv6 /48), then one every 2 minutes (`SEALSTONE_SIGNIN_FAILURES_PER_IP`). Stops one address trying a common password on many accounts. Successful sign-ins don't count, and browsers that signed in to that account before skip this limit (the two below still apply). |
+| Failed sign-ins, one username | 10 per address and 100 from everywhere per 15 minutes; browsers that signed in to it before skip the second |
+| Any request | 60 s to finish; bodies capped per route |
+
+IPv6 addresses are counted by `/64`. Refused requests get `429` with
+`Retry-After`, and the web app waits and retries.
+
+Limits by address have one cost: people who share an address (an office,
+a university, a mobile carrier's shared addresses, or IPv6 subscribers
+whose provider hands out /64s from one /48) share them too. Someone
+there who floods sign-ins with made-up names holds back, for a few minutes
+after they stop, everyone there signing in from a new browser: a private
+window, cleared cookies, or any browser after a password change or
+recovery. Browsers already signed in, and those that signed in to the
+account before, carry on. Raise `SEALSTONE_SIGNIN_FAILURES_PER_IP` for
+such a network, or set it to `0` to rely on the per-username limits alone.
+
+**2. Many addresses, or a flood of connections.** Refuse what you can in
+the proxy in front, so it never reaches Sealstone. nginx has the tools built
+in (`limit_req`, `limit_conn`); they also keep addresses in memory only.
+The `http`-level lines only define zones, so they change nothing for other
+sites on the same nginx:
+
+```nginx
+# http level, e.g. /etc/nginx/conf.d/sealstone-limits.conf
+geo $sealstone_trusted {
+    default 0;
+    # 198.51.100.0/24 1;   # a large customer office: skip these two limits
+}
+map $sealstone_trusted $sealstone_limit_key {
+    0 $binary_remote_addr;
+    1 "";                  # an empty key is not counted
+}
+limit_req_zone  $sealstone_limit_key zone=sealstone_req:10m rate=100r/s;
+limit_conn_zone $sealstone_limit_key zone=sealstone_conn:32m;
+
+# in Sealstone's server block
+limit_req  zone=sealstone_req burst=2000 nodelay;
+limit_conn sealstone_conn 256;
+limit_req_status  429;
+limit_conn_status 429;
+```
+
+These are generous on purpose: 100 requests a second per address, with room
+for 2,000 at once, is far above what an office of a few hundred people sends,
+and the server's own limits above are the tighter ones. Over HTTP/2, nginx
+counts every request in progress as a connection, so 256 covers one
+address's open pages, uploads (3 at a time per tab) and live updates. If a
+large office hits it, add its range to the `geo` block rather than raising
+the limit for everyone. A 10 MB zone holds about 160,000 addresses. When
+the `limit_req` zone is full nginx drops the oldest, but when the
+`limit_conn` zone is full it refuses every new request, so the example
+gives that one 32 MB. nginx counts each IPv6 address on its own (the
+server counts by `/64`), so these two limits do little against a single
+IPv6 host; the server's own limits still apply. Also keep `client_header_timeout 15s` (see
+above), and keep nginx up to date: releases since 1.25.3 cut off HTTP/2
+"rapid reset" floods.
+
+The bundled Caddy has no rate limiting without a custom build, so it only
+sets short timeouts (`deploy/Caddyfile`), and the server's limits do the
+rest. Those timeouts are global options: if you copy them into a Caddy
+that serves other sites too, they apply to those sites as well.
+
+**3. A large DDoS from thousands of machines.** This fills the server's
+network link before any software on it runs, so nothing in Sealstone or the
+proxy can stop it. Only the network in front can: choose hosting whose
+network filters DDoS traffic, which most European hosts include at no
+charge. This kind of filtering works on raw traffic and never opens the
+encrypted connection.
+
+Be careful with services that do open it, such as a CDN or web firewall in
+its normal proxy mode. They see every session cookie and username, and can
+change the web app on its way to the browser, which defeats the point of
+checking the app. If you need one, use it as plain TCP pass-through, so TLS
+still ends on your own server.
+
 ## Invitations
 
 Sign-up is invite-only by default (`SEALSTONE_SIGNUP=invite`; the other
@@ -234,8 +326,9 @@ Set these in `deploy/.env`, then run `docker compose up -d`:
 | `SEALSTONE_STORAGE` | `/data/blobs` | Or `s3://bucket/prefix`, with `AWS_*` |
 
 `SEALSTONE_DEFAULT_QUOTA_MIB` (10240), `SEALSTONE_SESSION_IDLE_MIN` (30),
-`SEALSTONE_SESSION_MAX_HOURS` (12) and `SEALSTONE_AUTH_RATE_PER_MIN` (120)
-also work. Add them to the server's `environment:` in `compose.yaml`.
+`SEALSTONE_SESSION_MAX_HOURS` (12), `SEALSTONE_AUTH_RATE_PER_MIN` (120)
+and `SEALSTONE_SIGNIN_FAILURES_PER_IP` (30, see
+[Floods and DDoS](#floods-and-ddos)) also work. Add them to the server's `environment:` in `compose.yaml`.
 
 The quota counts every encrypted chunk and log entry stored in a space
 against the space owner's account, whoever uploads it. So anyone you let
@@ -258,5 +351,8 @@ with its output, and deploy both together.
   the database is the real one first.
 - **Everyone is rate-limited from one address.** `SEALSTONE_TRUSTED_PROXIES`
   doesn't include the proxy in front, so all clients look like the proxy.
+- **An office gets "too many requests".** Many people share one address.
+  Add its range to the proxy's `geo` block, or raise
+  `SEALSTONE_SIGNIN_FAILURES_PER_IP` if it happens at sign-in.
 - **Blank page in the browser.** The web build's `trust.txt` doesn't match
   the server, or a proxy changed the security headers.
