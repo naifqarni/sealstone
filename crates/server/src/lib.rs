@@ -38,8 +38,12 @@ pub async fn build_state(cfg: config::Config) -> anyhow::Result<state::AppState>
     let keys = keys::ServerKeys::load_or_create(&cfg.key_dir, &cfg.log_origin)?;
     let blobs = storage::BlobStore::from_config(&cfg.storage)?;
     let cookie = if cfg.secure_cookies() { session::COOKIE_SECURE } else { session::COOKIE_DEV };
-    let limits = Arc::new(limits::Limiters::new(cfg.trusted_proxy_nets()?, cfg.auth_rate_per_min).with_session_cookie(cookie));
-    let geoip = match &cfg.geoip_db {
+    let limits = Arc::new(
+        limits::Limiters::new(cfg.trusted_proxy_nets()?, cfg.auth_rate_per_min)
+            .with_signin_failures_per_ip(cfg.signin_failures_per_ip)
+            .with_session_cookie(cookie),
+    );
+    let geoip = match cfg.geoip_db.as_ref().filter(|p| !p.as_os_str().is_empty()) {
         Some(p) => history::GeoIp::open(p, &cfg.geoip_source)?,
         None => history::GeoIp::none(),
     };

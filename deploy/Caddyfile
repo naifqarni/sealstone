@@ -1,3 +1,16 @@
+{
+	servers {
+		# Cut off clients that trickle their headers (the server has no
+		# header timeout of its own) and drop idle connections sooner than
+		# Caddy's 1 min / 5 min defaults. Request bodies aren't limited
+		# here: the server gives every request 60 s.
+		timeouts {
+			read_header 15s
+			idle 2m
+		}
+	}
+}
+
 # HTTPS with automatic certificates. The server sets every security header
 # itself; Caddy only terminates TLS and forwards.
 {$SEALSTONE_DOMAIN} {
@@ -9,8 +22,26 @@
 		# Replace, never append to, whatever the client sent.
 		header_up X-Forwarded-For {remote_host}
 	}
+	# Access log without who: no client address, port or headers (they
+	# carry cookies and the browser's description), no response headers
+	# (Set-Cookie), no invitation codes in links. Each person's addresses
+	# are kept only in their sealed sign-in history, and readable for at
+	# most 24 hours (7 days for failed tries) in the server's database.
 	log {
 		output stdout
-		format json
+		format filter {
+			wrap json
+			fields {
+				request>remote_ip delete
+				request>remote_port delete
+				request>client_ip delete
+				request>headers delete
+				request>tls delete
+				resp_headers delete
+				request>uri query {
+					delete invite
+				}
+			}
+		}
 	}
 }

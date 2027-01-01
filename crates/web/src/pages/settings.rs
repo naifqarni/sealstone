@@ -505,11 +505,8 @@ fn SigninHistory() -> impl IntoView {
         let many = r.kind == SigninKind::ManyFailed;
         // Address left to right, place in its own direction: Arabic place
         // names next to an address must not reorder each other.
-        let from: Vec<(String, String, Option<String>)> = r
-            .from
-            .iter()
-            .map(|f| (f.ip.clone(), place_text(lang, f), many.then(|| crate::i18n::digits(lang, &f.count.to_string()))))
-            .collect();
+        let from: Vec<(String, String, Option<String>)> =
+            r.from.iter().map(|f| (f.ip.clone(), place_text(lang, f), many.then(|| crate::i18n::digits(lang, &f.count.to_string())))).collect();
         let session = r.session.clone().and_then(|id| live.with(|v| v.iter().find(|(s, _)| *s == id).cloned()));
         let label = browser.clone().unwrap_or_default();
         view! {

@@ -77,11 +77,21 @@ pub struct Opts {
     pub auth_rate: u32,
     /// Whose X-Forwarded-For is believed (tests of client addresses).
     pub trusted_proxies: Vec<String>,
+    /// Failed sign-ins per address (the real default; 0 turns it off).
+    pub signin_failures_per_ip: u32,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { signup: SignupMode::Open, quota_mib: 1024, witnesses: 2, quorum: 2, auth_rate: 10_000, trusted_proxies: vec![] }
+        Opts {
+            signup: SignupMode::Open,
+            quota_mib: 1024,
+            witnesses: 2,
+            quorum: 2,
+            auth_rate: 10_000,
+            signin_failures_per_ip: sealstone_server::limits::IpFailureBucket::DEFAULT_CAPACITY,
+            trusted_proxies: vec![],
+        }
     }
 }
 
@@ -140,6 +150,7 @@ impl TestServer {
             session_idle_min: 30,
             session_max_hours: 12,
             auth_rate_per_min: o.auth_rate,
+            signin_failures_per_ip: o.signin_failures_per_ip,
             trusted_proxies: o.trusted_proxies.clone(),
             web_dir: None,
             geoip_db: Some(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/GeoIP2-City-Test.mmdb")),

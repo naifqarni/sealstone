@@ -260,6 +260,8 @@ plan).
 | `POST /signup/start`, `/signup/finish` | none | OPAQUE registration; identity, `password_wrap`, recovery bundle, device, personal space genesis → session |
 | `POST /login/start`, `/login/finish` | none | OPAQUE login (+ device id) → session cookie, `SessionInfo` (server answers for unknown usernames too) |
 | `GET /session`, `POST /logout`, `GET /sessions`, `DELETE /sessions/{id}` | session | session management |
+| `GET /history?before=&limit=` | device | sign-in history, sealed to the account key (`core::history`) |
+| `GET /history?before=&limit=` | device | sign-in history, sealed to the account key (`core::history`) |
 | `POST /reauth/start`, `/reauth/finish` | session | re-check the password → single-use challenge |
 | `POST /password/start`, `/password/finish` | session + challenge + account signature | re-register OPAQUE; new `password_wrap` |
 | `POST /recovery/start`, `/recovery/register-start`, `/recovery/register-finish` | challenge + signature (start: current account key; finish: the new key, in a recovery-signed version) | account recovery: logs the new version, stores bundles, drops every session and every device not listed |

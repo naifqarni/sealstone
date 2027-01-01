@@ -102,6 +102,13 @@ pub struct Config {
     #[arg(long, env = "SEALSTONE_AUTH_RATE_PER_MIN", default_value_t = 120)]
     pub auth_rate_per_min: u32,
 
+    /// Failed sign-ins one client address may have outstanding, across all
+    /// usernames, before new browsers there must wait; one clears every 2
+    /// minutes and a successful sign-in clears its own. Stops one address
+    /// trying a common password on many accounts. 0 turns it off.
+    #[arg(long, env = "SEALSTONE_SIGNIN_FAILURES_PER_IP", default_value_t = 30)]
+    pub signin_failures_per_ip: u32,
+
     /// Reverse proxies whose X-Forwarded-For is believed (CIDRs, comma separated).
     /// Empty: the TCP peer address is the client address.
     #[arg(long, env = "SEALSTONE_TRUSTED_PROXIES", default_value = "", value_delimiter = ',')]
