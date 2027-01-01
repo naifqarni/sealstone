@@ -60,7 +60,10 @@ async fn call(o: &JsValue, method: &str, args: &Array) -> Option<JsValue> {
 /// Registers the download service worker (once per page load; the browser
 /// keeps it, and checks for a new version each time without its cache).
 pub fn register() {
-    if !supported() {
+    // The extension's own background service worker does this job
+    // (extension/bg.js loads dl/sw.js), and extension pages can't register
+    // another one.
+    if !supported() || crate::is_extension() {
         return;
     }
     leptos::task::spawn_local(async {

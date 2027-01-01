@@ -126,20 +126,29 @@ impl FromRequestParts<AppState> for Session {
 /// The live session named by the request's cookie, if any.
 pub async fn resolve(state: &AppState, headers: &HeaderMap) -> Result<Option<Session>, ApiError> {
     let Some(token) = read_cookie(headers, cookie_name(state)) else { return Ok(None) };
+    lookup(state, "s.token_hash = $1", &token_hash(&token)[..]).await
+}
+
+/// The live session with this id (an event-stream ticket names it).
+pub async fn resolve_id(state: &AppState, id: Uuid) -> Result<Option<Session>, ApiError> {
+    lookup(state, "s.id = $1", id).await
+}
+
+async fn lookup<'a, K>(state: &AppState, by: &'static str, key: K) -> Result<Option<Session>, ApiError>
+where
+    K: 'a + Send + sqlx::Encode<'a, sqlx::Postgres> + sqlx::Type<sqlx::Postgres>,
+{
     let idle = state.cfg.session_idle().as_secs() as i64;
     type Row = (Uuid, i64, String, Vec<u8>, Option<Vec<u8>>, i64);
-    let row: Option<Row> = sqlx::query_as(
+    let sql = format!(
         "SELECT s.id, s.account_id, a.username, a.sign_pk, s.device_id,
                 EXTRACT(EPOCH FROM (now() - s.last_seen_at))::BIGINT
            FROM sessions s JOIN accounts a ON a.id = s.account_id
-          WHERE s.token_hash = $1 AND s.expires_at > now()
+          WHERE {by} AND s.expires_at > now()
             AND s.last_seen_at > now() - make_interval(secs => $2)
-            AND NOT a.disabled",
-    )
-    .bind(&token_hash(&token)[..])
-    .bind(idle as f64)
-    .fetch_optional(&state.db)
-    .await?;
+            AND NOT a.disabled"
+    );
+    let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(sql)).bind(key).bind(idle as f64).fetch_optional(&state.db).await?;
     let Some((id, account_id, username, sign_pk, device, since)) = row else {
         return Ok(None);
     };
@@ -167,7 +176,7 @@ pub async fn csrf_layer(axum::extract::State(state): axum::extract::State<AppSta
         let has_header = h.get(CSRF_HEADER).is_some_and(|v| v.as_bytes() == b"1");
         let origin_ok = match h.get(header::ORIGIN) {
             None => true,
-            Some(o) => o.as_bytes() == state.cfg.public_origin.as_bytes(),
+            Some(o) => state.cfg.origin_allowed(o.as_bytes()),
         };
         let site_ok = match h.get("sec-fetch-site") {
             None => true,

@@ -1,0 +1,4 @@
+# Sealstone browser extension releases (docs/EXTENSION.md).
+# One line per release, added in a commit on main when it is published:
+# version  commit  server  rustc  trunk  sha256 of sealstone-extension-<version>.files.txt
+# Nothing has been published in a store yet.

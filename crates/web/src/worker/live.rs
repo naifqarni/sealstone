@@ -20,10 +20,31 @@ thread_local! {
 }
 
 fn url() -> Option<String> {
+    if let Some(o) = crate::API_ORIGIN {
+        let (scheme, host) = match o.split_once("://")? {
+            ("https", h) => ("wss", h),
+            ("http", h) => ("ws", h),
+            _ => return None,
+        };
+        return Some(format!("{scheme}://{host}/api/v1/events"));
+    }
     let scope: web_sys::WorkerGlobalScope = js_sys::global().unchecked_into();
     let loc = scope.location();
     let scheme = if loc.protocol() == "https:" { "wss" } else { "ws" };
     Some(format!("{scheme}://{}/api/v1/events", loc.host()))
+}
+
+/// The extension's stream carries no cookie (browsers send no SameSite
+/// cookie on an extension page's WebSocket), so it asks the server for a
+/// 30-second ticket first and offers it as a subprotocol, beside the one
+/// the server answers with.
+async fn protocols() -> Option<js_sys::Array> {
+    use sealstone_core::client::Transport;
+    let t = super::transport::Fetch::new().post("/events/ticket", Vec::new()).await.ok()?;
+    if t.len() != 72 {
+        return None;
+    }
+    Some(js_sys::Array::of2(&"sealstone.v1".into(), &format!("sealstone-ticket.{}", hex::encode(t)).into()))
 }
 
 /// Opens the stream (closing any old one). Called once a session is open.
@@ -48,8 +69,25 @@ fn connect(generation: u32) {
     if GENERATION.with(|g| g.get()) != generation {
         return;
     }
+    if !crate::is_extension() {
+        return open(generation, None);
+    }
+    wasm_bindgen_futures::spawn_local(async move {
+        match protocols().await {
+            Some(p) if GENERATION.with(|g| g.get()) == generation => open(generation, Some(p)),
+            Some(_) => {}
+            None => retry(generation),
+        }
+    });
+}
+
+fn open(generation: u32, protocols: Option<js_sys::Array>) {
     let Some(u) = url() else { return };
-    let Ok(ws) = web_sys::WebSocket::new(&u) else { return retry(generation) };
+    let ws = match &protocols {
+        Some(p) => web_sys::WebSocket::new_with_str_sequence(&u, p),
+        None => web_sys::WebSocket::new(&u),
+    };
+    let Ok(ws) = ws else { return retry(generation) };
     ws.set_binary_type(web_sys::BinaryType::Arraybuffer);
     let onmessage = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |e: web_sys::MessageEvent| {
         FAILURES.with(|f| f.set(0));

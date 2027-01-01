@@ -3,6 +3,15 @@ use std::rc::Rc;
 
 fn main() {
     console_error_panic_hook::set_once();
+    if sealstone_web::is_extension() {
+        // The toolbar button opens /index.html; the screens live at /.
+        if let Some(w) = web_sys::window()
+            && w.location().pathname().as_deref() == Ok("/index.html")
+            && let Ok(h) = w.history()
+        {
+            let _ = h.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some("/"));
+        }
+    }
     if sealstone_web::trusted::install().is_err() {
         web_sys::console::error_1(&"Trusted Types policy could not be installed".into());
     }

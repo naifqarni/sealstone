@@ -30,6 +30,8 @@ pub struct Inner {
     pub served: tokio::sync::watch::Sender<u64>,
     /// Open event streams per account.
     pub streams: dashmap::DashMap<i64, usize>,
+    /// Event-stream ticket nonces already used, with their expiry (unix s).
+    pub used_tickets: dashmap::DashMap<[u8; 16], u64>,
 }
 
 impl std::ops::Deref for AppState {

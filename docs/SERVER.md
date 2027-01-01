@@ -396,6 +396,7 @@ Set these in `deploy/.env`, then run `docker compose up -d`:
 | `SEALSTONE_AUDITOR_TOKENS` | generated | Bearer tokens that let auditing witnesses read the log's leaves. At least 32 characters each. |
 | `SEALSTONE_TRUSTED_PROXIES` | `172.31.250.0/24` | See [Behind an existing proxy](#behind-an-existing-proxy) |
 | `SEALSTONE_STORAGE` | `/data/blobs` | Or `s3://bucket/prefix`, with `AWS_*` |
+| `SEALSTONE_EXTENSION_ORIGINS` | empty | The browser extension builds for this server, comma separated, each `chrome-extension://<id>`. See [EXTENSION.md](EXTENSION.md). |
 
 `SEALSTONE_GEOIP_DB` and `SEALSTONE_GEOIP_SOURCE` (see
 [Sign-in history and logs](#sign-in-history-and-logs)),

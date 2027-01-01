@@ -118,6 +118,12 @@ pub struct Config {
     #[arg(long, env = "SEALSTONE_WEB_DIR")]
     pub web_dir: Option<PathBuf>,
 
+    /// Origins of the Sealstone browser extension builds made for this server
+    /// (docs/EXTENSION.md), comma separated, each `chrome-extension://<id>`.
+    /// Their requests are let through the cross-site checks like the public
+    /// origin's. Empty: only the website works.
+    #[arg(long, env = "SEALSTONE_EXTENSION_ORIGINS", default_value = "", value_delimiter = ',')]
+    pub extension_origins: Vec<String>,
     /// An IP location database in MaxMind DB format (.mmdb: DB-IP Lite,
     /// GeoLite2, IPinfo Lite...) for the rough place shown in each
     /// person's sign-in history. Read from disk; addresses never leave the
@@ -194,6 +200,13 @@ impl Config {
             .collect()
     }
 
+    /// Whether a browser Origin header names this server's own web app or one
+    /// of its extension builds. Compared byte for byte: browsers send origins
+    /// serialized, and nothing else may pass.
+    pub fn origin_allowed(&self, origin: &[u8]) -> bool {
+        origin == self.public_origin.as_bytes() || self.extension_origins.iter().map(|e| e.trim()).any(|e| !e.is_empty() && e.as_bytes() == origin)
+    }
+
     /// Whether cookies get the Secure attribute and the `__Host-` prefix.
     pub fn secure_cookies(&self) -> bool {
         !self.insecure_dev
@@ -234,8 +247,20 @@ impl Config {
             anyhow::bail!("session timeouts must be at least 1");
         }
         self.trusted_proxy_nets()?;
+        for e in self.extension_origins.iter().map(|e| e.trim()).filter(|e| !e.is_empty()) {
+            if !is_extension_origin(e) {
+                anyhow::bail!("SEALSTONE_EXTENSION_ORIGINS: {e:?} must be chrome-extension:// and the 32-letter extension id (a to p)");
+            }
+        }
         Ok(())
     }
+}
+
+/// `chrome-extension://` plus a Chromium extension id: 32 letters a to p
+/// (the first 128 bits of the SHA-256 of the extension's public key). Firefox
+/// gives each install its own random origin, so it can't be listed here.
+pub fn is_extension_origin(s: &str) -> bool {
+    s.strip_prefix("chrome-extension://").is_some_and(|id| id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b)))
 }
 
 #[cfg(test)]
@@ -249,12 +274,26 @@ mod tests {
         cfg: Config,
     }
 
+    #[test]
+    fn extension_origins() {
+        use super::is_extension_origin as ok;
+        assert!(ok("chrome-extension://abcdefghijklmnopabcdefghijklmnop"));
+        assert!(!ok("chrome-extension://abcdefghijklmnopabcdefghijklmnoq"));
+        assert!(!ok("chrome-extension://abcdefghijklmnopabcdefghijklmno"));
+        assert!(!ok("chrome-extension://abcdefghijklmnopabcdefghijklmnop/"));
+        assert!(!ok("chrome-extension://ABCDEFGHIJKLMNOPABCDEFGHIJKLMNOP"));
+        assert!(!ok("moz-extension://abcdefghijklmnopabcdefghijklmnop"));
+        assert!(!ok("https://abcdefghijklmnopabcdefghijklmnop"));
+        assert!(!ok("*"));
+        assert!(!ok(""));
+    }
+
     /// Compose passes `${VAR:-}` as an empty value: every optional setting
     /// must start with one, not stop the server.
     #[test]
     fn empty_optional_values_start() {
         let base = ["x", "--database-url", "postgres://x", "--public-origin", "https://d.example", "--log-origin", "d.example/log", "--witness-quorum", "0"];
-        let empty = ["--geoip-db", "", "--geoip-source", "", "--auditors", "", "--auditor-tokens", "", "--trusted-proxies", ""];
+        let empty = ["--geoip-db", "", "--geoip-source", "", "--auditors", "", "--auditor-tokens", "", "--trusted-proxies", "", "--extension-origins", ""];
         let c = Cli::try_parse_from(base.iter().chain(empty.iter())).unwrap().cfg;
         assert!(c.geoip_path().is_none());
         c.validate().unwrap();
