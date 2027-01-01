@@ -16,7 +16,7 @@ use tower_http::trace::TraceLayer;
 
 use crate::config::limits;
 use crate::state::AppState;
-use crate::{auth, blobs, devices, events, identities, limits as rate, log, session, spaces};
+use crate::{auth, blobs, devices, events, history, identities, limits as rate, log, session, spaces};
 
 /// Content-Security-Policy for the web app: only our own scripts, WASM
 /// allowed, nothing inline, no framing, no plugins.
@@ -41,6 +41,7 @@ pub fn router(state: AppState) -> Router {
         .route("/session/reload-secret", get(auth::reload_secret))
         .route("/sessions", get(auth::list_sessions))
         .route("/sessions/{id}", axum::routing::delete(auth::revoke_session))
+        .route("/history", get(history::list))
         .route("/reauth/start", post(auth::reauth_start))
         .route("/reauth/finish", post(auth::reauth_finish))
         .route("/password/start", post(auth::password_start))

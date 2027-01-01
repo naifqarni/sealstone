@@ -11,6 +11,7 @@ pub mod config;
 pub mod devices;
 pub mod error;
 pub mod events;
+pub mod history;
 pub mod identities;
 pub mod keys;
 pub mod limits;
@@ -38,6 +39,10 @@ pub async fn build_state(cfg: config::Config) -> anyhow::Result<state::AppState>
     let blobs = storage::BlobStore::from_config(&cfg.storage)?;
     let cookie = if cfg.secure_cookies() { session::COOKIE_SECURE } else { session::COOKIE_DEV };
     let limits = Arc::new(limits::Limiters::new(cfg.trusted_proxy_nets()?, cfg.auth_rate_per_min).with_session_cookie(cookie));
+    let geoip = match &cfg.geoip_db {
+        Some(p) => history::GeoIp::open(p, &cfg.geoip_source)?,
+        None => history::GeoIp::none(),
+    };
     let (events, _) = tokio::sync::broadcast::channel(4096);
     let state = state::AppState(Arc::new(state::Inner {
         cfg,
@@ -45,6 +50,7 @@ pub async fn build_state(cfg: config::Config) -> anyhow::Result<state::AppState>
         keys,
         blobs,
         limits,
+        geoip,
         events,
         log_grew: tokio::sync::Notify::new(),
         log: crate::logmap::LogMap::default(),
@@ -87,6 +93,9 @@ pub fn spawn_background(state: &state::AppState) {
             st.limits.shrink();
             if let Err(e) = session::sweep(&st).await {
                 tracing::warn!(error = %e, "session sweep failed");
+            }
+            if let Err(e) = history::sweep(&st).await {
+                tracing::warn!(error = %e, "sign-in history sweep failed");
             }
         }
     });

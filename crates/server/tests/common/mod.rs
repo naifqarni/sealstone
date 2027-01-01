@@ -75,11 +75,13 @@ pub struct Opts {
     pub witnesses: usize,
     pub quorum: usize,
     pub auth_rate: u32,
+    /// Whose X-Forwarded-For is believed (tests of client addresses).
+    pub trusted_proxies: Vec<String>,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { signup: SignupMode::Open, quota_mib: 1024, witnesses: 2, quorum: 2, auth_rate: 10_000 }
+        Opts { signup: SignupMode::Open, quota_mib: 1024, witnesses: 2, quorum: 2, auth_rate: 10_000, trusted_proxies: vec![] }
     }
 }
 
@@ -138,8 +140,10 @@ impl TestServer {
             session_idle_min: 30,
             session_max_hours: 12,
             auth_rate_per_min: o.auth_rate,
-            trusted_proxies: vec![],
+            trusted_proxies: o.trusted_proxies.clone(),
             web_dir: None,
+            geoip_db: Some(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/GeoIP2-City-Test.mmdb")),
+            geoip_source: "MaxMind test data".into(),
             insecure_dev: true,
         };
         let state = sealstone_server::build_state(cfg).await.unwrap();
@@ -166,6 +170,16 @@ impl TestServer {
 
     pub fn device(&self) -> TestDevice {
         TestDevice::new(&self.base)
+    }
+
+    /// A browser that says it is `user_agent` and, through a trusted proxy
+    /// (Opts::trusted_proxies has 127.0.0.1), comes from `ip`.
+    pub fn device_at(&self, ip: &str, user_agent: &str) -> TestDevice {
+        let mut h = reqwest::header::HeaderMap::new();
+        h.insert("x-forwarded-for", ip.parse().unwrap());
+        h.insert(reqwest::header::USER_AGENT, user_agent.parse().unwrap());
+        let http = reqwest::Client::builder().cookie_store(true).default_headers(h).build().unwrap();
+        TestDevice { http, base: self.base.clone() }
     }
 
     /// Waits until a witnessed checkpoint covers the whole log.

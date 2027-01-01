@@ -103,6 +103,16 @@ fn hex(b: &[u8]) -> String {
     hex::encode(b)
 }
 
+/// A page of [`Session::signin_history`].
+#[derive(Debug)]
+pub struct SigninHistory {
+    /// (record id, the record or why it doesn't open), newest first.
+    pub records: Vec<(u64, core::result::Result<crate::history::Event, Error>)>,
+    pub more: bool,
+    pub keep_days: u32,
+    pub place_source: String,
+}
+
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
@@ -740,6 +750,32 @@ impl Session {
     pub async fn revoke_session<T: Transport>(&self, t: &T, id: &[u8; 16]) -> Result<()> {
         t.delete(&format!("/sessions/{}", hex(id))).await?;
         Ok(())
+    }
+
+    /// One page of the sign-in history, newest first, opened with this
+    /// device's current or older account keys. Records sealed to a key the
+    /// device no longer holds (more key changes than it keeps) come back as
+    /// errors, so the app can say so rather than hide them.
+    pub async fn signin_history<T: Transport>(&self, t: &T, before: Option<u64>) -> Result<SigninHistory> {
+        let path = match before {
+            Some(b) => format!("/history?before={b}"),
+            None => "/history".to_string(),
+        };
+        let page: api::HistoryPage = fetch(t, &path).await?;
+        let username = &self.account.record.identity.username;
+        let keys: Vec<_> = self.keys.all().map(|k| (crate::history::key_id(&k.kem_pk()), k.kem())).collect();
+        let records = page
+            .items
+            .iter()
+            .map(|it| {
+                let opened = match keys.iter().find(|(id, _)| *id == it.key_id) {
+                    Some((_, k)) => crate::history::open(k, username, &it.sealed),
+                    None => Err(Error::BadKey),
+                };
+                (it.id, opened)
+            })
+            .collect();
+        Ok(SigninHistory { records, more: page.more, keep_days: page.keep_days, place_source: page.place_source })
     }
 
     // ----- devices and key rotation -------------------------------------------

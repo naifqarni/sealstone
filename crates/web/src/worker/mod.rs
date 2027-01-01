@@ -372,6 +372,48 @@ fn id32(s: &str) -> Result<[u8; 32], p::ClientError> {
     hex::decode(s).ok().and_then(|v| v.try_into().ok()).ok_or(p::ClientError::Other("bad id".into()))
 }
 
+/// The page's view of one opened (or unopenable) history record.
+fn signin_record(id: u64, r: Result<sealstone_core::history::Event, sealstone_core::Error>) -> p::SigninRecord {
+    use p::SigninKind as S;
+    use sealstone_core::history::Kind as H;
+    let Ok(e) = r else {
+        return p::SigninRecord { id, kind: S::Unreadable, at: 0, until: 0, count: 0, from: Vec::new(), user_agent: String::new(), session: None };
+    };
+    let kind = match e.kind {
+        H::SignUp => S::SignUp,
+        H::SignIn => S::SignIn,
+        H::PasswordNewBrowser => S::PasswordNewBrowser,
+        H::SignInNotFinished => S::SignInNotFinished,
+        H::SignInFailed => S::SignInFailed,
+        H::ReauthFailed => S::ReauthFailed,
+        H::ManyFailed => S::ManyFailed,
+        H::RecoveryCodeUsed => S::RecoveryCodeUsed,
+        H::Recovered => S::Recovered,
+        H::PasswordChanged => S::PasswordChanged,
+        H::DeviceRequested => S::DeviceRequested,
+        H::DeviceApproved => S::DeviceApproved,
+        H::KeysRotated => S::KeysRotated,
+        H::SessionEnded => S::SessionEnded,
+    };
+    p::SigninRecord {
+        id,
+        kind,
+        at: e.at,
+        until: e.until,
+        count: e.count,
+        from: e
+            .from
+            .into_iter()
+            .map(|o| {
+                let pl = o.place.unwrap_or_default();
+                p::SigninFrom { ip: o.ip, country: pl.country, region: pl.region, city: pl.city, count: o.count }
+            })
+            .collect(),
+        user_agent: e.user_agent,
+        session: e.session.map(hex::encode),
+    }
+}
+
 fn id16(s: &str) -> Result<[u8; 16], p::ClientError> {
     hex::decode(s).ok().and_then(|v| v.try_into().ok()).ok_or(p::ClientError::Other("bad id".into()))
 }
@@ -1029,6 +1071,18 @@ async fn run(t: &Fetch, cmd: Cmd) -> p::Result<Reply> {
                         .map(|x| p::Session { id: hex::encode(x.id), label: x.user_agent, started: x.created_at, last_seen: x.last_seen, this_one: x.current })
                         .collect(),
                 ))
+            })
+            .await
+        }
+        Cmd::SigninHistory { before } => {
+            with_session(async |s| {
+                let h = s.signin_history(t, before).await.map_err(map_err)?;
+                Ok(Reply::SigninHistory(p::SigninPage {
+                    records: h.records.into_iter().map(|(id, r)| signin_record(id, r)).collect(),
+                    more: h.more,
+                    keep_days: h.keep_days,
+                    place_source: h.place_source,
+                }))
             })
             .await
         }

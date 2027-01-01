@@ -49,6 +49,7 @@ pub fn Settings() -> impl IntoView {
                             <h2 class="settings-group" id="sg-security">{tr(K::SecurityGroup)}</h2>
                             <Devices/>
                             <Sessions/>
+                            <SigninHistory/>
                             <PasswordCard/>
                         </section>
                         <section class="settings-section" id="recovery" aria-labelledby="sg-recovery">
@@ -328,6 +329,252 @@ fn Sessions() -> impl IntoView {
                 title=Signal::derive(move || i.t(K::SignOutOthers).to_string())
                 body=Signal::derive(move || i.t(K::SignOutOthersBody).to_string())
                 busy=Signal::derive(move || all_busy.get())/>
+        </section>
+    }
+}
+
+/// "1 Jan 2027, 23:40" in the page's language: a security log needs the
+/// real time, not "3 days ago".
+fn exact_time(lang: Lang, secs: u64) -> String {
+    let locales = js_sys::Array::of1(&lang.code().into());
+    let opts = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&opts, &"dateStyle".into(), &"medium".into());
+    let _ = js_sys::Reflect::set(&opts, &"timeStyle".into(), &"short".into());
+    if lang == Lang::Ar {
+        let _ = js_sys::Reflect::set(&opts, &"numberingSystem".into(), &"arab".into());
+    }
+    let dtf = js_sys::Intl::DateTimeFormat::new(&locales, &opts);
+    let d = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(secs as f64 * 1000.0));
+    dtf.format().call1(&dtf, &d).ok().and_then(|v| v.as_string()).unwrap_or_default()
+}
+
+/// A country's name from its ISO code, in the page's language (the
+/// browser's own list); the code itself if the browser has none.
+fn country_name(lang: Lang, code: &str) -> String {
+    use wasm_bindgen::JsCast;
+    if code.len() != 2 || !code.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return String::new();
+    }
+    let name = (|| {
+        let intl = js_sys::Reflect::get(&js_sys::global(), &"Intl".into()).ok()?;
+        let ctor: js_sys::Function = js_sys::Reflect::get(&intl, &"DisplayNames".into()).ok()?.dyn_into().ok()?;
+        let opts = js_sys::Object::new();
+        js_sys::Reflect::set(&opts, &"type".into(), &"region".into()).ok()?;
+        let args = js_sys::Array::of2(&js_sys::Array::of1(&lang.code().into()), &opts);
+        let dn = js_sys::Reflect::construct(&ctor, &args).ok()?;
+        let of: js_sys::Function = js_sys::Reflect::get(&dn, &"of".into()).ok()?.dyn_into().ok()?;
+        of.call1(&dn, &code.to_ascii_uppercase().into()).ok()?.as_string()
+    })();
+    name.unwrap_or_else(|| code.to_ascii_uppercase())
+}
+
+/// "Riyadh, Riyadh Region, Saudi Arabia" (parts the database didn't know are left out).
+fn place_text(lang: Lang, f: &crate::client::SigninFrom) -> String {
+    let country = country_name(lang, &f.country);
+    let mut parts: Vec<&str> = Vec::new();
+    for p in [f.city.as_str(), f.region.as_str(), country.as_str()] {
+        if !p.is_empty() && !parts.contains(&p) {
+            parts.push(p);
+        }
+    }
+    parts.join(if lang == Lang::Ar { "، " } else { ", " })
+}
+
+fn signin_title(k: crate::client::SigninKind) -> K {
+    use crate::client::SigninKind as S;
+    match k {
+        S::SignUp => K::HistSignUp,
+        S::SignIn => K::HistSignIn,
+        S::PasswordNewBrowser => K::HistNewBrowser,
+        S::SignInNotFinished => K::HistNotFinished,
+        S::SignInFailed => K::HistFailed,
+        S::ReauthFailed => K::HistReauthFailed,
+        S::ManyFailed => K::HistManyFailed,
+        S::RecoveryCodeUsed => K::HistRecoveryCode,
+        S::Recovered => K::HistRecovered,
+        S::PasswordChanged => K::HistPasswordChanged,
+        S::DeviceRequested => K::HistDeviceRequested,
+        S::DeviceApproved => K::HistDeviceApproved,
+        S::KeysRotated => K::HistKeysRotated,
+        S::SessionEnded => K::HistSessionEnded,
+        S::Unreadable => K::HistUnreadable,
+    }
+}
+
+/// Where and when the account was used: each record sealed by the server to
+/// the account key and opened here. Sign out a session that's still on.
+#[component]
+fn SigninHistory() -> impl IntoView {
+    use crate::client::{SigninKind, SigninRecord};
+    let app = use_app();
+    let i = use_i18n();
+    let toasts = expect_context::<Toasts>();
+    let records = RwSignal::new(Vec::<SigninRecord>::new());
+    let more = RwSignal::new(false);
+    let loading = RwSignal::new(true);
+    let error = RwSignal::new(None::<String>);
+    let meta = RwSignal::new((90u32, String::new()));
+    // Sessions still on (id -> this browser?), to offer "Sign out".
+    let live = RwSignal::new(Vec::<(String, bool)>::new());
+    let ending = RwSignal::new(Vec::<String>::new());
+
+    let load = {
+        let app = app.clone();
+        move |before: Option<u64>| {
+            let app = app.clone();
+            loading.set(true);
+            error.set(None);
+            leptos::task::spawn_local(async move {
+                if before.is_none() {
+                    if let Ok(v) = app.client().sessions().await {
+                        live.try_set(v.into_iter().map(|s| (s.id, s.this_one)).collect());
+                    }
+                }
+                match app.client().signin_history(before).await {
+                    Ok(p) => {
+                        records.try_update(|r| {
+                            if before.is_none() {
+                                r.clear();
+                            }
+                            r.extend(p.records);
+                        });
+                        more.try_set(p.more);
+                        meta.try_set((p.keep_days, p.place_source));
+                    }
+                    Err(e) => {
+                        error.try_set(Some(err_text(i, &e)));
+                    }
+                }
+                loading.try_set(false);
+            });
+        }
+    };
+    let load = StoredValue::new(load);
+    load.with_value(|f| f(None));
+
+    let end = {
+        let app = app.clone();
+        move |id: String| {
+            if ending.get_untracked().contains(&id) {
+                return;
+            }
+            ending.update(|v| v.push(id.clone()));
+            let app = app.clone();
+            leptos::task::spawn_local(async move {
+                match app.client().end_session(&id).await {
+                    Ok(()) => {
+                        toasts.push(i.t(K::SignedOutThere).into(), false);
+                        live.try_update(|v| v.retain(|(s, _)| *s != id));
+                    }
+                    Err(e) => {
+                        toasts.push(err_text(i, &e), true);
+                    }
+                }
+                ending.try_update(|v| v.retain(|x| *x != id));
+            });
+        }
+    };
+    let end = StoredValue::new(end);
+
+    let row = move |r: SigninRecord| {
+        let lang = i.lang.get();
+        let failed = r.kind.is_failure();
+        let unreadable = r.kind == SigninKind::Unreadable;
+        let title = if r.kind == SigninKind::ManyFailed {
+            i.f(K::HistManyFailed, &[&crate::i18n::digits(lang, &r.count.to_string())])
+        } else {
+            i.t(signin_title(r.kind)).to_string()
+        };
+        let browser = (!r.user_agent.is_empty()).then(|| super::agent::label(&r.user_agent));
+        let icon = if failed {
+            Icon::Alert
+        } else if unreadable {
+            Icon::Lock
+        } else if matches!(r.kind, SigninKind::SignIn | SigninKind::PasswordNewBrowser | SigninKind::SignUp | SigninKind::Recovered) {
+            device_icon(browser.as_deref().unwrap_or(""))
+        } else {
+            Icon::Shield
+        };
+        let when_text = if unreadable {
+            String::new()
+        } else if r.until > r.at + 60 {
+            format!("{} – {}", exact_time(lang, r.at), exact_time(lang, r.until))
+        } else {
+            exact_time(lang, r.at)
+        };
+        let many = r.kind == SigninKind::ManyFailed;
+        let from: Vec<_> = r
+            .from
+            .iter()
+            .map(|f| {
+                let place = place_text(lang, f);
+                let mut t = f.ip.clone();
+                if !place.is_empty() {
+                    t = format!("{t} · {place}");
+                }
+                if many {
+                    t = format!("{t} ({})", crate::i18n::digits(lang, &f.count.to_string()));
+                }
+                t
+            })
+            .collect();
+        let session = r.session.clone().and_then(|id| live.with(|v| v.iter().find(|(s, _)| *s == id).cloned()));
+        let label = browser.clone().unwrap_or_default();
+        view! {
+            <li class:failed=failed class:unreadable=unreadable>
+                <span class="row-icon"><I icon=icon/></span>
+                <div>
+                    <p class="strong">{title}{matches!(session, Some((_, true))).then(|| view! { <span class="tag">{tr(K::ThisBrowser)}</span> })}</p>
+                    {if unreadable {
+                        view! { <p class="muted small">{tr(K::HistUnreadableBody)}</p> }.into_any()
+                    } else {
+                        view! {
+                            <p class="small hist-from" dir="ltr">{from.into_iter().map(|t| view! { <span>{t}</span> }).collect_view()}</p>
+                            <p class="muted small">{browser.map(|b| format!("{b} · ")).unwrap_or_default()}<time>{when_text}</time></p>
+                        }.into_any()
+                    }}
+                </div>
+                {match session {
+                    Some((id, false)) => {
+                        let id2 = id.clone();
+                        Some(view! {
+                            <button class="secondary small" aria-label=move || i.f(K::SignOutAria, &[&label])
+                                disabled=move || ending.get().contains(&id2)
+                                on:click=move |_| end.with_value(|f| f(id.clone()))>{tr(K::SignOutThere)}</button>
+                        })
+                    }
+                    _ => None,
+                }}
+            </li>
+        }
+    };
+
+    view! {
+        <section class="card" id="signin-history">
+            <h3 class="card-title">{tr(K::SigninHistory)}</h3>
+            <p class="muted">{move || i.f(K::SigninHistoryHelp, &[&crate::i18n::digits(i.lang.get(), &meta.get().0.to_string())])}</p>
+            {move || error.get().map(|e| view! { <p class="error-text">{e}</p> })}
+            {move || {
+                let v = records.get();
+                if v.is_empty() && loading.get() {
+                    view! { <Spinner/> }.into_any()
+                } else if v.is_empty() && error.get().is_none() {
+                    view! { <p class="muted small">{tr(K::HistEmpty)}</p> }.into_any()
+                } else {
+                    view! { <ul class="session-list hist-list">{v.into_iter().map(row).collect_view()}</ul> }.into_any()
+                }
+            }}
+            {move || (more.get() && !records.get().is_empty()).then(|| view! {
+                <button class="secondary" disabled=move || loading.get()
+                    on:click=move |_| {
+                        let last = records.get_untracked().last().map(|r| r.id);
+                        load.with_value(|f| f(last));
+                    }>{tr(K::HistOlder)}</button>
+            })}
+            <p class="muted small hist-note">
+                {tr(K::HistNote)}
+                {move || { let s = meta.get().1; (!s.is_empty()).then(|| format!(" {s}.")) }}
+            </p>
         </section>
     }
 }

@@ -47,20 +47,18 @@ pub async fn create(
     account_id: i64,
     device: Option<[u8; 16]>,
     user_agent: &str,
-    ip: &str,
 ) -> Result<NewSession, ApiError> {
     let token = crypto::random::<32>();
     let id = Uuid::new_v4();
     let expires = OffsetDateTime::now_utc() + state.cfg.session_max();
     let ua: String = user_agent.chars().filter(|c| !c.is_control()).take(200).collect();
-    sqlx::query("INSERT INTO sessions (id, token_hash, account_id, device_id, expires_at, user_agent, ip) VALUES ($1,$2,$3,$4,$5,$6,$7)")
+    sqlx::query("INSERT INTO sessions (id, token_hash, account_id, device_id, expires_at, user_agent) VALUES ($1,$2,$3,$4,$5,$6)")
         .bind(id)
         .bind(&token_hash(&token)[..])
         .bind(account_id)
         .bind(device.map(|d| d.to_vec()))
         .bind(expires)
         .bind(ua)
-        .bind(ip)
         .execute(&mut *tx)
         .await?;
     // Keep at most N sessions per account: drop the oldest.
@@ -187,11 +185,11 @@ pub async fn csrf_layer(axum::extract::State(state): axum::extract::State<AppSta
     next.run(req).await
 }
 
-/// Removes expired sessions and stale login attempts; run periodically.
+/// Removes expired sessions and stale challenges; run periodically.
+/// Stale login attempts are `history::sweep`'s (they are failed tries).
 pub async fn sweep(state: &AppState) -> anyhow::Result<()> {
     let idle = state.cfg.session_idle().as_secs() as f64;
     sqlx::query("DELETE FROM sessions WHERE expires_at <= now() OR last_seen_at <= now() - make_interval(secs => $1)").bind(idle).execute(&state.db).await?;
-    sqlx::query("DELETE FROM login_attempts WHERE expires_at <= now()").execute(&state.db).await?;
     sqlx::query("DELETE FROM pending_registrations WHERE expires_at <= now()").execute(&state.db).await?;
     sqlx::query("DELETE FROM device_requests WHERE expires_at <= now()").execute(&state.db).await?;
     sqlx::query("DELETE FROM recovery_challenges WHERE expires_at <= now()").execute(&state.db).await?;
