@@ -315,9 +315,6 @@ async fn opaque_login_start(
     state.limits.failures.check(&req.username, ip.0, known_device)?;
     state.limits.failures_per_ip.check(ip.0, known_device)?;
     state.limits.failures.failed(&req.username, ip.0);
-    // Known devices are charged too (never refused), so every refund below
-    // pairs with a charge.
-    state.limits.failures_per_ip.charge(ip.0);
     let row: Option<(i64, Vec<u8>)> =
         sqlx::query_as("SELECT id, opaque_file FROM accounts WHERE username = $1 AND NOT disabled").bind(&req.username).fetch_optional(&state.db).await?;
     let (account_id, file) = match row {
@@ -330,6 +327,9 @@ async fn opaque_login_start(
     let params = ServerLoginParameters { context: Some(cauth::CONTEXT), identifiers: cauth::identifiers(&req.username, server_id(state)) };
     let r = ServerLogin::start(&mut cauth::rng(), &state.keys.opaque, file, msg, req.username.as_bytes(), params).map_err(opaque_err)?;
     let login_id = crypto::random::<16>();
+    // Known devices are charged too (never refused); the refund on success
+    // goes back to exactly this charge.
+    state.limits.failures_per_ip.charge(ip.0, login_id);
     let expires = OffsetDateTime::now_utc() + time::Duration::seconds(limits::LOGIN_ATTEMPT_TTL_SECS);
     sqlx::query("INSERT INTO login_attempts (id, username, account_id, state, purpose, session_id, expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7)")
         .bind(&login_id[..])
@@ -362,11 +362,12 @@ async fn opaque_login_finish(state: &AppState, ip: &ClientIp, req: &api::LoginFi
     let params = ServerLoginParameters { context: Some(cauth::CONTEXT), identifiers: cauth::identifiers(&username, server_id(state)) };
     let ok = server_login.finish(fin, params).is_ok();
     let Some(account_id) = account_id.filter(|_| ok) else {
+        state.limits.failures_per_ip.forget(&req.login_id);
         audit(&state.db, account_id, if purpose == "reauth" { "reauth_failed" } else { "login_failed" }, ip, "").await;
         return Err(ApiError::Unauthorized);
     };
     state.limits.failures.succeeded(&username, ip.0);
-    state.limits.failures_per_ip.refund(ip.0);
+    state.limits.failures_per_ip.refund(&req.login_id);
     Ok((account_id, username))
 }
 

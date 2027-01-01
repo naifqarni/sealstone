@@ -166,14 +166,23 @@ is written to disk for it.
 | Any address without a valid session | 1,200 requests a minute (bursts of 300) |
 | A signed-in account | 6,000 requests a minute (bursts of 1,000); an office behind one address still shares no budget |
 | Any address, signed in or not | 30,000 requests a minute, as a ceiling |
-| Requests in progress at once | 64 per account, 64 per address without a session, 1,024 in all (then `503` at once, never a queue) |
+| Requests in progress at once | 64 per account, 64 per address without a session (128 per IPv6 /48), then `429`; 1,024 in all, then `503` at once, never a queue |
 | Sign-up, sign-in and recovery | 120 requests a minute per address (`SEALSTONE_AUTH_RATE_PER_MIN`) |
-| Failed sign-ins, any username | 30 outstanding per address, then one every 2 minutes (`SEALSTONE_SIGNIN_FAILURES_PER_IP`). Stops one address trying a common password on many accounts. Successful sign-ins don't count, and browsers that signed in to that account before are never held back, so an office isn't locked out. |
+| Failed sign-ins, any username | 30 outstanding per address (120 per IPv6 /48), then one every 2 minutes (`SEALSTONE_SIGNIN_FAILURES_PER_IP`). Stops one address trying a common password on many accounts. Successful sign-ins don't count, and browsers that signed in to that account before skip this limit (the two below still apply). |
 | Failed sign-ins, one username | 10 per address and 100 from everywhere per 15 minutes; browsers that signed in to it before skip the second |
 | Any request | 60 s to finish; bodies capped per route |
 
 IPv6 addresses are counted by `/64`. Refused requests get `429` with
 `Retry-After`, and the web app waits and retries.
+
+Limits by address have one cost: people who share an address (an office,
+a university, a mobile carrier's shared addresses) share them too. Someone
+there who floods sign-ins with made-up names holds back, for a few minutes
+after they stop, everyone there signing in from a new browser: a private
+window, cleared cookies, or any browser after a password change or
+recovery. Browsers already signed in, and those that signed in to the
+account before, carry on. Raise `SEALSTONE_SIGNIN_FAILURES_PER_IP` for
+such a network, or set it to `0` to rely on the per-username limits alone.
 
 **2. Many addresses, or a flood of connections.** Refuse what you can in
 the proxy in front, so it never reaches Sealstone. nginx has the tools built
@@ -192,7 +201,7 @@ map $sealstone_trusted $sealstone_limit_key {
     1 "";                  # an empty key is not counted
 }
 limit_req_zone  $sealstone_limit_key zone=sealstone_req:10m rate=100r/s;
-limit_conn_zone $sealstone_limit_key zone=sealstone_conn:10m;
+limit_conn_zone $sealstone_limit_key zone=sealstone_conn:32m;
 
 # in Sealstone's server block
 limit_req  zone=sealstone_req burst=2000 nodelay;
@@ -207,14 +216,19 @@ and the server's own limits above are the tighter ones. Over HTTP/2, nginx
 counts every request in progress as a connection, so 256 covers one
 address's open pages, uploads (3 at a time per tab) and live updates. If a
 large office hits it, add its range to the `geo` block rather than raising
-the limit for everyone. Each 10 MB zone holds about 160,000 addresses and
-drops the oldest when full. Also keep `client_header_timeout 15s` (see
+the limit for everyone. A 10 MB zone holds about 160,000 addresses. When
+the `limit_req` zone is full nginx drops the oldest, but when the
+`limit_conn` zone is full it refuses every new request, so the example
+gives that one 32 MB. nginx counts each IPv6 address on its own (the
+server counts by `/64`), so these two limits do little against a single
+IPv6 host; the server's own limits still apply. Also keep `client_header_timeout 15s` (see
 above), and keep nginx up to date: releases since 1.25.3 cut off HTTP/2
 "rapid reset" floods.
 
 The bundled Caddy has no rate limiting without a custom build, so it only
 sets short timeouts (`deploy/Caddyfile`), and the server's limits do the
-rest.
+rest. Those timeouts are global options: if you copy them into a Caddy
+that serves other sites too, they apply to those sites as well.
 
 **3. A large DDoS from thousands of machines.** This fills the server's
 network link before any software on it runs, so nothing in Sealstone or the
