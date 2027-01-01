@@ -332,8 +332,11 @@ mod tests {
             }
         }
         // Around 100 MB: the padded size hides the size to about 2 MiB.
-        let a = 100_000_000u64;
-        assert_eq!(seen(a), seen(padded_size(a) - 1));
+        // (Layout only: encrypting 200 MB would make the test slow.)
+        let (a, b) = (100_000_000u64, padded_size(100_000_000) - 1);
+        assert_eq!(padded_chunk_count(a).unwrap(), padded_chunk_count(b).unwrap());
+        assert!((0..padded_chunk_count(a).unwrap()).all(|i| padded_chunk_len(a, i) == padded_chunk_len(b, i)));
+        assert!(padded_size(a) - a < 2 << 20);
     }
 
     #[test]
@@ -390,10 +393,8 @@ mod tests {
         // Data may not follow padding, and no extra padding chunks.
         let mut bad = v.clone();
         bad.chunks.push(ChunkRef { blob: blobs[0].0, size: 0 });
-        let n = padded_chunk_count(bad.size).unwrap() as usize;
-        if bad.chunks.len() > n {
-            assert!(Decryptor::new(&bad).is_err());
-        }
+        assert_eq!(bad.chunks.len(), padded_chunk_count(bad.size).unwrap() as usize + 1);
+        assert!(Decryptor::new(&bad).is_err(), "one padding chunk too many");
         let mut bad = v.clone();
         bad.chunks[1].size = 0;
         bad.chunks[3].size = CHUNK_SIZE as u32;

@@ -1568,6 +1568,10 @@ async fn fetch_checked(
     .buffered(IN_FLIGHT);
     while let Some(bytes) = fetched.try_next().await.map_err(map_err)? {
         let chunk = dec.next_chunk(&bytes).map_err(|e| map_err(e.into()))?;
+        // Padding-only chunks (checked above) carry nothing to pass on.
+        if chunk.is_empty() {
+            continue;
+        }
         got += chunk.len() as f64;
         sink(chunk).await?;
         post(&Event::Progress { id, done: got / size }, None);
@@ -1899,6 +1903,8 @@ async fn upload(id: u32, ticket: u32, space: &str, parent: Option<String>, name:
     // them in order and is written only after every one has been stored.
     let r: p::Result<()> = async {
         let mut puts = FuturesOrdered::new();
+        let t = &t;
+        let put = |path: String, ct: Vec<u8>, len: u64| async move { t.put(&path, ct).await.map(|_| len) };
         loop {
             if at < size {
                 if tk.cancelled() {
@@ -1909,21 +1915,19 @@ async fn upload(id: u32, ticket: u32, space: &str, parent: Option<String>, name:
                 let buf = wasm_bindgen_futures::JsFuture::from(part.array_buffer()).await.map_err(|_| p::ClientError::Other("read".into()))?;
                 let bytes = Uint8Array::new(&buf).to_vec();
                 let (blob, ct) = enc.next_chunk(&bytes).map_err(|e| map_err(e.into()))?;
-                let path = blob_path(&sid, &blob);
-                let len = end - at;
-                let t = &t;
-                puts.push_back(async move { t.put(&path, ct).await.map(|_| len) });
+                puts.push_back(put(blob_path(&sid, &blob), ct, end - at));
                 at = end;
                 if puts.len() < IN_FLIGHT && at < size {
                     continue;
                 }
             } else if let Some(b) = enc.next_padding() {
+                if tk.cancelled() {
+                    return Err(p::ClientError::Cancelled);
+                }
                 // Padding-only chunks, so the server sees only the padded
                 // size (core content::padded_size).
                 let (blob, ct) = b.map_err(|e| map_err(e.into()))?;
-                let path = blob_path(&sid, &blob);
-                let t = &t;
-                puts.push_back(async move { t.put(&path, ct).await.map(|_| 0) });
+                puts.push_back(put(blob_path(&sid, &blob), ct, 0));
                 if puts.len() < IN_FLIGHT {
                     continue;
                 }

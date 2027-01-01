@@ -219,6 +219,32 @@ docker compose logs --tail 50 server witness
   redeploy the web app with it before the new settings go live.
 - Back up `data/keys` and `data/witness` before any update that mentions keys.
 
+## What the server keeps
+
+The server can't read files, names or folders. What it does see is kept as
+small as the features allow:
+
+- **Sizes:** each file is padded as a whole (Padmé, at least 4 KiB) before it
+  is split into blobs, so the server sees only the padded size: at most
+  6.25% more than the real size, 3.13% from 64 KiB. Change records are padded
+  too, so their length doesn't show how long a name is. Quotas count what is
+  stored (padded). Files stored before this keep their old layout.
+- **Times:** stored times are whole UTC days (accounts, invitations, devices,
+  spaces, members, blobs). The exact time of a change is only inside the
+  encrypted record. Kept exact on purpose: expiry times, sign-in sessions
+  (the idle sign-out needs them; they are deleted when they end), the
+  latest checkpoint (its signatures carry the time) and the security events.
+  The witness's history keeps the day of each tree it cosigned.
+- **Not hidden:** account names, who shares with whom, how many files a
+  batch holds (roughly), and, to anyone watching the server live, when
+  people connect.
+
+After the update that brought day-only times (migration 0003), old exact
+values can still sit in dead rows and backups. Run once:
+`docker compose exec db psql -U sealstone -c 'VACUUM FULL'` (it locks
+tables for a moment), and let older backups expire. A witness's older
+history rows keep their exact times; they are append-only by design.
+
 ## Settings
 
 Set these in `deploy/.env`, then run `docker compose up -d`:
