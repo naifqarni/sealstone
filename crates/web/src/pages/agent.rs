@@ -1,6 +1,13 @@
 //! A short, readable label from a browser's user-agent string.
 
 pub fn label(ua: &str) -> String {
+    label_for(ua, false)
+}
+
+/// As [`label`], with "extension" after the browser for the browser
+/// extension build, so its device isn't listed like the website's
+/// ("Chrome extension · macOS" beside "Chrome · macOS").
+pub fn label_for(ua: &str, extension: bool) -> String {
     let browser = if ua.contains("Edg/") {
         "Edge"
     } else if ua.contains("OPR/") {
@@ -31,6 +38,12 @@ pub fn label(ua: &str) -> String {
     } else {
         ""
     };
+    let browser = match (browser, extension) {
+        ("", true) => "Browser extension".to_string(),
+        (b, true) => format!("{b} extension"),
+        (b, false) => b.to_string(),
+    };
+    let browser = browser.as_str();
     match (browser, os) {
         ("", "") => "Browser".into(),
         (b, "") => b.into(),
@@ -41,7 +54,17 @@ pub fn label(ua: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::label;
+    use super::{label, label_for};
+
+    #[test]
+    fn extension_labels() {
+        let mac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0 Safari/537.36";
+        assert_eq!(label_for(mac, true), "Chrome extension · macOS");
+        assert_eq!(label_for(mac, false), "Chrome · macOS");
+        assert_eq!(label_for(&format!("{mac} Edg/143.0"), true), "Edge extension · macOS");
+        assert_eq!(label_for("", true), "Browser extension");
+    }
+
     #[test]
     fn common_agents() {
         assert_eq!(

@@ -63,6 +63,10 @@ const ok = (c, m) => { console.log((c ? 'ok   ' : 'FAIL ') + m); if (!c) failed+
   await web.goto(L.BASE + '/');
   const w2 = await web.waitForSelector(`button[aria-label="More · Both${R}"]`, { timeout: 60000 }).then(() => true, () => false);
   ok(w2, 'and the website again');
+  // The two devices are told apart in the list.
+  await web.goto(L.BASE + '/settings');
+  const named = await web.waitForSelector('text=/extension · /', { timeout: 30000 }).then(() => true, () => false);
+  ok(named, 'the extension\'s device is listed as a browser extension');
   // Script on the website can't borrow the extension's sign-in by sending
   // the extension's header: the browser marks its requests same-origin.
   const sid = h => web.evaluate(async h => {
