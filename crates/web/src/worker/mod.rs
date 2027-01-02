@@ -705,7 +705,7 @@ fn nfc(s: &str) -> String {
 
 fn device_label() -> String {
     let scope: web_sys::WorkerGlobalScope = js_sys::global().unchecked_into();
-    crate::pages::agent::label(&scope.navigator().user_agent().unwrap_or_default())
+    crate::pages::agent::label_for(&scope.navigator().user_agent().unwrap_or_default(), crate::is_extension())
 }
 
 async fn load_device(username: &str) -> Option<DeviceState> {
