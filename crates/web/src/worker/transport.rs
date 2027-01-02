@@ -73,6 +73,12 @@ impl Fetch {
             init.set_signal(Some(sig));
         }
         let headers = web_sys::Headers::new().map_err(|_| (ClientError::Network("headers".into()), None))?;
+        if crate::is_extension() {
+            // The extension keeps its own session cookie beside the
+            // website's in the same browser; this says which one to use
+            // (browsers send no Origin on its GETs).
+            let _ = headers.set("X-Sealstone-Client", "extension");
+        }
         if method != "GET" {
             let _ = headers.set("X-Sealstone", "1");
             let _ = headers.set("Content-Type", "application/octet-stream");

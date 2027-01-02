@@ -39,7 +39,7 @@ pub struct Limiters {
     /// Requests being worked on, by account or client address.
     pub in_flight: InFlight,
     trusted_proxies: Vec<IpNet>,
-    session_cookie: &'static str,
+    session_cookies: [&'static str; 2],
 }
 
 fn q(per_minute: u32, burst: u32) -> Quota {
@@ -62,7 +62,7 @@ impl Limiters {
             writes_per_account: RateLimiter::keyed(q(3000, 600)),
             in_flight: InFlight::default(),
             trusted_proxies,
-            session_cookie: "",
+            session_cookies: ["", ""],
         }
     }
 
@@ -74,17 +74,19 @@ impl Limiters {
 
     /// The session cookie's name, so requests that carry one are counted
     /// by account once the session is checked.
-    pub fn with_session_cookie(mut self, name: &'static str) -> Self {
-        self.session_cookie = name;
+    /// The website's and the browser extension's session cookie names.
+    pub fn with_session_cookie(mut self, names: [&'static str; 2]) -> Self {
+        self.session_cookies = names;
         self
     }
 
     fn has_session_cookie(&self, headers: &axum::http::HeaderMap) -> bool {
-        !self.session_cookie.is_empty()
-            && headers
+        self.session_cookies.iter().filter(|n| !n.is_empty()).any(|name| {
+            headers
                 .get_all(axum::http::header::COOKIE)
                 .iter()
-                .any(|v| v.to_str().is_ok_and(|s| s.split(';').any(|p| p.trim().strip_prefix(self.session_cookie).is_some_and(|r| r.starts_with('=')))))
+                .any(|v| v.to_str().is_ok_and(|s| s.split(';').any(|p| p.trim().strip_prefix(name).is_some_and(|r| r.starts_with('=')))))
+        })
     }
 
     /// Drops idle buckets; call periodically so memory stays bounded.

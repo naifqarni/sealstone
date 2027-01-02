@@ -470,7 +470,18 @@ async fn extension_origin_and_event_ticket() {
     let (d, mut s, dev) = user_dev(&srv, "sara").await;
     let (token, _) = mint_session(&srv, "sara", Some(&dev)).await;
     let http = reqwest::Client::new();
-    let cookie = format!("sealstone_dev={token}");
+    // The extension keeps its own cookie beside the website's: a website
+    // cookie sent from the extension's origin opens nothing.
+    let r = http
+        .post(format!("{}/api/v1/events/ticket", srv.base))
+        .header("origin", common::EXTENSION_ORIGIN)
+        .header(api::CSRF_HEADER, "1")
+        .header("cookie", format!("sealstone_dev={token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    let cookie = format!("sealstone_ext_dev={token}");
     let ticket_from = |origin: &'static str, cookie: String| {
         http.post(format!("{}/api/v1/events/ticket", srv.base))
             .header("origin", origin)
@@ -555,15 +566,88 @@ async fn extension_origin_and_event_ticket() {
     assert!(connect(common::EXTENSION_ORIGIN, format!("sealstone.v1, sealstone-ticket.{t}")).await.is_err(), "ticket outlived its session");
 }
 
+/// The website and the extension in one browser: each has its own session
+/// cookie, chosen by Origin when sent and otherwise by the extension's
+/// client header, so signing in to one doesn't replace the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn extension_and_website_keep_separate_cookies() {
+    let srv = TestServer::start().await;
+    let (_d, _s, dev) = user_dev(&srv, "sara").await;
+    let (web, _) = mint_session(&srv, "sara", Some(&dev)).await;
+    let (ext, _) = mint_session(&srv, "sara", Some(&dev)).await;
+    let both = format!("sealstone_dev={web}; sealstone_ext_dev={ext}");
+    let http = reqwest::Client::new();
+    let session_id = |headers: Vec<(&'static str, &'static str)>| {
+        let mut r = http.get(format!("{}/api/v1/session", srv.base)).header("cookie", both.clone());
+        for (k, v) in headers {
+            r = r.header(k, v);
+        }
+        async move {
+            let r = r.send().await.unwrap();
+            assert_eq!(r.status(), 200);
+            let info: api::SessionInfo = fixed::decode(&r.bytes().await.unwrap()).unwrap();
+            info.session_id
+        }
+    };
+    let w = session_id(vec![]).await;
+    let e = session_id(vec![("x-sealstone-client", "extension"), ("sec-fetch-site", "none")]).await;
+    assert_ne!(w, e, "the extension's GETs use its own cookie");
+    // Script on the website adding the header still gets the website's.
+    assert_eq!(session_id(vec![("x-sealstone-client", "extension"), ("sec-fetch-site", "same-origin")]).await, w);
+    assert_eq!(session_id(vec![("x-sealstone-client", "extension"), ("sec-fetch-site", "cross-site")]).await, w);
+    assert_eq!(session_id(vec![("origin", common::EXTENSION_ORIGIN)]).await, e);
+    // The website's own origin decides over the header.
+    assert_eq!(session_id(vec![("origin", Box::leak(srv.base.clone().into_boxed_str())), ("x-sealstone-client", "extension")]).await, w);
+    // Another extension's origin gets the website's cookie name, and its
+    // writes are refused anyway.
+    assert_eq!(session_id(vec![("origin", "chrome-extension://ponmlkjihgfedcbaponmlkjihgfedcba")]).await, w);
+
+    // Signing in from the extension sets the extension's cookie; signing out
+    // from it clears only that one.
+    let r = http
+        .post(format!("{}/api/v1/logout", srv.base))
+        .header("origin", common::EXTENSION_ORIGIN)
+        .header(api::CSRF_HEADER, "1")
+        .header("cookie", both.clone())
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success());
+    let set = r.headers()["set-cookie"].to_str().unwrap();
+    assert!(set.starts_with("sealstone_ext_dev=;"), "{set}");
+    // Signing in from the extension's origin sets the extension's cookie.
+    let (_, _) = mint_session_from(&srv, "sara", Some(&dev), Some(common::EXTENSION_ORIGIN), "sealstone_ext_dev=").await;
+    assert_eq!(session_id(vec![]).await, w, "the website stays signed in");
+}
+
 /// Signs in over raw HTTP and returns the cookie token (hex) and session info.
 async fn mint_session(srv: &TestServer, username: &str, device: Option<&sealstone_core::account::DeviceState>) -> (String, api::SessionInfo) {
+    mint_session_from(srv, username, device, None, "sealstone_dev=").await
+}
+
+/// As [`mint_session`], from a browser Origin, expecting the session
+/// cookie with this name (`name=`).
+async fn mint_session_from(
+    srv: &TestServer,
+    username: &str,
+    device: Option<&sealstone_core::account::DeviceState>,
+    origin: Option<&str>,
+    cookie_name: &str,
+) -> (String, api::SessionInfo) {
     use opaque_ke::{ClientLogin, ClientLoginFinishParameters, CredentialResponse};
     use sealstone_core::auth::{self, ActiveSuite as S};
     let http = reqwest::Client::new();
     let url = |p: &str| format!("{}{}{}", srv.base, api::API_PREFIX, p);
     let c = ClientLogin::<S>::start(&mut auth::rng(), PW.as_bytes()).unwrap();
     let body = fixed::encode(&api::LoginStart { username: username.into(), credential_request: c.message.serialize().to_vec() });
-    let r = http.post(url("/login/start")).header(api::CSRF_HEADER, "1").header("content-type", api::CONTENT_TYPE).body(body).send().await.unwrap();
+    let post = |u: String| {
+        let r = http.post(u).header(api::CSRF_HEADER, "1");
+        match origin {
+            Some(o) => r.header("origin", o),
+            None => r,
+        }
+    };
+    let r = post(url("/login/start")).header("content-type", api::CONTENT_TYPE).body(body).send().await.unwrap();
     let st: api::LoginStartResponse = fixed::decode(&r.bytes().await.unwrap()).unwrap();
     let resp = CredentialResponse::<S>::deserialize(&st.credential_response).unwrap();
     let fin = c
@@ -578,9 +662,15 @@ async fn mint_session(srv: &TestServer, username: &str, device: Option<&sealston
     let device_id = device.map(|d| d.device_id);
     let device_proof = device.map(|d| api::device_login_proof(&d.login_key(), username, &st.login_id, &d.device_id, common::ORIGIN_LOG));
     let body = fixed::encode(&api::LoginFinish { login_id: st.login_id, credential_finalization: fin.message.serialize().to_vec(), device_id, device_proof });
-    let r = http.post(url("/login/finish")).header(api::CSRF_HEADER, "1").header("content-type", api::CONTENT_TYPE).body(body).send().await.unwrap();
+    let r = post(url("/login/finish")).header("content-type", api::CONTENT_TYPE).body(body).send().await.unwrap();
     assert_eq!(r.status(), 200);
-    let cookie = r.headers()["set-cookie"].to_str().unwrap().to_string();
+    let cookie = r
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .map(|v| v.to_str().unwrap().to_string())
+        .find(|c| c.starts_with(cookie_name))
+        .expect("session cookie with that name");
     let token = cookie.split(';').next().unwrap().split_once('=').unwrap().1.to_string();
     let info = fixed::decode(&r.bytes().await.unwrap()).unwrap();
     (token, info)

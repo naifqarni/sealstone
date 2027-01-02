@@ -37,7 +37,7 @@ pub async fn build_state(cfg: config::Config) -> anyhow::Result<state::AppState>
     MIGRATOR.run(&db).await?;
     let keys = keys::ServerKeys::load_or_create(&cfg.key_dir, &cfg.log_origin)?;
     let blobs = storage::BlobStore::from_config(&cfg.storage)?;
-    let cookie = if cfg.secure_cookies() { session::COOKIE_SECURE } else { session::COOKIE_DEV };
+    let cookie = if cfg.secure_cookies() { [session::COOKIE_SECURE, session::COOKIE_EXT_SECURE] } else { [session::COOKIE_DEV, session::COOKIE_EXT_DEV] };
     let limits = Arc::new(
         limits::Limiters::new(cfg.trusted_proxy_nets()?, cfg.auth_rate_per_min)
             .with_signin_failures_per_ip(cfg.signin_failures_per_ip)

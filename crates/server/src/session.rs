@@ -18,6 +18,17 @@ use crate::state::AppState;
 pub const COOKIE_SECURE: &str = "__Host-sealstone";
 /// Name used only with SEALSTONE_INSECURE_DEV (browsers refuse `__Host-` without Secure).
 pub const COOKIE_DEV: &str = "sealstone_dev";
+/// The browser extension's session cookie. The extension and the website
+/// share one browser's cookies for the server, so each keeps its own, or
+/// signing in to one would sign the other out.
+pub const COOKIE_EXT_SECURE: &str = "__Host-sealstone-ext";
+pub const COOKIE_EXT_DEV: &str = "sealstone_ext_dev";
+/// Header the extension sends on every request. Browsers send no Origin on
+/// an extension's GET, so this is what tells its requests apart; when an
+/// Origin is sent, it decides instead. A cross-site page can't add it
+/// without a CORS preflight, which is never answered, and the website's
+/// own script is told apart by Sec-Fetch-Site (see [`cookie_name`]).
+pub const CLIENT_HEADER: &str = "x-sealstone-client";
 
 /// Header every state-changing request must carry. Browsers can't add a
 /// custom header cross-origin without a CORS preflight, which we never
@@ -31,8 +42,26 @@ pub fn token_hash(token: &[u8]) -> [u8; 32] {
     Sha256::digest(token).into()
 }
 
-pub fn cookie_name(state: &AppState) -> &'static str {
-    if state.cfg.secure_cookies() { COOKIE_SECURE } else { COOKIE_DEV }
+/// The session cookie this request's app uses: the website's, or the
+/// browser extension's.
+pub fn cookie_name(state: &AppState, headers: &HeaderMap) -> &'static str {
+    let ext = match headers.get(header::ORIGIN) {
+        Some(o) => o.as_bytes() != state.cfg.public_origin.as_bytes() && state.cfg.origin_allowed(o.as_bytes()),
+        // Page script on the website can add the header to its own GETs
+        // too, but it can't change Sec-Fetch-Site, which browsers set to
+        // "same-origin" there and to "none" for the extension.
+        None => {
+            state.cfg.extension_origins.iter().any(|e| !e.trim().is_empty())
+                && headers.get(CLIENT_HEADER).is_some_and(|v| v.as_bytes() == b"extension")
+                && headers.get("sec-fetch-site").is_none_or(|v| v.as_bytes() == b"none")
+        }
+    };
+    match (ext, state.cfg.secure_cookies()) {
+        (false, true) => COOKIE_SECURE,
+        (false, false) => COOKIE_DEV,
+        (true, true) => COOKIE_EXT_SECURE,
+        (true, false) => COOKIE_EXT_DEV,
+    }
 }
 
 pub struct NewSession {
@@ -70,16 +99,16 @@ pub async fn create(
     Ok(NewSession { id, token })
 }
 
-pub fn set_cookie(state: &AppState, token: &[u8; 32]) -> HeaderValue {
+pub fn set_cookie(state: &AppState, headers: &HeaderMap, token: &[u8; 32]) -> HeaderValue {
     let max_age = state.cfg.session_max().as_secs();
     let secure = if state.cfg.secure_cookies() { "; Secure" } else { "" };
-    let v = format!("{}={}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}", cookie_name(state), hex::encode(token));
+    let v = format!("{}={}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}", cookie_name(state, headers), hex::encode(token));
     HeaderValue::from_str(&v).expect("cookie is ASCII")
 }
 
-pub fn clear_cookie(state: &AppState) -> HeaderValue {
+pub fn clear_cookie(state: &AppState, headers: &HeaderMap) -> HeaderValue {
     let secure = if state.cfg.secure_cookies() { "; Secure" } else { "" };
-    HeaderValue::from_str(&format!("{}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{secure}", cookie_name(state))).expect("cookie is ASCII")
+    HeaderValue::from_str(&format!("{}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{secure}", cookie_name(state, headers))).expect("cookie is ASCII")
 }
 
 fn read_cookie(headers: &HeaderMap, name: &str) -> Option<[u8; 32]> {
@@ -125,7 +154,7 @@ impl FromRequestParts<AppState> for Session {
 
 /// The live session named by the request's cookie, if any.
 pub async fn resolve(state: &AppState, headers: &HeaderMap) -> Result<Option<Session>, ApiError> {
-    let Some(token) = read_cookie(headers, cookie_name(state)) else { return Ok(None) };
+    let Some(token) = read_cookie(headers, cookie_name(state, headers)) else { return Ok(None) };
     lookup(state, "s.token_hash = $1", &token_hash(&token)[..]).await
 }
 

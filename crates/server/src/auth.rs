@@ -262,7 +262,7 @@ pub async fn signup_finish(State(state): State<AppState>, ip: ClientIp, headers:
         tracing::warn!("sign-up answered before the witnesses confirmed it");
     }
 
-    let mut resp = with_cookie(&state, &ns.token, info);
+    let mut resp = with_cookie(&state, &headers, &ns.token, info);
     resp.headers_mut().append(header::SET_COOKIE, known);
     Ok(resp)
 }
@@ -287,9 +287,9 @@ fn unix(t: OffsetDateTime) -> u64 {
     t.unix_timestamp().max(0) as u64
 }
 
-fn with_cookie(state: &AppState, token: &[u8; 32], info: api::SessionInfo) -> Response {
+fn with_cookie(state: &AppState, headers: &HeaderMap, token: &[u8; 32], info: api::SessionInfo) -> Response {
     let mut resp = Pc(info).into_response();
-    resp.headers_mut().append(header::SET_COOKIE, session::set_cookie(state, token));
+    resp.headers_mut().append(header::SET_COOKIE, session::set_cookie(state, headers, token));
     resp
 }
 
@@ -445,7 +445,7 @@ pub async fn login_finish(State(state): State<AppState>, ip: ClientIp, headers: 
     history::note(&mut tx, &state, account_id, "login", kind, &seen, if device.is_some() { "" } else { "new device" }).await;
     let info = session_info(&mut tx, account_id, ns.id).await?;
     tx.commit().await?;
-    let mut resp = with_cookie(&state, &ns.token, info);
+    let mut resp = with_cookie(&state, &headers, &ns.token, info);
     let tag = session::password_tag(&state.db, &username).await?;
     resp.headers_mut().append(header::SET_COOKIE, session::known_device_cookie(&state, &username, &tag));
     Ok(resp)
@@ -524,10 +524,10 @@ pub async fn session_info_handler(State(state): State<AppState>, s: Session) -> 
     Ok(Pc(session_info(&mut conn, s.account_id, s.id).await?))
 }
 
-pub async fn logout(State(state): State<AppState>, s: Session) -> ApiResult<Response> {
+pub async fn logout(State(state): State<AppState>, headers: HeaderMap, s: Session) -> ApiResult<Response> {
     sqlx::query("DELETE FROM sessions WHERE id = $1").bind(s.id).execute(&state.db).await?;
     let mut r = StatusCode::NO_CONTENT.into_response();
-    r.headers_mut().append(header::SET_COOKIE, session::clear_cookie(&state));
+    r.headers_mut().append(header::SET_COOKIE, session::clear_cookie(&state, &headers));
     // Cache only: the device's own keys live in its storage and must survive
     // signing out (removing a device is a separate action).
     r.headers_mut().insert("clear-site-data", axum::http::HeaderValue::from_static("\"cache\""));
@@ -792,7 +792,7 @@ pub async fn recovery_finish(State(state): State<AppState>, ip: ClientIp, header
     tx.commit().await?;
     log.committed();
     crate::spaces::confirmed(&state, index).await?;
-    Ok(with_cookie(&state, &ns.token, info))
+    Ok(with_cookie(&state, &headers, &ns.token, info))
 }
 
 /// Do `ids` and the bundles name the same devices, each once?
