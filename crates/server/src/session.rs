@@ -26,7 +26,8 @@ pub const COOKIE_EXT_DEV: &str = "sealstone_ext_dev";
 /// Header the extension sends on every request. Browsers send no Origin on
 /// an extension's GET, so this is what tells its requests apart; when an
 /// Origin is sent, it decides instead. A cross-site page can't add it
-/// without a CORS preflight, which is never answered.
+/// without a CORS preflight, which is never answered, and the website's
+/// own script is told apart by Sec-Fetch-Site (see [`cookie_name`]).
 pub const CLIENT_HEADER: &str = "x-sealstone-client";
 
 /// Header every state-changing request must carry. Browsers can't add a
@@ -46,7 +47,14 @@ pub fn token_hash(token: &[u8]) -> [u8; 32] {
 pub fn cookie_name(state: &AppState, headers: &HeaderMap) -> &'static str {
     let ext = match headers.get(header::ORIGIN) {
         Some(o) => o.as_bytes() != state.cfg.public_origin.as_bytes() && state.cfg.origin_allowed(o.as_bytes()),
-        None => headers.get(CLIENT_HEADER).is_some_and(|v| v.as_bytes() == b"extension"),
+        // Page script on the website can add the header to its own GETs
+        // too, but it can't change Sec-Fetch-Site, which browsers set to
+        // "same-origin" there and to "none" for the extension.
+        None => {
+            state.cfg.extension_origins.iter().any(|e| !e.trim().is_empty())
+                && headers.get(CLIENT_HEADER).is_some_and(|v| v.as_bytes() == b"extension")
+                && headers.get("sec-fetch-site").is_none_or(|v| v.as_bytes() == b"none")
+        }
     };
     match (ext, state.cfg.secure_cookies()) {
         (false, true) => COOKIE_SECURE,

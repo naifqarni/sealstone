@@ -63,6 +63,15 @@ const ok = (c, m) => { console.log((c ? 'ok   ' : 'FAIL ') + m); if (!c) failed+
   await web.goto(L.BASE + '/');
   const w2 = await web.waitForSelector(`button[aria-label="More · Both${R}"]`, { timeout: 60000 }).then(() => true, () => false);
   ok(w2, 'and the website again');
+  // Script on the website can't borrow the extension's sign-in by sending
+  // the extension's header: the browser marks its requests same-origin.
+  const sid = h => web.evaluate(async h => {
+    const r = await fetch('/api/v1/session', { headers: h, cache: 'no-store' });
+    return r.status + ':' + Array.from(new Uint8Array(await r.arrayBuffer())).join(',');
+  }, h);
+  const plain = await sid({});
+  const posing = await sid({ 'X-Sealstone-Client': 'extension' });
+  ok(plain.startsWith('200') && posing === plain, `the website's script gets its own session even with the extension's header (${plain.slice(0, 3)})`);
   await ctx.close();
   console.log(failed ? `${failed} FAILED` : 'all passed');
   process.exit(failed ? 1 : 0);

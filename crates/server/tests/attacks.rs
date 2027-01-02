@@ -590,8 +590,11 @@ async fn extension_and_website_keep_separate_cookies() {
         }
     };
     let w = session_id(vec![]).await;
-    let e = session_id(vec![("x-sealstone-client", "extension")]).await;
+    let e = session_id(vec![("x-sealstone-client", "extension"), ("sec-fetch-site", "none")]).await;
     assert_ne!(w, e, "the extension's GETs use its own cookie");
+    // Script on the website adding the header still gets the website's.
+    assert_eq!(session_id(vec![("x-sealstone-client", "extension"), ("sec-fetch-site", "same-origin")]).await, w);
+    assert_eq!(session_id(vec![("x-sealstone-client", "extension"), ("sec-fetch-site", "cross-site")]).await, w);
     assert_eq!(session_id(vec![("origin", common::EXTENSION_ORIGIN)]).await, e);
     // The website's own origin decides over the header.
     assert_eq!(session_id(vec![("origin", Box::leak(srv.base.clone().into_boxed_str())), ("x-sealstone-client", "extension")]).await, w);
@@ -612,18 +615,39 @@ async fn extension_and_website_keep_separate_cookies() {
     assert!(r.status().is_success());
     let set = r.headers()["set-cookie"].to_str().unwrap();
     assert!(set.starts_with("sealstone_ext_dev=;"), "{set}");
+    // Signing in from the extension's origin sets the extension's cookie.
+    let (_, _) = mint_session_from(&srv, "sara", Some(&dev), Some(common::EXTENSION_ORIGIN), "sealstone_ext_dev=").await;
     assert_eq!(session_id(vec![]).await, w, "the website stays signed in");
 }
 
 /// Signs in over raw HTTP and returns the cookie token (hex) and session info.
 async fn mint_session(srv: &TestServer, username: &str, device: Option<&sealstone_core::account::DeviceState>) -> (String, api::SessionInfo) {
+    mint_session_from(srv, username, device, None, "sealstone_dev=").await
+}
+
+/// As [`mint_session`], from a browser Origin, expecting the session
+/// cookie with this name (`name=`).
+async fn mint_session_from(
+    srv: &TestServer,
+    username: &str,
+    device: Option<&sealstone_core::account::DeviceState>,
+    origin: Option<&str>,
+    cookie_name: &str,
+) -> (String, api::SessionInfo) {
     use opaque_ke::{ClientLogin, ClientLoginFinishParameters, CredentialResponse};
     use sealstone_core::auth::{self, ActiveSuite as S};
     let http = reqwest::Client::new();
     let url = |p: &str| format!("{}{}{}", srv.base, api::API_PREFIX, p);
     let c = ClientLogin::<S>::start(&mut auth::rng(), PW.as_bytes()).unwrap();
     let body = fixed::encode(&api::LoginStart { username: username.into(), credential_request: c.message.serialize().to_vec() });
-    let r = http.post(url("/login/start")).header(api::CSRF_HEADER, "1").header("content-type", api::CONTENT_TYPE).body(body).send().await.unwrap();
+    let post = |u: String| {
+        let r = http.post(u).header(api::CSRF_HEADER, "1");
+        match origin {
+            Some(o) => r.header("origin", o),
+            None => r,
+        }
+    };
+    let r = post(url("/login/start")).header("content-type", api::CONTENT_TYPE).body(body).send().await.unwrap();
     let st: api::LoginStartResponse = fixed::decode(&r.bytes().await.unwrap()).unwrap();
     let resp = CredentialResponse::<S>::deserialize(&st.credential_response).unwrap();
     let fin = c
@@ -638,9 +662,15 @@ async fn mint_session(srv: &TestServer, username: &str, device: Option<&sealston
     let device_id = device.map(|d| d.device_id);
     let device_proof = device.map(|d| api::device_login_proof(&d.login_key(), username, &st.login_id, &d.device_id, common::ORIGIN_LOG));
     let body = fixed::encode(&api::LoginFinish { login_id: st.login_id, credential_finalization: fin.message.serialize().to_vec(), device_id, device_proof });
-    let r = http.post(url("/login/finish")).header(api::CSRF_HEADER, "1").header("content-type", api::CONTENT_TYPE).body(body).send().await.unwrap();
+    let r = post(url("/login/finish")).header("content-type", api::CONTENT_TYPE).body(body).send().await.unwrap();
     assert_eq!(r.status(), 200);
-    let cookie = r.headers()["set-cookie"].to_str().unwrap().to_string();
+    let cookie = r
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .map(|v| v.to_str().unwrap().to_string())
+        .find(|c| c.starts_with(cookie_name))
+        .expect("session cookie with that name");
     let token = cookie.split(';').next().unwrap().split_once('=').unwrap().1.to_string();
     let info = fixed::decode(&r.bytes().await.unwrap()).unwrap();
     (token, info)
