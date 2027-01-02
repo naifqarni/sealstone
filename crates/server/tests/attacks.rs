@@ -470,7 +470,18 @@ async fn extension_origin_and_event_ticket() {
     let (d, mut s, dev) = user_dev(&srv, "sara").await;
     let (token, _) = mint_session(&srv, "sara", Some(&dev)).await;
     let http = reqwest::Client::new();
-    let cookie = format!("sealstone_dev={token}");
+    // The extension keeps its own cookie beside the website's: a website
+    // cookie sent from the extension's origin opens nothing.
+    let r = http
+        .post(format!("{}/api/v1/events/ticket", srv.base))
+        .header("origin", common::EXTENSION_ORIGIN)
+        .header(api::CSRF_HEADER, "1")
+        .header("cookie", format!("sealstone_dev={token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    let cookie = format!("sealstone_ext_dev={token}");
     let ticket_from = |origin: &'static str, cookie: String| {
         http.post(format!("{}/api/v1/events/ticket", srv.base))
             .header("origin", origin)
@@ -553,6 +564,55 @@ async fn extension_origin_and_event_ticket() {
         .unwrap();
     assert!(r.status().is_success());
     assert!(connect(common::EXTENSION_ORIGIN, format!("sealstone.v1, sealstone-ticket.{t}")).await.is_err(), "ticket outlived its session");
+}
+
+/// The website and the extension in one browser: each has its own session
+/// cookie, chosen by Origin when sent and otherwise by the extension's
+/// client header, so signing in to one doesn't replace the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn extension_and_website_keep_separate_cookies() {
+    let srv = TestServer::start().await;
+    let (_d, _s, dev) = user_dev(&srv, "sara").await;
+    let (web, _) = mint_session(&srv, "sara", Some(&dev)).await;
+    let (ext, _) = mint_session(&srv, "sara", Some(&dev)).await;
+    let both = format!("sealstone_dev={web}; sealstone_ext_dev={ext}");
+    let http = reqwest::Client::new();
+    let session_id = |headers: Vec<(&'static str, &'static str)>| {
+        let mut r = http.get(format!("{}/api/v1/session", srv.base)).header("cookie", both.clone());
+        for (k, v) in headers {
+            r = r.header(k, v);
+        }
+        async move {
+            let r = r.send().await.unwrap();
+            assert_eq!(r.status(), 200);
+            let info: api::SessionInfo = fixed::decode(&r.bytes().await.unwrap()).unwrap();
+            info.session_id
+        }
+    };
+    let w = session_id(vec![]).await;
+    let e = session_id(vec![("x-sealstone-client", "extension")]).await;
+    assert_ne!(w, e, "the extension's GETs use its own cookie");
+    assert_eq!(session_id(vec![("origin", common::EXTENSION_ORIGIN)]).await, e);
+    // The website's own origin decides over the header.
+    assert_eq!(session_id(vec![("origin", Box::leak(srv.base.clone().into_boxed_str())), ("x-sealstone-client", "extension")]).await, w);
+    // Another extension's origin gets the website's cookie name, and its
+    // writes are refused anyway.
+    assert_eq!(session_id(vec![("origin", "chrome-extension://ponmlkjihgfedcbaponmlkjihgfedcba")]).await, w);
+
+    // Signing in from the extension sets the extension's cookie; signing out
+    // from it clears only that one.
+    let r = http
+        .post(format!("{}/api/v1/logout", srv.base))
+        .header("origin", common::EXTENSION_ORIGIN)
+        .header(api::CSRF_HEADER, "1")
+        .header("cookie", both.clone())
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success());
+    let set = r.headers()["set-cookie"].to_str().unwrap();
+    assert!(set.starts_with("sealstone_ext_dev=;"), "{set}");
+    assert_eq!(session_id(vec![]).await, w, "the website stays signed in");
 }
 
 /// Signs in over raw HTTP and returns the cookie token (hex) and session info.
